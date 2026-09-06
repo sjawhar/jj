@@ -414,6 +414,11 @@ Thanks to the people who made this release happen!
   a directory listed in the enclosing root's `ignore_dirs` Watchman
   configuration). jj now verifies visibility and creates a dedicated watch of
   the working copy root when needed.
+* With `fsmonitor.backend = "watchman"`, local modifications were no longer
+  detected after Git HEAD moved without the working copy being rewritten
+  (for example after `git reset --soft` or `git update-ref HEAD` in a
+  colocated repository). The next snapshot after such a reset now scans the
+  whole working copy.
 
 ## [0.46.0] - 2026-10-07
 
