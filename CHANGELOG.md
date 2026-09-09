@@ -419,6 +419,12 @@ Thanks to the people who made this release happen!
   (for example after `git reset --soft` or `git update-ref HEAD` in a
   colocated repository). The next snapshot after such a reset now scans the
   whole working copy.
+* In a colocated repository, Git HEAD is no longer moved when resetting the
+  Git index fails (for example because another process holds
+  `.git/index.lock`). Previously the next command could import the moved HEAD
+  and replace the workspace's working-copy commit with a fresh one, leaving the
+  previous commit's description and bookmarks behind on the previous commit.
+  [#7530](https://github.com/jj-vcs/jj/issues/7530)
 
 ## [0.46.0] - 2026-10-07
 
