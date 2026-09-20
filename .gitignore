@@ -1,4 +1,6 @@
 /target/
+/cli/target/
+/lib/target/
 /rendered-docs
 .direnv
 .envrc
@@ -36,3 +38,5 @@ jj-trace-*.json
 
 # MacOS
 .DS_Store
+.sisyphus/
+.omo/
