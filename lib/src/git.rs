@@ -55,6 +55,8 @@ use jj_core::backend::TreeValue;
 use jj_core::commit::Commit;
 use jj_core::index::IndexError;
 use jj_core::matchers::EverythingMatcher;
+use jj_core::matchers::Matcher as _;
+use jj_core::matchers::PrefixMatcher;
 use jj_core::merge::Diff;
 use jj_core::merged_tree::MergedTree;
 use jj_core::merged_tree::TreeDiffEntry;
@@ -76,6 +78,7 @@ use jj_core::ref_name::RemoteRefSymbol;
 use jj_core::ref_name::RemoteRefSymbolBuf;
 use jj_core::ref_name::WorkspaceName;
 use jj_core::repo_path::RepoPath;
+use jj_core::repo_path::RepoPathBuf;
 use jj_core::revset_backend::RevsetEvaluationError;
 use jj_core::revset_backend::RevsetStreamExt as _;
 use jj_core::store::Store;
@@ -2303,6 +2306,11 @@ pub enum GitResetHeadError {
 /// Pass `None` for `old_wc_commit` to force a reset when the previous commit is
 /// unknown.
 ///
+/// `sparse_patterns` are the workspace's sparse patterns: when the index is
+/// reset, every entry outside them is marked skip-worktree, so Git skips the
+/// files the working copy doesn't check out instead of reporting them as
+/// deleted.
+///
 /// If HEAD has to move, it is locked before anything else is written, and the
 /// new value is written last, after the fallible index update. Writing the ref
 /// is an immediate on-disk side effect that the caller's transaction cannot
@@ -2320,6 +2328,7 @@ pub async fn reset_head(
     workspace_name: &WorkspaceName,
     workspace_root: &Path,
     (old_wc_commit, new_wc_commit): (Option<&Commit>, &Commit),
+    sparse_patterns: &[RepoPathBuf],
 ) -> Result<(), GitResetHeadError> {
     let git_backend = get_git_backend(mut_repo.store())?;
     let git_repo = git_backend.open_git_repo_at_workdir(workspace_root)?;
@@ -2366,7 +2375,7 @@ pub async fn reset_head(
         if git_repo.state().is_some() {
             clear_operation_state(&git_repo)?;
         }
-        reset_index(mut_repo, &git_repo, new_wc_commit).await?;
+        reset_index(mut_repo, &git_repo, new_wc_commit, sparse_patterns).await?;
     } else if let Some(old) = old_wc_commit
         && old.tree_ids() != new_wc_commit.tree_ids()
     {
@@ -2422,6 +2431,7 @@ async fn reset_index(
     repo: &dyn Repo,
     git_repo: &gix::Repository,
     wc_commit: &Commit,
+    sparse_patterns: &[RepoPathBuf],
 ) -> Result<(), GitResetHeadError> {
     let parent_tree = wc_commit.parent_tree(repo.index()).await?;
     // Use the merged parent tree as the Git index, allowing `git diff` to show the
@@ -2447,6 +2457,7 @@ async fn reset_index(
 
     let wc_tree = wc_commit.tree();
     update_intent_to_add_impl(git_repo, &mut index, &parent_tree, &wc_tree).await?;
+    set_skip_worktree(&mut index, sparse_patterns);
 
     // Match entries in the new index with entries in the old index, and copy stat
     // information if the entry didn't change. The lock is held from here so the
@@ -2467,6 +2478,57 @@ async fn reset_index(
     debug_assert!(index.verify_entries().is_ok());
 
     write_locked_index(&index, lock)
+}
+
+/// Updates the Git index of the colocated workspace at `workspace_root` after
+/// its sparse patterns change: every entry outside `sparse_patterns` is marked
+/// skip-worktree and every entry inside them is cleared of the mark, as
+/// [`reset_head()`] does. The index is written only if an entry changed.
+pub fn update_index_sparse_patterns(
+    store: &Store,
+    workspace_root: &Path,
+    sparse_patterns: &[RepoPathBuf],
+) -> Result<(), GitResetHeadError> {
+    let git_backend = get_git_backend(store)?;
+    let git_repo = git_backend.open_git_repo_at_workdir(workspace_root)?;
+    let lock = lock_index(&git_repo)?;
+    let mut index = open_index_or_empty(&git_repo)?;
+    if set_skip_worktree(&mut index, sparse_patterns) {
+        debug_assert!(index.verify_entries().is_ok());
+        write_locked_index(&index, lock)?;
+    }
+    Ok(())
+}
+
+/// Marks each entry of `index` outside `sparse_patterns` skip-worktree and
+/// clears the mark from each entry inside them, the state Git's own sparse
+/// checkout leaves: Git then neither reports a file the working copy leaves
+/// out as deleted nor stages its deletion. Returns whether any entry changed.
+fn set_skip_worktree(index: &mut gix::index::File, sparse_patterns: &[RepoPathBuf]) -> bool {
+    use gix::index::entry::Flags;
+    let everything = sparse_patterns.iter().any(|pattern| pattern.is_root());
+    let matcher = PrefixMatcher::new(sparse_patterns);
+    let mut changed = false;
+    for (entry, path) in index.entries_mut_with_paths() {
+        // A path jj can't represent was never checked out by jj either way;
+        // leave it as Git sees it.
+        let skip = !everything
+            && std::str::from_utf8(path)
+                .ok()
+                .and_then(|path| RepoPath::from_internal_string(path).ok())
+                .is_some_and(|path| !matcher.matches(path));
+        if entry.flags.contains(Flags::SKIP_WORKTREE) == skip {
+            continue;
+        }
+        changed = true;
+        entry.flags.set(Flags::SKIP_WORKTREE, skip);
+        // The extended flags are written only when `EXTENDED` is set.
+        let extended = entry
+            .flags
+            .intersects(Flags::SKIP_WORKTREE | Flags::INTENT_TO_ADD);
+        entry.flags.set(Flags::EXTENDED, extended);
+    }
+    changed
 }
 
 async fn build_index_from_merged_tree(

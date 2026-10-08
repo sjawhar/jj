@@ -452,6 +452,10 @@ Thanks to the people who made this release happen!
   not a linked Git worktree of the repository, such as in the default workspace
   of a repository created with `git init --separate-git-dir`, or when it was
   copied from, or is a symlink to, another workspace's `.git` file.
+* In a colocated workspace with sparse patterns, Git no longer reports the
+  files outside the patterns as deleted, and `git add -A` no longer stages
+  their deletion: jj marks their Git index entries skip-worktree when it resets
+  the index and when `jj sparse` changes the patterns.
 
 ## [0.46.0] - 2026-10-07
 

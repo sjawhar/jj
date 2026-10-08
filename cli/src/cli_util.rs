@@ -724,6 +724,7 @@ impl CommandHelper {
                         {
                             let workspace_name = workspace_command.env.workspace_name();
                             let workspace_root = workspace_command.env.workspace_root();
+                            let sparse_patterns = locked_ws.locked_wc().sparse_patterns()?.to_vec();
                             let mut tx = workspace_command
                                 .runner
                                 .options
@@ -739,6 +740,7 @@ impl CommandHelper {
                                 workspace_name,
                                 workspace_root,
                                 (Some(&stale_wc_commit), &desired_wc_commit),
+                                &sparse_patterns,
                                 git_import_export_lock,
                             )
                             .await?;
@@ -1763,12 +1765,14 @@ impl WorkspaceOperationRunner {
                     .map(|commit_id| tx.repo().store().get_commit(commit_id))
                     .transpose()?;
                 if let Some(wc_commit) = &maybe_wc_commit {
+                    let sparse_patterns = self.workspace.working_copy().sparse_patterns()?.to_vec();
                     try_reset_git_head(
                         event_handler,
                         tx.repo_mut(),
                         self.workspace_name(),
                         self.workspace_root(),
                         (Some(wc_commit), wc_commit),
+                        &sparse_patterns,
                         git_import_export_lock,
                     )
                     .await?;
@@ -1927,12 +1931,14 @@ impl WorkspaceOperationRunner {
 
             #[cfg(feature = "git")]
             if self.env.working_copy_shared_with_git() && self.options.integrate_operation {
+                let sparse_patterns = locked_ws.locked_wc().sparse_patterns()?.to_vec();
                 try_reset_git_head(
                     event_handler,
                     mut_repo,
                     &workspace_name,
                     self.env.workspace_root(),
                     (Some(&wc_commit), &new_wc_commit),
+                    &sparse_patterns,
                     git_import_export_lock,
                 )
                 .await?;
@@ -2042,12 +2048,14 @@ impl WorkspaceOperationRunner {
         #[cfg(feature = "git")]
         if self.env.working_copy_shared_with_git() && self.may_update_working_copy {
             if let Some(wc_commit) = &maybe_new_wc_commit {
+                let sparse_patterns = self.workspace.working_copy().sparse_patterns()?.to_vec();
                 try_reset_git_head(
                     event_handler,
                     tx.repo_mut(),
                     self.workspace_name(),
                     self.workspace_root(),
                     (maybe_old_wc_commit.as_ref(), wc_commit),
+                    &sparse_patterns,
                     git_import_export_lock,
                 )
                 .await?;
@@ -2910,6 +2918,7 @@ async fn try_reset_git_head(
     workspace_name: &WorkspaceName,
     workspace_root: &Path,
     diff_wc_commit: (Option<&Commit>, &Commit),
+    sparse_patterns: &[RepoPathBuf],
     _git_import_export_lock: &GitImportExportLock,
 ) -> Result<(), RunnerError> {
     // Export Git HEAD while holding the git-head lock to prevent races:
@@ -2919,7 +2928,15 @@ async fn try_reset_git_head(
     // process (overlapping transaction) or a non-jj process (e.g., git
     // checkout). In that case, the actual state will be imported on the next
     // snapshot.
-    match jj_lib::git::reset_head(mut_repo, workspace_name, workspace_root, diff_wc_commit).await {
+    match jj_lib::git::reset_head(
+        mut_repo,
+        workspace_name,
+        workspace_root,
+        diff_wc_commit,
+        sparse_patterns,
+    )
+    .await
+    {
         Ok(()) => Ok(()),
         Err(err @ jj_lib::git::GitResetHeadError::UpdateHeadRef(_)) => {
             event_handler

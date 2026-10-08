@@ -337,12 +337,14 @@ async fn set_git_head_to_wc_parent(
 ) -> Result<(), CommandError> {
     let workspace_name = workspace_command.workspace_name().to_owned();
     let workspace_root = workspace_command.workspace_root().to_owned();
+    let sparse_patterns = workspace_command.working_copy().sparse_patterns()?.to_vec();
     let mut tx = workspace_command.start_transaction();
     git::reset_head(
         tx.repo_mut(),
         &workspace_name,
         &workspace_root,
         (None, wc_commit),
+        &sparse_patterns,
     )
     .await?;
     if tx.repo().has_changes() {
