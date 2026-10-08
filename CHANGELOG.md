@@ -434,6 +434,24 @@ Thanks to the people who made this release happen!
   Git HEAD when one operation's view merely lacks the entry (as when written by
   a tool embedding a jj-lib too old to know per-workspace Git HEADs) while the
   workspace itself survives. A genuine `jj workspace forget` still removes it.
+* `jj workspace forget`, `jj workspace remove` and `jj git colocation disable`
+  now fail when a workspace's Git worktree could not be disconnected (for
+  example because its directory is read-only), instead of printing a warning
+  and continuing with the worktree still registered in Git. The workspace is
+  still forgotten by `jj workspace forget` and `jj workspace remove`, and the
+  latter still deletes every workspace directory it can. The error explains
+  how to disconnect the leftover worktree without deleting the workspace's
+  files.
+
+* `jj workspace forget` and `jj workspace remove` no longer run `git worktree
+  prune` on the whole repository, which could unregister another workspace's
+  Git worktree if its directory was unreadable at that moment. Only that
+  workspace's own worktree is removed.
+
+* `jj workspace forget` no longer deletes a workspace's `.git` file when it is
+  not a linked Git worktree of the repository, such as in the default workspace
+  of a repository created with `git init --separate-git-dir`, or when it was
+  copied from, or is a symlink to, another workspace's `.git` file.
 
 ## [0.46.0] - 2026-10-07
 

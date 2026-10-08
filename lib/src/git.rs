@@ -2100,12 +2100,27 @@ fn add_worktree_to_populated_dir(
 /// Error from [`unlink_worktree()`].
 #[derive(Debug, Error)]
 pub enum GitUnlinkWorktreeError {
+    /// Failed to read the `.git` gitlink file.
+    #[error("Failed to read .git gitlink file")]
+    ReadGitLink(#[source] PathError),
     /// Failed to remove the `.git` gitlink file.
     #[error("Failed to remove .git gitlink file")]
     RemoveGitLink(#[source] PathError),
-    /// Error from the Git subprocess.
+    /// Failed to remove a `.git` gitlink file whose Git directory is gone.
+    #[error("Failed to remove .git gitlink file whose Git directory no longer exists")]
+    RemoveStaleGitLink(#[source] PathError),
+    /// Failed to read the worktree's metadata under `.git/worktrees/`.
+    #[error("Failed to read Git worktree metadata")]
+    ReadMetadata(#[source] PathError),
+    /// Failed to remove the worktree's metadata under `.git/worktrees/`.
+    #[error("Failed to remove Git worktree metadata")]
+    RemoveMetadata(#[source] PathError),
+    /// The `.git` file names something other than this worktree's metadata.
+    #[error("{0} is not a linked worktree of this repository")]
+    NotALinkedWorktree(PathBuf),
+    /// Error from the Git repo.
     #[error(transparent)]
-    Subprocess(#[from] GitSubprocessError),
+    Git(Box<dyn std::error::Error + Send + Sync>),
     /// The repo is not backed by a [`GitBackend`].
     #[error(transparent)]
     UnexpectedBackend(#[from] UnexpectedGitBackendError),
@@ -2116,34 +2131,143 @@ pub enum GitUnlinkWorktreeError {
 /// Returns `false` if there was no Git worktree to disconnect.
 ///
 /// The worktree directory and its contents are left in place: only the `.git`
-/// gitlink and Git's bookkeeping under `.git/worktrees/` are removed. This is
-/// the inverse of [`create_worktree()`], which likewise only sets those up.
+/// gitlink and Git's bookkeeping under `.git/worktrees/<name>` are removed.
+/// This is the inverse of [`create_worktree()`], which likewise only sets those
+/// up.
 ///
-/// The gitlink is removed before the bookkeeping is pruned, so an error means
-/// either that nothing was done, or that the worktree is already disconnected
-/// and only stale metadata remains. Neither is worth failing a command over,
-/// so callers may treat all errors as non-fatal.
+/// Only this worktree's bookkeeping is touched. `git worktree prune` would
+/// remove the metadata of every worktree whose directory happens to be
+/// unreadable at that moment — on a network mount, mid-`chmod`, or being
+/// moved — and those worktrees then silently lose their Git colocation while
+/// jj keeps using them. The metadata directory the gitlink names is removed
+/// only if its `gitdir` file points back at this worktree's `.git`: a gitlink
+/// copied from another worktree, or a symlink to another worktree's gitlink,
+/// names that worktree's metadata.
+///
+/// The gitlink is removed before the bookkeeping, so an error means either
+/// that nothing was done, or that the worktree is already disconnected and
+/// only stale metadata remains. Git still has the worktree registered in both
+/// cases, so callers must surface the failure rather than report a clean
+/// disconnect. The exceptions are [`GitUnlinkWorktreeError::NotALinkedWorktree`]:
+/// the `.git` file names something other than this worktree's metadata in
+/// this repository, and it is left alone; and
+/// [`GitUnlinkWorktreeError::RemoveStaleGitLink`]: the gitlink's Git directory
+/// no longer exists, so Git has nothing registered for it, but the gitlink
+/// could not be removed. A gitlink whose Git directory no longer exists is
+/// otherwise removed and counts as disconnected.
 pub fn unlink_worktree(
     store: &Store,
-    subprocess_options: GitSubprocessOptions,
     worktree_path: &Path,
 ) -> Result<bool, GitUnlinkWorktreeError> {
     let dot_git = worktree_path.join(".git");
-    if !dot_git.is_file() {
-        return Ok(false);
+    // A missing gitlink means there is no Git worktree to disconnect; any other
+    // failure to look at it (unreadable directory) must surface, not read as
+    // "nothing to do". A symlinked gitlink is followed, as Git does.
+    match std::fs::metadata(&dot_git) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(GitUnlinkWorktreeError::ReadGitLink(PathError {
+                path: dot_git,
+                source,
+            }));
+        }
     }
     let git_backend = get_git_backend(store)?;
+    let worktree_repo = match git_backend.open_git_repo_at_workdir(worktree_path) {
+        Ok(repo) => repo,
+        // The gitlink names a Git directory that no longer exists, as a
+        // repository-wide `git worktree prune` or `git gc` leaves behind. Git
+        // has nothing registered for it; only the dangling gitlink is left.
+        Err(GitRepoAtWorkdirError::NotFound { .. }) => {
+            std::fs::remove_file(&dot_git)
+                .context(&dot_git)
+                .map_err(GitUnlinkWorktreeError::RemoveStaleGitLink)?;
+            return Ok(true);
+        }
+        // The gitlink belongs to another repository: not ours to disconnect.
+        Err(GitRepoAtWorkdirError::Unrelated { .. }) => {
+            return Err(GitUnlinkWorktreeError::NotALinkedWorktree(
+                worktree_path.to_owned(),
+            ));
+        }
+        Err(err @ GitRepoAtWorkdirError::Other(_)) => {
+            return Err(GitUnlinkWorktreeError::Git(err.into()));
+        }
+    };
+    // For a linked worktree, gix's `git_dir()` is the admin directory the
+    // gitlink names, `<common_dir>/worktrees/<name>`. Anything else — the main
+    // worktree, a submodule's gitlink — is not ours to disconnect. gix reports
+    // `common_dir()` relative to the admin dir (`worktrees/<name>/../..`), so
+    // both sides are canonicalized before comparing.
+    let metadata_dir = worktree_repo.git_dir().to_owned();
+    let worktrees_dir = worktree_repo.common_dir().join("worktrees");
+    drop(worktree_repo);
+    let is_linked = match (
+        metadata_dir.parent().map(dunce::canonicalize),
+        dunce::canonicalize(&worktrees_dir),
+    ) {
+        (Some(Ok(parent)), Ok(worktrees_dir)) => parent == worktrees_dir,
+        _ => false,
+    };
+    if !is_linked || !is_own_worktree_metadata(worktree_path, &metadata_dir)? {
+        return Err(GitUnlinkWorktreeError::NotALinkedWorktree(
+            worktree_path.to_owned(),
+        ));
+    }
     // `git worktree remove` isn't used because it deletes the directory
     // contents, and forgetting a workspace should preserve its files.
     std::fs::remove_file(&dot_git)
         .context(&dot_git)
         .map_err(GitUnlinkWorktreeError::RemoveGitLink)?;
-    // TODO: `git worktree prune` removes metadata for all worktrees whose
-    // working directories are missing, not just the one we removed. Ideally
-    // we'd target only the specific worktree.
-    let git_ctx = GitSubprocessContext::from_git_backend(git_backend, subprocess_options);
-    git_ctx.spawn_worktree_prune()?;
+    std::fs::remove_dir_all(&metadata_dir)
+        .context(&metadata_dir)
+        .map_err(GitUnlinkWorktreeError::RemoveMetadata)?;
     Ok(true)
+}
+
+/// Whether the linked worktree metadata directory `metadata_dir` belongs to
+/// the worktree at `worktree_path`.
+///
+/// Git records the path of the worktree's `.git` in `<metadata_dir>/gitdir`:
+/// absolute, or relative to `metadata_dir` with `worktree.useRelativePaths`.
+/// Only the directories are canonicalized, not the `.git` entry itself, so a
+/// `.git` that is a symlink to another worktree's gitlink does not match that
+/// worktree's record. A missing record, or one naming a directory that cannot
+/// be resolved, is not this worktree's.
+fn is_own_worktree_metadata(
+    worktree_path: &Path,
+    metadata_dir: &Path,
+) -> Result<bool, GitUnlinkWorktreeError> {
+    let gitdir_file = metadata_dir.join("gitdir");
+    let recorded = match std::fs::read(&gitdir_file) {
+        Ok(recorded) => recorded,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(GitUnlinkWorktreeError::ReadMetadata(PathError {
+                path: gitdir_file,
+                source,
+            }));
+        }
+    };
+    let Ok(recorded) = crate::file_util::path_from_bytes(recorded.trim_ascii_end()) else {
+        return Ok(false);
+    };
+    let recorded = metadata_dir.join(recorded);
+    let (Some(recorded_dir), Some(recorded_name)) = (recorded.parent(), recorded.file_name())
+    else {
+        return Ok(false);
+    };
+    match (
+        dunce::canonicalize(recorded_dir),
+        dunce::canonicalize(worktree_path),
+    ) {
+        (Ok(recorded_dir), Ok(worktree_dir)) => {
+            Ok(recorded_name == ".git" && recorded_dir == worktree_dir)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Error from resetting Git HEAD and index.
