@@ -72,7 +72,12 @@ gix = { version = "0.90.0", default-features = false, features = [
     "sha1",
     "sha256",
 ] }
+gix-attributes = { version = "0.37.1" }
 gix-ignore = { version = "0.24.0" }
+# `parallel` makes `gix-attributes`' names `Arc`-backed, so `GitAttributes` can
+# be shared across snapshot threads even when `gix` (which enables it too) is
+# not built.
+gix-parallel = { version = "0.50.0", features = ["parallel"] }
 globset = "0.4.18"
 hashbrown = { version = "0.17.1", default-features = false, features = ["inline-more"] }
 hegeltest = "0.54.1"

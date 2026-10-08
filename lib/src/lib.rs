@@ -22,6 +22,7 @@ pub mod absorb;
 pub mod annotate;
 pub use jj_core::backend;
 pub mod bisect;
+pub use jj_config::command_config;
 pub use jj_core::commit;
 pub mod commit_builder;
 pub use jj_config::config;
@@ -55,6 +56,7 @@ pub mod git;
 pub use jj_git_backend::git_backend;
 #[cfg(feature = "git")]
 mod git_subprocess;
+pub use jj_working_copy::gitattributes;
 pub use jj_working_copy::gitignore;
 pub mod gpg_signing;
 pub use jj_core::graph;

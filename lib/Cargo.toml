@@ -22,6 +22,11 @@ include = [
     "!*.snap*",
 ]
 
+[[bin]]
+name = "fake-filter"
+path = "testing/fake-filter.rs"
+required-features = ["test-fakes"]
+
 [[test]]
 name = "runner"
 
@@ -29,6 +34,7 @@ name = "runner"
 async-trait = { workspace = true }
 blake2 = { workspace = true }
 bstr = { workspace = true }
+clap = { workspace = true, optional = true }
 digest = { workspace = true }
 either = { workspace = true }
 futures = { workspace = true }
@@ -55,6 +61,7 @@ rayon = { workspace = true }
 ref-cast = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
+shlex = { workspace = true }
 smallvec = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
@@ -73,6 +80,10 @@ rustversion = { workspace = true }
 test-case = { workspace = true }
 testutils = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
+toml = { workspace = true }
+tracing-subscriber = { workspace = true }
+# https://github.com/rust-lang/cargo/issues/2911#issuecomment-1483256987
+jj-lib = { path = ".", features = ["test-fakes"], default-features = false }
 
 [target.'cfg(unix)'.dev-dependencies]
 nix = { workspace = true, features = [ "fs" ] }
@@ -82,6 +93,7 @@ default = ["git"]
 git = ["dep:gix", "jj-simple-stores/git", "dep:jj-git-backend"]
 watchman = ["jj-local-working-copy/watchman"]
 testing = ["git", "jj-default-index/testing", "jj-git-backend/testing"]
+test-fakes = ["testing", "dep:clap"]
 
 [lints]
 workspace = true

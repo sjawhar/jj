@@ -18,5 +18,7 @@
 #![forbid(unsafe_code)]
 #![deny(unused_must_use)]
 
+pub mod filter;
+pub mod gitattributes;
 pub mod gitignore;
 pub mod working_copy;

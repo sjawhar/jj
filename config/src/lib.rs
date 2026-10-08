@@ -18,6 +18,7 @@
 #![forbid(unsafe_code)]
 #![deny(unused_must_use)]
 
+pub mod command_config;
 pub mod config;
 mod config_resolver;
 pub mod fmt_util;

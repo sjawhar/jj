@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::error;
-use std::error::Error as _;
+use std::error::Error;
 use std::fmt;
 use std::io;
 use std::io::Write as _;
@@ -43,6 +43,7 @@ use jj_lib::fileset::FilesetParseErrorKind;
 use jj_lib::fix::FixError;
 use jj_lib::gitignore::GitIgnoreError;
 use jj_lib::index::IndexError;
+use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_heads_store::OpHeadsStoreError;
 use jj_lib::op_store::OpStoreError;
 use jj_lib::op_walk::OpsetEvaluationError;
@@ -64,8 +65,11 @@ use jj_lib::template_parser::TemplateParseError;
 use jj_lib::template_parser::TemplateParseErrorKind;
 use jj_lib::trailer::TrailerParseError;
 use jj_lib::transaction::TransactionCommitError;
+use jj_lib::ui_path::RepoPathUiConverter;
 use jj_lib::ui_path::UiPathParseError;
 use jj_lib::view::RenameWorkspaceError;
+use jj_lib::working_copy::CheckoutError;
+use jj_lib::working_copy::FilterIgnoreReason;
 use jj_lib::working_copy::ResetError;
 use jj_lib::working_copy::SnapshotError;
 use jj_lib::working_copy::WorkingCopyStateError;
@@ -159,6 +163,59 @@ impl CommandError {
     pub fn extend_hints(&mut self, hints: impl IntoIterator<Item = String>) {
         self.hints
             .extend(hints.into_iter().map(ErrorHint::PlainText));
+    }
+
+    pub fn from_checkout_error(
+        err: CheckoutError,
+        commit_id: &CommitId,
+        path_converter: &RepoPathUiConverter,
+    ) -> Self {
+        Self::try_into_conversion_error(err, Some(path_converter)).unwrap_or_else(|err| {
+            internal_error_with_message(
+                format!("Failed to check out commit {}", commit_id.hex()),
+                err,
+            )
+        })
+    }
+
+    pub fn from_snapshot_error(err: SnapshotError, path_converter: &RepoPathUiConverter) -> Self {
+        Self::snapshot_error(err, Some(path_converter))
+    }
+
+    fn snapshot_error(err: SnapshotError, path_converter: Option<&RepoPathUiConverter>) -> Self {
+        Self::try_into_conversion_error(err, path_converter).unwrap_or_else(|err| {
+            internal_error_with_message("Failed to snapshot the working copy", err)
+        })
+    }
+
+    /// Makes a user error of a failed filter command in the source chain of
+    /// `err`, naming the file through `path_converter` if given, else by its
+    /// repository path.
+    fn try_into_conversion_error<E>(
+        err: E,
+        path_converter: Option<&RepoPathUiConverter>,
+    ) -> Result<Self, E>
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        let source = err;
+        let mut maybe_err: Option<&dyn Error> = Some(&source);
+        while let Some(err) = maybe_err {
+            if let Some(FilterIgnoreReason::FilterCommandFailed {
+                path, filter_name, ..
+            }) = err.downcast_ref::<FilterIgnoreReason>()
+            {
+                let path = match path_converter {
+                    Some(path_converter) => path_converter.format_file_path(path),
+                    None => path.as_internal_file_string().to_owned(),
+                };
+                return Ok(user_error(format!(
+                    "Failed to call the {filter_name} filter to convert the {path} file."
+                )));
+            }
+            maybe_err = err.source();
+        }
+        Err(source)
     }
 }
 
@@ -288,7 +345,9 @@ impl From<RunnerError> for CommandError {
             }
             RunnerError::GitImportExportLock(_) => user_error(err),
             RunnerError::InvalidImmutableHeads(_) => config_error(err),
-            RunnerError::CheckOut { .. } => internal_error(err),
+            RunnerError::CheckOut { .. } => {
+                Self::try_into_conversion_error(err, None).unwrap_or_else(internal_error)
+            }
             RunnerError::StaleWorkingCopy(err) => match err {
                 StaleWorkingCopyError::Stale { wc_op_id } => user_error(format!(
                     "The working copy is stale (not updated since operation {}).",
@@ -543,7 +602,7 @@ impl From<OpsetEvaluationError> for CommandError {
 
 impl From<SnapshotError> for CommandError {
     fn from(err: SnapshotError) -> Self {
-        internal_error_with_message("Failed to snapshot the working copy", err)
+        Self::snapshot_error(err, None)
     }
 }
 

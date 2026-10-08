@@ -20,10 +20,24 @@ include = [
 
 [dependencies]
 async-trait = { workspace = true }
+bstr = { workspace = true }
+futures = { workspace = true }
+gix-attributes = { workspace = true }
 gix-ignore = { workspace = true }
+gix-parallel = { workspace = true }
+itertools = { workspace = true }
 jj-config = { workspace = true }
 jj-core = { workspace = true }
+serde = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+indoc = { workspace = true }
+jj-local-util = { workspace = true }
+pollster = { workspace = true }
+tempfile = { workspace = true }
+test-case = { workspace = true }
 
 [lints]
 workspace = true
