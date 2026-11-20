@@ -115,8 +115,12 @@ where
             ));
         }
 
-        let object_data = &self.data[pack_offset..];
-        data::Entry::from_bytes(object_data, offset, self.object_hash)
+        // Patched in this tree: marks the header that `Entry::from_bytes()` read.
+        self.data.read_from(pack_offset, |object_data| {
+            let entry = data::Entry::from_bytes(object_data, offset, self.object_hash);
+            let consumed = entry.as_ref().map_or(0, data::Entry::header_size);
+            (entry, consumed)
+        })
     }
 
     /// Decompress the object expected at the given data offset, sans pack header. This information is only
@@ -148,10 +152,16 @@ where
         inflate: &mut gix_zlib::Inflate,
         out: &mut [u8],
     ) -> Result<(usize, usize)> {
-        let input = self.entry_data(data_offset)?;
+        let offset = self.entry_offset(data_offset)?;
         inflate.reset();
-        let (status, consumed_in, consumed_out) = inflate
-            .once(input, out)
+        // Patched in this tree: marks the compressed bytes that inflate consumed.
+        let (status, consumed_in, consumed_out) = self
+            .data
+            .read_from(offset, |compressed| {
+                let result = inflate.once(compressed, out);
+                let consumed = result.as_ref().map_or(0, |&(_, consumed_in, _)| consumed_in);
+                (result, consumed)
+            })
             .or_raise(|| message("Failed to decompress pack entry"))?;
         if status != gix_zlib::Status::StreamEnd || consumed_out != out.len() {
             bail!(corruption(
@@ -171,22 +181,29 @@ where
         inflate: &mut gix_zlib::Inflate,
         out: &mut [u8],
     ) -> Result<(gix_zlib::Status, usize, usize)> {
-        let input = self.entry_data(data_offset)?;
+        let offset = self.entry_offset(data_offset)?;
         inflate.reset();
-        inflate
-            .prefix(input, out)
+        // Patched in this tree: marks the compressed bytes that inflate consumed.
+        self.data
+            .read_from(offset, |compressed| {
+                let result = inflate.prefix(compressed, out);
+                let consumed = result.as_ref().map_or(0, |&(_, consumed_in, _)| consumed_in);
+                (result, consumed)
+            })
             .or_raise(|| message("Failed to decompress pack entry"))
     }
 
-    /// Return the pack data from `data_offset`, where the compressed entry data starts, to the pack end
-    fn entry_data(&self, data_offset: data::Offset) -> Result<&[u8]> {
+    /// Return the offset of the pack data at `data_offset`, where the compressed entry data starts.
+    ///
+    /// Patched in this tree: the bytes are read through [`crate::FileData::read_from()`], which marks them.
+    fn entry_offset(&self, data_offset: data::Offset) -> Result<usize> {
         let offset: usize = data_offset.try_into().expect("offset representable by machine");
         if offset >= self.data.len() {
             bail!(corruption(
                 "Pack entry is truncated: an entry data offset pointing beyond pack data"
             ));
         }
-        Ok(&self.data[offset..])
+        Ok(offset)
     }
 
     /// Decode an entry, resolving delta's as needed, while growing the `out` vector if there is not enough
@@ -445,7 +462,7 @@ where
 
         // From oldest to most recent, apply all deltas, swapping the buffer back and forth
         // TODO: once we have more tests, we could optimize this memory-intensive work to
-        //       analyse the delta-chains to only copy data once - after all, with 'copy-from-base' deltas,
+        //       analyse the delta-chains to only copy data once - after all, with 'copy-from-base' deltas, (codespell:ignore analyse)
         //       all data originates from one base at some point.
         // `out` is: [source-buffer][target-buffer][max-delta-instructions-buffer]
         let (buffers, instructions) = out.split_at_mut(second_buffer_end);

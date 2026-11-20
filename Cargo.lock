@@ -396,6 +396,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "chunked-mmap"
+version = "0.48.0"
+dependencies = [
+ "libc",
+ "memmap2",
+ "tempfile",
+]
+
+[[package]]
 name = "ciborium"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1879,6 +1888,7 @@ name = "gix-pack"
 version = "0.77.0"
 dependencies = [
  "bstr",
+ "chunked-mmap",
  "clru",
  "crc32fast",
  "criterion",
@@ -1904,6 +1914,7 @@ dependencies = [
  "prodash",
  "serde",
  "smallvec",
+ "tempfile",
  "uluru",
 ]
 
