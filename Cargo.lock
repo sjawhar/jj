@@ -1414,9 +1414,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi 6.0.0",
  "rand_core 0.10.1",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1483,6 +1485,7 @@ dependencies = [
  "bstr",
  "gix-date",
  "gix-error",
+ "serde",
 ]
 
 [[package]]
@@ -1591,6 +1594,7 @@ dependencies = [
  "gix-error",
  "itoa",
  "jiff 0.2.46",
+ "serde",
 ]
 
 [[package]]
@@ -1600,6 +1604,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2c794988335792f85c3ca79c385c950b3a921a71ba3df361cb1f9e5b6bd4a6e4"
 dependencies = [
  "bstr",
+ "getrandom 0.4.3",
  "gix-attributes",
  "gix-command",
  "gix-error",
@@ -1720,6 +1725,7 @@ dependencies = [
  "faster-hex",
  "gix-error",
  "gix-utils",
+ "serde",
  "sha1dc",
  "sha2 0.11.0",
 ]
@@ -1839,6 +1845,7 @@ dependencies = [
  "gix-utils",
  "gix-validate",
  "itoa",
+ "serde",
  "smallvec",
 ]
 
@@ -1870,23 +1877,32 @@ dependencies = [
 [[package]]
 name = "gix-pack"
 version = "0.77.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2ef461798b1e6cb652192c69dfc9658dfc1bab457ef812dd1ab85d75104cbef"
 dependencies = [
+ "bstr",
  "clru",
  "crc32fast",
+ "criterion",
  "crossbeam-deque",
+ "document-features",
  "gix-chunk",
+ "gix-diff",
  "gix-error",
  "gix-hash",
  "gix-hashtable",
  "gix-object",
  "gix-parallel",
  "gix-path",
+ "gix-tempfile",
  "gix-trace",
+ "gix-traverse",
  "gix-utils",
  "gix-zlib",
+ "insta",
+ "maplit",
  "memmap2",
+ "parking_lot",
+ "prodash",
+ "serde",
  "smallvec",
  "uluru",
 ]
@@ -2263,6 +2279,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c5b29808570149d86f417184605111ede9dda5aa06015e9ea6da07f0c3ca41e"
 dependencies = [
  "gix-error",
+ "serde",
  "zlib-rs",
 ]
 
@@ -4021,6 +4038,7 @@ version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf52d87428247c5aa3760ac8e7d8b13ec7b3579b955a8c3f311668b6860acba5"
 dependencies = [
+ "log",
  "parking_lot",
 ]
 
