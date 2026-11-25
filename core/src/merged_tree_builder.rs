@@ -105,6 +105,25 @@ impl MergedTreeBuilder {
         Ok(())
     }
 
+    /// Set an override compared to the base tree, as
+    /// [`Self::set_or_remove_merge()`] does, except that an unresolved
+    /// `values` may hold trees among its terms, as a path does that is a file
+    /// on one side of a conflict and a directory on another. Only
+    /// [`Self::write_tree_no_resolve()`] and [`Self::write_tree_resolved()`]
+    /// write such an override, term by term.
+    pub fn set_or_remove_terms(
+        &mut self,
+        path: RepoPathBuf,
+        values: MergedTreeValue,
+    ) -> Result<(), ConflictArityMismatchError> {
+        assert!(!path.is_root());
+        if !(values.is_resolved() || values.num_sides() == self.base_tree.tree_ids().num_sides()) {
+            return Err(ConflictArityMismatchError);
+        }
+        self.overrides.insert(path, values);
+        Ok(())
+    }
+
     /// Create new tree(s) from the base tree(s) and overrides.
     pub async fn write_tree(self) -> BackendResult<MergedTree> {
         if self.overrides.is_empty() {
@@ -118,6 +137,57 @@ impl MergedTreeBuilder {
         }
         let (labels, new_tree_ids) = labels.simplify_with(&new_tree_ids);
         Ok(MergedTree::new(store, new_tree_ids, labels))
+    }
+
+    /// Create new tree(s) from the base tree(s) and overrides, without
+    /// attempting to resolve any conflict: each term of the result is the
+    /// base tree's term with the overrides' same term written over it, so an
+    /// override that is a conflict is written as it is, also where it holds
+    /// trees (see [`Self::set_or_remove_terms()`]). The result's terms are
+    /// only simplified.
+    pub async fn write_tree_no_resolve(self) -> BackendResult<MergedTree> {
+        if self.overrides.is_empty() {
+            return Ok(self.base_tree);
+        }
+        let store = self.base_tree.store().clone();
+        let labels = self.base_tree.labels().clone();
+        let new_tree_ids = if self.overrides.values().all(|values| values.is_resolved()) {
+            self.write_merged_trees().await?
+        } else {
+            let base_tree_ids = self.base_tree.tree_ids().clone();
+            let mut term_ids = Vec::new();
+            for (index, base_tree_id) in base_tree_ids.iter().enumerate() {
+                let base_tree = MergedTree::resolved(store.clone(), base_tree_id.clone());
+                let mut builder = Self::new(base_tree);
+                for (path, values) in &self.overrides {
+                    let value = match values.as_resolved() {
+                        Some(value) => value.clone(),
+                        None => values.iter().nth(index).expect("same arity").clone(),
+                    };
+                    builder.set_or_remove(path.clone(), value);
+                }
+                let tree_ids = builder.write_merged_trees().await?;
+                term_ids.push(tree_ids.into_resolved().expect("one term over one tree"));
+            }
+            Merge::from_vec(term_ids)
+        };
+        let (labels, new_tree_ids) = labels.simplify_with(&new_tree_ids);
+        match new_tree_ids.into_resolved() {
+            Ok(tree_id) => Ok(MergedTree::resolved(store, tree_id)),
+            Err(tree_ids) => Ok(MergedTree::new(store, tree_ids, labels)),
+        }
+    }
+
+    /// Create new tree(s) from the base tree(s) and overrides as
+    /// [`Self::write_tree_no_resolve()`] does, then resolve the conflicts of
+    /// the result where it has any.
+    pub async fn write_tree_resolved(self) -> BackendResult<MergedTree> {
+        let tree = self.write_tree_no_resolve().await?;
+        if tree.has_conflict() {
+            tree.resolve().await
+        } else {
+            Ok(tree)
+        }
     }
 
     async fn write_merged_trees(mut self) -> BackendResult<Merge<TreeId>> {

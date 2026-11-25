@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::iter;
 use std::slice;
 
 use futures::StreamExt as _;
@@ -29,6 +30,8 @@ use itertools::Itertools as _;
 use jj_core::backend::BackendError;
 use jj_core::backend::BackendResult;
 use jj_core::backend::CommitId;
+use jj_core::backend::MergedTreeValue;
+use jj_core::backend::MergedTreeValueExt as _;
 use jj_core::commit::Commit;
 use jj_core::commit::CommitIteratorExt as _;
 use jj_core::commit::conflict_label_for_commits;
@@ -42,8 +45,11 @@ use jj_core::matchers::Visit;
 use jj_core::merge::Diff;
 use jj_core::merge::Merge;
 use jj_core::merged_tree::MergedTree;
+use jj_core::merged_tree_builder::MergedTreeBuilder;
 use jj_core::repo_path::RepoPath;
+use jj_core::repo_path::RepoPathBuf;
 use jj_core::revset_backend::RevsetStreamExt as _;
+use jj_core::virtual_base;
 
 use crate::commit_builder::CommitBuilder;
 use crate::repo::MutableRepo;
@@ -55,12 +61,334 @@ pub async fn merge_commit_trees(repo: &dyn Repo, commits: &[Commit]) -> BackendR
     jj_core::commit::merge_commit_trees(repo.store(), repo.index(), commits).await
 }
 
-/// Merges `commits` without attempting to resolve file conflicts.
+/// Merges `commits` without attempting to resolve file conflicts in the
+/// result.
+///
+/// The merge bases of `commits` are still merged and resolved, which writes
+/// trees and files to the store, and a virtual merge base can be written to the
+/// store as a file (see [`crate::virtual_base::virtual_merge_base`]). Only the
+/// outer merge is left unresolved.
 pub async fn merge_commit_trees_no_resolve(
     repo: &dyn Repo,
     commits: &[Commit],
 ) -> BackendResult<MergedTree> {
     jj_core::commit::merge_commit_trees_no_resolve(repo.store(), repo.index(), commits).await
+}
+
+/// The merge of the trees of `parents`, as [`merge_commit_trees`] gives it,
+/// and, where they are two or more, the same merge left unresolved, which it
+/// is the resolution of (see `MergedTree::merge_with_unresolved`).
+async fn merge_parents(
+    repo: &dyn Repo,
+    parents: &[Commit],
+) -> BackendResult<(MergedTree, Option<MergedTree>)> {
+    if parents.len() < 2 {
+        return Ok((merge_commit_trees(repo, parents).await?, None));
+    }
+    let unresolved = merge_commit_trees_no_resolve(repo, parents).await?;
+    let resolved = unresolved.clone().resolve().await?;
+    Ok((resolved, Some(unresolved)))
+}
+
+/// A tree of a merge, with its label and the unresolved merge that it is the
+/// resolution of, if any (see `MergedTree::merge_with_unresolved`).
+type MergeInput = (MergedTree, String, Option<MergedTree>);
+
+/// The two trees of the merge that rebases a commit from `old_parents` onto
+/// `new_parents` before the commit's own tree: the new parents' merge, then
+/// the old parents' merge, each with its label and its unresolved merge, so
+/// that where the merge replaces a virtual merge base, the parents' merges
+/// enter as their terms (see [`merge_parents`]).
+async fn rebase_parent_terms(
+    repo: &dyn Repo,
+    old_parents: &[Commit],
+    new_parents: &[Commit],
+) -> BackendResult<(MergeInput, MergeInput)> {
+    let ((old_base, old_unresolved), (new_base, new_unresolved)) = try_join!(
+        merge_parents(repo, old_parents),
+        merge_parents(repo, new_parents)
+    )?;
+    let new_label = format!(
+        "{} (rebase destination)",
+        conflict_label_for_commits(new_parents)
+    );
+    let old_label = format!(
+        "{} (parents of rebased revision)",
+        conflict_label_for_commits(old_parents)
+    );
+    Ok((
+        (new_base, new_label, new_unresolved),
+        (old_base, old_label, old_unresolved),
+    ))
+}
+
+/// A source of a squash, with its selected changes.
+struct SourceCommit<'a> {
+    commit: &'a CommitWithSelection,
+    /// The selected changes: the merge of the commit's parents and the
+    /// selected tree, each with its label.
+    diff: Diff<(MergedTree, String)>,
+    /// Whether the squash abandons the commit; otherwise it rewrites the
+    /// commit without the selected changes.
+    abandon: bool,
+}
+
+/// The tree of `destination` once `sources` are squashed into it, where it
+/// descends from at least one of them that merges three or more commits
+/// (`merge_sources`). `rewrites` holds each commit that the squash rewrote
+/// before this, with the commit that it became: the sources that it did not
+/// abandon, and their descendants, `destination` among them, which became
+/// `rewritten_destination`.
+///
+/// jj squashes into a descendant in two merges: the rebase of each
+/// descendant takes the selected changes out of it, and the selected changes
+/// are then made to the rebased destination. Each merge resolves what it can
+/// before the next starts, and a source that merges three or more commits
+/// makes its changes against the merge of its parents, which can be a
+/// conflict: resolved apart, the two merges can leave a value that no commit
+/// held, such as a merge base's own base.
+///
+/// So the tree is also built in one merge. Its terms are `destination`'s own
+/// tree, the change that the squash's rebase made to it, and the selected
+/// changes. The change of the rebase is found from `destination` up, through
+/// whatever commits the squash rebased: a commit whose parents the squash
+/// abandoned got those commits' own parents in their place, so the merge of
+/// its parents changed from the old ones' to those; and a commit of which
+/// one parent was rebased, or rewritten, changed as that parent did, which
+/// is followed in turn. (Where two or more parents were rebased, the merges
+/// of the parents before and after are the terms, the rebased parents as
+/// they are.) The merge of the parents of a source that merges three or more
+/// commits is one term wherever it comes up, with a virtual merge base at
+/// each path where it is a conflict of files (see [`with_virtual_bases`]):
+/// the selected changes are made against it, as the merge of two commits
+/// whose merge bases disagree is made against theirs, and the terms that
+/// take the changes out and put them back cancel.
+///
+/// The one merge decides the paths where it has a virtual merge base to work
+/// with: where the parents of such a source hold a conflict of files (each
+/// term a file or absent), and where it replaced a virtual merge base with
+/// the terms that it stands for. Every other path keeps the value that jj's
+/// two merges give.
+async fn squash_into_descendant(
+    repo: &dyn Repo,
+    destination: &Commit,
+    rewritten_destination: &Commit,
+    destination_label: String,
+    sources: &[SourceCommit<'_>],
+    merge_sources: &HashSet<CommitId>,
+    rewrites: &[(Commit, Commit)],
+) -> BackendResult<MergedTree> {
+    let two_merges = MergedTree::merge(Merge::from_diffs(
+        (rewritten_destination.tree(), destination_label.clone()),
+        sources.iter().map(|source| source.diff.clone()),
+    ))
+    .await?;
+    let destination_tree = destination.tree();
+    // The selected changes of each source as terms, and, for each source that
+    // merges three or more commits, the ids of its parents with the term
+    // that their merge is.
+    let mut changes: Vec<Diff<MergeInput>> = vec![];
+    let mut merged_parents: Vec<(&[CommitId], MergeInput)> = vec![];
+    let mut paths = vec![];
+    for source in sources {
+        let (parent_tree, parent_label) = source.diff.before.clone();
+        let (selected_tree, selected_label) = source.diff.after.clone();
+        let parent_term = if merge_sources.contains(source.commit.commit.id()) {
+            let (parent_tree, based) =
+                with_virtual_bases(parent_tree, &selected_tree, &destination_tree).await?;
+            paths.extend(based);
+            let parent_term = (parent_tree, parent_label, None);
+            merged_parents.push((source.commit.commit.parent_ids(), parent_term.clone()));
+            parent_term
+        } else {
+            (parent_tree, parent_label, None)
+        };
+        changes.push(Diff::new(
+            parent_term,
+            (selected_tree, selected_label, None),
+        ));
+    }
+    // The merge of `commits` as a term: `term`, or the term of a source's
+    // parents if they are `commits`.
+    let parents_term = |commits: &[Commit], term: MergeInput| {
+        let merged = merged_parents
+            .iter()
+            .find(|(ids, _)| commits.iter().map(|commit| commit.id()).eq(*ids));
+        merged.map_or(term, |(_, term)| term.clone())
+    };
+    // The commit that each rewritten commit was at first, and the one that
+    // each commit became at last.
+    let was: HashMap<&CommitId, &Commit> =
+        rewrites.iter().map(|(old, new)| (new.id(), old)).collect();
+    let became: HashMap<&CommitId, &Commit> =
+        rewrites.iter().map(|(old, new)| (old.id(), new)).collect();
+    // The changes that the squash's rebase made to the destination's tree,
+    // from the destination up.
+    let mut rebase_changes: Vec<Diff<MergeInput>> = vec![];
+    let mut commit = destination.clone();
+    loop {
+        let kept_source = sources
+            .iter()
+            .position(|source| !source.abandon && source.commit.commit.id() == commit.id());
+        if let Some(source) = kept_source {
+            // The squash took the selected changes out of the source.
+            rebase_changes.push(changes[source].clone().invert());
+        }
+        let rebased = followed(&commit, &became).clone();
+        if rebased.id() == commit.id() {
+            break;
+        }
+        let (old_parents, new_parents) = try_join!(commit.parents(), rebased.parents())?;
+        let were = new_parents
+            .iter()
+            .map(|parent| followed(parent, &was).clone())
+            .collect_vec();
+        if !were.iter().ids().eq(old_parents.iter().ids()) {
+            // Parents that the squash abandoned gave way to their own.
+            let (after, before) = rebase_parent_terms(repo, &old_parents, &were).await?;
+            rebase_changes.push(Diff::new(before, parents_term(&were, after)));
+        }
+        let mut changed = iter::zip(&were, &new_parents).filter(|(was, now)| was.id() != now.id());
+        match (changed.next(), changed.next()) {
+            (None, _) => break,
+            (Some((was, _)), None) => commit = was.clone(),
+            (Some(_), Some(_)) => {
+                let (after, before) = rebase_parent_terms(repo, &were, &new_parents).await?;
+                rebase_changes.push(Diff::new(parents_term(&were, before), after));
+                break;
+            }
+        }
+    }
+    // The destination's rebased tree as terms, the outermost change of the
+    // rebase first, as a rebase puts its new parents first: each change's
+    // new side, then its old side, then the next change, and the
+    // destination's own tree last.
+    let mut terms = vec![(destination_tree, destination_label, None)];
+    for change in rebase_changes {
+        terms.extend([change.before, change.after]);
+    }
+    let mut terms = terms.into_iter().rev();
+    let first = terms.next().expect("the destination's tree");
+    let rebase = terms
+        .tuples()
+        .map(|(before, after)| Diff::new(before, after));
+    let merge = Merge::from_diffs(first, rebase.chain(changes));
+    let (one_merge, replaced) = MergedTree::merge_replacing(merge, &[], true).await?;
+    paths.extend(replaced);
+    with_values_at(two_merges, &one_merge, &paths).await
+}
+
+/// The commit that `commit` leads to through `links`, which give, by a
+/// commit's id, the commit that it was, or the one that it became.
+fn followed<'a>(mut commit: &'a Commit, links: &HashMap<&CommitId, &'a Commit>) -> &'a Commit {
+    while let Some(&next) = links.get(commit.id()) {
+        commit = next;
+    }
+    commit
+}
+
+/// `tree`, the merge of the parents of a commit that merges three or more
+/// commits, with a virtual merge base in place of each conflict of files
+/// (see [`virtual_base::virtual_merge_base`]), and the paths of those: the
+/// tree against which the commit's changes are merged into `side2` where
+/// `side1` is the commit's selected tree, as the merge of two commits is
+/// made against the merge of their merge bases. Its marker lines are no line
+/// of a side of `side1` or of `side2` there; a base of theirs can be the
+/// same virtual merge base.
+async fn with_virtual_bases(
+    tree: MergedTree,
+    side1: &MergedTree,
+    side2: &MergedTree,
+) -> BackendResult<(MergedTree, Vec<RepoPathBuf>)> {
+    let sides = |value: MergedTreeValue| {
+        let absent = iter::repeat_n(None, value.removes().len());
+        Merge::from_removes_adds(absent, value.adds().cloned())
+    };
+    let mut bases = vec![];
+    let mut conflicts = tree.conflicts();
+    while let Some((path, value)) = conflicts.next().await {
+        let value = value?;
+        if value.to_file_id_merge().is_none() {
+            continue;
+        }
+        let (value1, value2) = try_join!(side1.path_value(&path), side2.path_value(&path))?;
+        let base = virtual_base::virtual_merge_base(
+            tree.store(),
+            &path,
+            &value,
+            tree.labels(),
+            &sides(value1),
+            &sides(value2),
+        )
+        .await?;
+        bases.push((path, base));
+    }
+    if bases.is_empty() {
+        return Ok((tree, vec![]));
+    }
+    let paths = bases.iter().map(|(path, _)| path.clone()).collect();
+    let mut builder = MergedTreeBuilder::new(tree);
+    for (path, base) in bases {
+        builder.set_or_remove(path, Some(base));
+    }
+    Ok((builder.write_tree_resolved().await?, paths))
+}
+
+/// `tree` with the values that `merged` holds at `paths` written over its own,
+/// resolved where they resolve. Where one of those values is a conflict, its
+/// first term takes the place of `tree`'s first, and its other terms go
+/// after `tree`'s own, each with `merged`'s label for it, so that `tree`'s
+/// conflicts at other paths keep their labels.
+async fn with_values_at(
+    tree: MergedTree,
+    merged: &MergedTree,
+    paths: &[RepoPathBuf],
+) -> BackendResult<MergedTree> {
+    if paths.is_empty() {
+        return Ok(tree);
+    }
+    let mut values = vec![];
+    for path in paths {
+        values.push((path.clone(), merged.path_value(path).await?));
+    }
+    if values.iter().all(|(_, value)| value.is_resolved()) {
+        let mut builder = MergedTreeBuilder::new(tree);
+        for (path, value) in values {
+            builder.set_or_remove(path, value.into_resolved().expect("all resolved"));
+        }
+        return builder.write_tree_resolved().await;
+    }
+    let store = tree.store().clone();
+    let own_sides = tree.tree_ids().num_sides();
+    let num_sides = own_sides + merged.tree_ids().num_sides() - 1;
+    let mut tree_ids = tree.tree_ids().clone();
+    tree_ids.pad_to(num_sides, store.empty_tree_id());
+    let own_labels = tree.labels_by_term("");
+    let merged_labels = merged.labels_by_term("");
+    let labels = own_labels
+        .iter()
+        .chain(&merged_labels.as_slice()[1..])
+        .map(|&label| label.to_owned())
+        .collect_vec();
+    let labels = ConflictLabels::from_merge(Merge::from_vec(labels));
+    let mut builder = MergedTreeBuilder::new(MergedTree::new(store, tree_ids, labels));
+    for (path, value) in values {
+        let value = match value.into_resolved() {
+            Ok(resolved) => Merge::resolved(resolved),
+            Err(conflict) => {
+                let (first, others) = conflict.as_slice().split_first().expect("a term");
+                let absent = iter::repeat_n(None, 2 * (own_sides - 1));
+                let terms = iter::once(first.clone())
+                    .chain(absent)
+                    .chain(others.iter().cloned());
+                Merge::from_vec(terms.collect_vec())
+            }
+        };
+        builder
+            .set_or_remove_terms(path, value)
+            .map_err(|err| BackendError::Other(err.into()))?;
+    }
+    builder.write_tree_resolved().await
 }
 
 /// Restore matching paths from the source into the destination.
@@ -258,34 +586,16 @@ impl<'repo> CommitRewriter<'repo> {
             // We wouldn't need to resolve merge conflicts here if the
             // same-change rule is "keep". See 9d4a97381f30 "rewrite: don't
             // resolve intermediate parent tree when rebasing" for details.
-            let old_base_tree_fut = merge_commit_trees(self.mut_repo, &old_parents);
-            let new_base_tree_fut = merge_commit_trees(self.mut_repo, &new_parents);
-            let old_tree = self.old_commit.tree();
-            let (old_base_tree, new_base_tree) = try_join!(old_base_tree_fut, new_base_tree_fut)?;
-            (
-                old_base_tree.tree_ids() == self.old_commit.tree_ids(),
-                MergedTree::merge(Merge::from_vec(vec![
-                    (
-                        new_base_tree,
-                        format!(
-                            "{} (rebase destination)",
-                            conflict_label_for_commits(&new_parents)
-                        ),
-                    ),
-                    (
-                        old_base_tree,
-                        format!(
-                            "{} (parents of rebased revision)",
-                            conflict_label_for_commits(&old_parents)
-                        ),
-                    ),
-                    (
-                        old_tree,
-                        format!("{} (rebased revision)", self.old_commit.conflict_label()),
-                    ),
-                ]))
-                .await?,
-            )
+            let (new_base, old_base) =
+                rebase_parent_terms(self.mut_repo, &old_parents, &new_parents).await?;
+            let was_empty = old_base.0.tree_ids() == self.old_commit.tree_ids();
+            let old_tree = (
+                self.old_commit.tree(),
+                format!("{} (rebased revision)", self.old_commit.conflict_label()),
+                None,
+            );
+            let merge = Merge::from_diffs(new_base, [Diff::new(old_base, old_tree)]);
+            (was_empty, MergedTree::merge_with_unresolved(merge).await?)
         };
         // Ensure we don't abandon commits with multiple parents (merge commits), even
         // if they're empty.
@@ -1269,11 +1579,6 @@ pub async fn squash_commits<'repo>(
     destination: &Commit,
     keep_emptied: bool,
 ) -> BackendResult<Option<SquashedCommit<'repo>>> {
-    struct SourceCommit<'a> {
-        commit: &'a CommitWithSelection,
-        diff: Diff<(MergedTree, String)>,
-        abandon: bool,
-    }
     let mut source_commits = vec![];
     for source in sources {
         let abandon = !keep_emptied && source.is_full_selection();
@@ -1303,6 +1608,28 @@ pub async fn squash_commits<'repo>(
         return Ok(None);
     }
 
+    // Whether the destination descends from a source, and the sources it
+    // descends from that merge three or more commits, from one lookup of each
+    // source's ancestry.
+    let mut into_descendant = false;
+    let mut merge_sources = HashSet::new();
+    for source in sources {
+        let is_ancestor = repo
+            .index()
+            .is_ancestor(source.commit.id(), destination.id())
+            .await
+            // TODO: indexing error shouldn't be a "BackendError"
+            .map_err(|err| BackendError::Other(err.into()))?;
+        into_descendant |= is_ancestor;
+        if is_ancestor && source.commit.parent_ids().len() > 2 {
+            merge_sources.insert(source.commit.id().clone());
+        }
+    }
+    // Each commit that the squash rewrites, the sources that it keeps and
+    // the commits that it rebases, with the commit that it becomes: only the
+    // squash into a descendant of such a source reads them.
+    let records_rewrites = !merge_sources.is_empty();
+    let mut rewrites = vec![];
     let mut abandoned_commits = vec![];
     for source in &source_commits {
         if source.abandon {
@@ -1316,24 +1643,20 @@ pub async fn squash_commits<'repo>(
                 [source.diff.clone().invert()],
             ))
             .await?;
-            repo.rewrite_commit(&source.commit.commit)
+            let new_source = repo
+                .rewrite_commit(&source.commit.commit)
                 .await
                 .set_tree(new_source_tree)
                 .write()
                 .await?;
+            if records_rewrites {
+                rewrites.push((source.commit.commit.clone(), new_source));
+            }
         }
     }
 
     let mut rewritten_destination = destination.clone();
-    if fallible_any(sources, async |source| {
-        repo.index()
-            .is_ancestor(source.commit.id(), destination.id())
-            .await
-    })
-    .await
-    // TODO: indexing error shouldn't be a "BackendError"
-    .map_err(|err| BackendError::Other(err.into()))?
-    {
+    if into_descendant {
         // If we're moving changes to a descendant, first rebase descendants onto the
         // rewritten sources. Otherwise it will likely already have the content
         // changes we're moving, so applying them will have no effect and the
@@ -1341,6 +1664,9 @@ pub async fn squash_commits<'repo>(
         let immutable = RevsetExpression::none();
         let options = RebaseOptions::default();
         repo.rebase_descendants_with_options(&immutable, &options, |old_commit, rebased_commit| {
+            if records_rewrites && let RebasedCommit::Rewritten(commit) = &rebased_commit {
+                rewrites.push((old_commit.clone(), commit.clone()));
+            }
             if old_commit.id() != destination.id() {
                 return;
             }
@@ -1357,15 +1683,28 @@ pub async fn squash_commits<'repo>(
             .iter()
             .map(|source| source.commit.commit.id().clone()),
     );
-    // Apply the selected changes onto the destination
-    let destination_tree = MergedTree::merge(Merge::from_diffs(
-        (
-            rewritten_destination.tree(),
-            format!("{} (squash destination)", destination.conflict_label()),
-        ),
-        source_commits.into_iter().map(|source| source.diff),
-    ))
-    .await?;
+    let destination_label = format!("{} (squash destination)", destination.conflict_label());
+    let destination_tree = if merge_sources.is_empty() {
+        // Apply the selected changes onto the destination
+        MergedTree::merge(Merge::from_diffs(
+            (rewritten_destination.tree(), destination_label),
+            source_commits.into_iter().map(|source| source.diff),
+        ))
+        .await?
+    } else {
+        // The destination descends from a source that merges three or more
+        // commits: the rebase and the selected changes are also one merge.
+        squash_into_descendant(
+            repo,
+            destination,
+            &rewritten_destination,
+            destination_label,
+            &source_commits,
+            &merge_sources,
+            &rewrites,
+        )
+        .await?
+    };
 
     let commit_builder = repo
         .rewrite_commit(&rewritten_destination)

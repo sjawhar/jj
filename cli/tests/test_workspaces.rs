@@ -3126,7 +3126,9 @@ fn test_workspaces_forget_colocated_pruned_worktree_metadata_in_read_only_dir() 
     let main_repo = git::open(main_dir.root());
     main_dir.write_file("file", "contents");
     main_dir.run_jj(["commit", "-m", "initial"]).success();
-    main_dir.run_jj(["workspace", "add", "-r", "@-", "../pruned"]).success();
+    main_dir
+        .run_jj(["workspace", "add", "-r", "@-", "../pruned"])
+        .success();
     std::fs::remove_dir_all(main_dir.root().join(".git/worktrees/pruned")).unwrap();
     assert_eq!(git_worktree_ids(&main_repo), [] as [String; 0]);
 

@@ -51,6 +51,7 @@ pub mod index_store;
 pub mod iter_util;
 pub mod matchers;
 pub mod merge;
+pub mod merge_rule;
 pub mod merged_tree;
 pub mod merged_tree_builder;
 pub mod object_id;
@@ -73,6 +74,7 @@ mod tree_rewriter;
 mod tree_walk;
 pub mod union_find;
 pub mod view;
+pub mod virtual_base;
 pub mod workspace_store;
 
 #[cfg(test)]

@@ -36,11 +36,13 @@ use jj_core::backend;
 use jj_core::backend::Backend;
 use jj_core::backend::BackendInitError;
 use jj_core::backend::BackendLoadError;
+use jj_core::backend::BackendResult;
 use jj_core::backend::ChangeId;
 use jj_core::backend::CommitId;
 use jj_core::backend::CopyHistory;
 use jj_core::backend::CopyId;
 use jj_core::backend::FileId;
+use jj_core::backend::MergedTreeValue;
 use jj_core::backend::MillisSinceEpoch;
 use jj_core::backend::Signature;
 use jj_core::backend::Timestamp;
@@ -68,6 +70,7 @@ use jj_lib::default_backend_factories::default_store_initializers;
 use jj_lib::default_backend_factories::default_working_copy_factories;
 use jj_lib::default_backend_factories::default_workspace_loader_factory;
 use jj_lib::default_backend_factories::git_backend_settings;
+use jj_lib::merge::SameChange;
 use jj_lib::op_store::RefTarget;
 use jj_lib::repo::MutableRepo;
 use jj_lib::repo::ReadonlyRepo;
@@ -185,6 +188,22 @@ pub fn user_settings() -> UserSettings {
 /// Creates new immutable settings object from the given config.
 pub fn user_settings_from_config(config: StackedConfig) -> UserSettings {
     UserSettings::from_config_and_home_dir(config, None).unwrap()
+}
+
+/// Returns settings like [`user_settings()`] with `merge.same-change` set to
+/// `same_change`.
+pub fn settings_with_same_change(same_change: SameChange) -> UserSettings {
+    let mut config = base_user_config();
+    let mut layer = ConfigLayer::empty(ConfigSource::User);
+    let same_change_str = match same_change {
+        SameChange::Keep => "keep",
+        SameChange::Accept => "accept",
+    };
+    layer
+        .set_value("merge.same-change", same_change_str)
+        .unwrap();
+    config.add_layer(layer);
+    user_settings_from_config(config)
 }
 
 /// Creates [`SnapshotOptions`] for use in tests.
@@ -1098,4 +1117,75 @@ pub fn check_strict_utf8_fs(dir: &Path) -> bool {
         .prefix(OsStr::from_bytes(b"strict-utf8-\xe0-"))
         .tempfile_in(dir);
     test_file_invalid.is_err()
+}
+
+/// Writes overrides over a base tree as jj 0.46's `MergedTreeBuilder` did,
+/// which the merge-rule tests were written against. An override with more
+/// sides than the base tree pads the base tree's terms with the empty tree,
+/// and a conflicted override with fewer sides with absent terms, to as many
+/// sides; jj 0.48's builder refuses such an override instead. `write_tree()`
+/// resolves the whole result, where jj 0.48's resolves only the overrides.
+pub struct PaddedTreeBuilder {
+    base_tree: MergedTree,
+    overrides: Vec<(RepoPathBuf, MergedTreeValue)>,
+}
+
+impl PaddedTreeBuilder {
+    /// A builder over `base_tree`.
+    pub fn new(base_tree: MergedTree) -> Self {
+        Self {
+            base_tree,
+            overrides: vec![],
+        }
+    }
+
+    /// Sets `path` to `value`, or removes it where `value` is `None`.
+    pub fn set_or_remove(&mut self, path: RepoPathBuf, value: Option<TreeValue>) {
+        self.overrides.push((path, Merge::resolved(value)));
+    }
+
+    /// Sets `path` to `values`, a conflict of any number of sides.
+    pub fn set_or_remove_merge(&mut self, path: RepoPathBuf, values: MergedTreeValue) {
+        self.overrides.push((path, values));
+    }
+
+    /// Writes the trees, then resolves the result's conflicts.
+    pub async fn write_tree(self) -> BackendResult<MergedTree> {
+        let tree = self.write_tree_no_resolve().await?;
+        if tree.has_conflict() {
+            tree.resolve().await
+        } else {
+            Ok(tree)
+        }
+    }
+
+    /// Writes the trees without resolving any conflict.
+    pub async fn write_tree_no_resolve(self) -> BackendResult<MergedTree> {
+        let store = self.base_tree.store().clone();
+        let base_sides = self.base_tree.tree_ids().num_sides();
+        let num_sides = self
+            .overrides
+            .iter()
+            .map(|(_, values)| values.num_sides())
+            .chain([base_sides])
+            .max()
+            .unwrap();
+        let labels = if num_sides == base_sides {
+            self.base_tree.labels().clone()
+        } else {
+            ConflictLabels::unlabeled()
+        };
+        let mut tree_ids = self.base_tree.tree_ids().clone();
+        tree_ids.pad_to(num_sides, store.empty_tree_id());
+        let mut builder = MergedTreeBuilder::new(MergedTree::new(store, tree_ids, labels));
+        for (path, mut values) in self.overrides {
+            if !values.is_resolved() {
+                values.pad_to(num_sides, &None);
+            }
+            builder
+                .set_or_remove_merge(path, values)
+                .expect("the base and the overrides have the same number of sides");
+        }
+        builder.write_tree_no_resolve().await
+    }
 }
