@@ -35,6 +35,7 @@ use jj_core::backend::MergedTreeValueExt as _;
 use jj_core::commit::Commit;
 use jj_core::commit::CommitIteratorExt as _;
 use jj_core::commit::conflict_label_for_commits;
+pub use jj_core::commit::steps_writing_trees;
 use jj_core::conflict_labels::ConflictLabels;
 use jj_core::index::Index;
 use jj_core::index::IndexResult;

@@ -206,6 +206,32 @@ use crate::ui::Ui;
 
 const SHORT_CHANGE_ID_TEMPLATE_TEXT: &str = "format_short_change_id_with_change_offset(self)";
 
+/// The summary template of the report of an import from Git, which lists the
+/// commits the import brings in, abandons or leaves conflicted. Where
+/// `templates.commit_summary` is the default, it is the same summary without
+/// saying whether a merge commit is empty: only a merge of the commit's
+/// parents can tell that, which for a merge of many commits takes seconds, and
+/// an import can bring in many such commits. A summary the user configured is
+/// used as it is, so a template that asks whether a commit is empty gets the
+/// answer, and pays that merge.
+fn import_commit_summary_template_text(
+    config: &StackedConfig,
+    commit_summary_template_text: &str,
+) -> String {
+    let name = "templates.commit_summary";
+    let is_default = config
+        .layers()
+        .iter()
+        .rev()
+        .find(|layer| matches!(layer.look_up_item(name), Ok(Some(_))))
+        .is_some_and(|layer| layer.source == ConfigSource::Default);
+    if is_default {
+        "format_commit_summary_of_import(self)".to_owned()
+    } else {
+        commit_summary_template_text.to_owned()
+    }
+}
+
 #[derive(Clone)]
 struct ChromeTracingFlushGuard {
     _inner: Option<Rc<tracing_chrome::FlushGuard>>,
@@ -733,6 +759,7 @@ impl CommandHelper {
                                 ui,
                                 &workspace_command.env,
                                 &workspace_command.commit_summary_template_text,
+                                &workspace_command.import_commit_summary_template_text,
                             );
                             try_reset_git_head(
                                 &mut event_handler,
@@ -1274,12 +1301,14 @@ impl<'a> CliRunnerEventHandler<'a> {
         ui: &'a Ui,
         env: &'a WorkspaceCommandEnvironment,
         commit_summary_template_text: &'a str,
+        import_commit_summary_template_text: &'a str,
     ) -> Self {
         Self {
             ui,
             reporter: WorkspaceReporter {
                 env,
                 commit_summary_template_text,
+                import_commit_summary_template_text,
             },
         }
     }
@@ -1342,13 +1371,18 @@ impl<'a> CliRunnerEventHandler<'a> {
                     )
                     .await?;
             }
-            RunnerEvent::TransactionFinished { old_repo, new_repo } => {
+            RunnerEvent::TransactionFinished {
+                old_repo,
+                new_repo,
+                imports_from_git,
+            } => {
                 self.reporter
                     .report_repo_changes(
                         ui,
                         &old_repo,
                         new_repo.repo(),
                         new_repo.id_prefix_context(),
+                        imports_from_git,
                     )
                     .await?;
             }
@@ -1545,6 +1579,7 @@ impl WorkspaceOperationRunner {
         event_handler: &mut dyn RunnerEventHandler,
         mut tx: Transaction,
         description: impl Into<String>,
+        imports_from_git: bool,
     ) -> Result<(), RunnerError> {
         if !tx.repo().has_changes() {
             event_handler
@@ -1566,8 +1601,14 @@ impl WorkspaceOperationRunner {
         // Acquire git import/export lock before finishing the transaction to ensure
         // Git HEAD export happens atomically with the transaction commit.
         let git_import_export_lock = self.lock_git_import_export()?;
-        self.finish_transaction_locked(event_handler, tx, description, &git_import_export_lock)
-            .await
+        self.finish_transaction_locked(
+            event_handler,
+            tx,
+            description,
+            imports_from_git,
+            &git_import_export_lock,
+        )
+        .await
     }
 
     /// Rebases descendants of rewritten commits, except those that are
@@ -1725,6 +1766,7 @@ impl WorkspaceOperationRunner {
                 event_handler,
                 tx,
                 "import git head",
+                false,
                 git_import_export_lock,
             )
             .await?;
@@ -1806,6 +1848,7 @@ impl WorkspaceOperationRunner {
             event_handler,
             tx,
             "import git refs",
+            true,
             git_import_export_lock,
         )
         .await?;
@@ -1996,6 +2039,7 @@ impl WorkspaceOperationRunner {
         event_handler: &mut dyn RunnerEventHandler,
         mut tx: Transaction,
         description: impl Into<String>,
+        imports_from_git: bool,
         #[cfg_attr(not(feature = "git"), expect(unused_variables))]
         git_import_export_lock: &GitImportExportLock,
     ) -> Result<(), RunnerError> {
@@ -2104,6 +2148,7 @@ impl WorkspaceOperationRunner {
             .event(RunnerEvent::TransactionFinished {
                 old_repo,
                 new_repo: self.user_repo.clone(),
+                imports_from_git,
             })
             .await
             .map_err(RunnerError::EventHandling)?;
@@ -2141,6 +2186,9 @@ pub struct WorkspaceCommandHelper {
     env: WorkspaceCommandEnvironment,
     // TODO: Parsed template can be cached if it doesn't capture 'repo lifetime
     commit_summary_template_text: String,
+    /// The summary template of the report of an import from Git: see
+    /// [`import_commit_summary_template_text()`].
+    import_commit_summary_template_text: String,
     op_summary_template_text: String,
 }
 
@@ -2156,6 +2204,8 @@ impl WorkspaceCommandHelper {
     ) -> Result<Self, CommandError> {
         let settings = workspace.settings();
         let commit_summary_template_text = settings.get_string("templates.commit_summary")?;
+        let import_commit_summary_template_text =
+            import_commit_summary_template_text(settings.config(), &commit_summary_template_text);
         let op_summary_template_text = settings.get_string("templates.op_summary")?;
         let runner = WorkspaceOperationRunner::new(
             workspace,
@@ -2168,12 +2218,14 @@ impl WorkspaceCommandHelper {
             runner,
             env,
             commit_summary_template_text,
+            import_commit_summary_template_text,
             op_summary_template_text,
         };
         // Parse commit_summary template early to report error before starting
         // mutable operation.
         helper.parse_operation_template(ui, &helper.op_summary_template_text)?;
         helper.parse_commit_template(ui, &helper.commit_summary_template_text)?;
+        helper.parse_commit_template(ui, &helper.import_commit_summary_template_text)?;
         helper.parse_commit_template(ui, SHORT_CHANGE_ID_TEMPLATE_TEXT)?;
         Ok(helper)
     }
@@ -2209,8 +2261,12 @@ impl WorkspaceCommandHelper {
         config: &SnapshotConfig,
         git_import_export_lock: &GitImportExportLock,
     ) -> Result<SnapshotStats, RunnerError> {
-        let mut event_handler =
-            CliRunnerEventHandler::new(ui, &self.env, &self.commit_summary_template_text);
+        let mut event_handler = CliRunnerEventHandler::new(
+            ui,
+            &self.env,
+            &self.commit_summary_template_text,
+            &self.import_commit_summary_template_text,
+        );
         self.runner
             .snapshot_impl(&mut event_handler, config, git_import_export_lock)
             .await
@@ -2224,8 +2280,12 @@ impl WorkspaceCommandHelper {
         config: &SnapshotConfig,
         git_import_export_lock: &GitImportExportLock,
     ) -> Result<SnapshotStats, RunnerError> {
-        let mut event_handler =
-            CliRunnerEventHandler::new(ui, &self.env, &self.commit_summary_template_text);
+        let mut event_handler = CliRunnerEventHandler::new(
+            ui,
+            &self.env,
+            &self.commit_summary_template_text,
+            &self.import_commit_summary_template_text,
+        );
         self.runner
             .snapshot_working_copy(&mut event_handler, config, git_import_export_lock)
             .await
@@ -2238,11 +2298,16 @@ impl WorkspaceCommandHelper {
         ui: &Ui,
         tx: Transaction,
         description: impl Into<String>,
+        imports_from_git: bool,
     ) -> Result<(), RunnerError> {
-        let mut event_handler =
-            CliRunnerEventHandler::new(ui, &self.env, &self.commit_summary_template_text);
+        let mut event_handler = CliRunnerEventHandler::new(
+            ui,
+            &self.env,
+            &self.commit_summary_template_text,
+            &self.import_commit_summary_template_text,
+        );
         self.runner
-            .finish_transaction(&mut event_handler, tx, description)
+            .finish_transaction(&mut event_handler, tx, description, imports_from_git)
             .await
     }
 
@@ -2800,6 +2865,7 @@ to the current parents may contain changes from multiple commits.
         WorkspaceReporter {
             env: &self.env,
             commit_summary_template_text: &self.commit_summary_template_text,
+            import_commit_summary_template_text: &self.import_commit_summary_template_text,
         }
     }
 
@@ -2843,6 +2909,7 @@ to the current parents may contain changes from multiple commits.
             helper: self,
             tx,
             id_prefix_context,
+            imports_from_git: false,
         }
     }
 
@@ -2954,9 +3021,32 @@ async fn try_reset_git_head(
 struct WorkspaceReporter<'a> {
     env: &'a WorkspaceCommandEnvironment,
     commit_summary_template_text: &'a str,
+    /// The summary template of the report of an import from Git: see
+    /// [`import_commit_summary_template_text()`].
+    import_commit_summary_template_text: &'a str,
 }
 
 impl WorkspaceReporter<'_> {
+    /// Template for one-line summary of a commit in the report of an
+    /// operation's changes. The report of an import from Git uses
+    /// [`import_commit_summary_template_text()`].
+    fn report_summary_template<'b>(
+        &'b self,
+        repo: &'b dyn Repo,
+        id_prefix_context: &'b IdPrefixContext,
+        imports_from_git: bool,
+    ) -> TemplateRenderer<'b, Commit> {
+        let language = self.env.commit_template_language(repo, id_prefix_context);
+        let text = if imports_from_git {
+            self.import_commit_summary_template_text
+        } else {
+            self.commit_summary_template_text
+        };
+        self.env
+            .reparse_valid_template(&language, text)
+            .labeled(["commit"])
+    }
+
     fn commit_summary_template<'b>(
         &'b self,
         repo: &'b dyn Repo,
@@ -3018,13 +3108,16 @@ impl WorkspaceReporter<'_> {
     }
 
     /// Inform the user about important changes to the repo since the previous
-    /// operation (when `old_repo` was loaded).
+    /// operation (when `old_repo` was loaded). `imports_from_git` says that the
+    /// operation imported commits from Git, whose report doesn't ask whether a
+    /// merge commit is empty.
     async fn report_repo_changes(
         &self,
         ui: &Ui,
         old_repo: &ReadonlyRepo,
         new_repo: &ReadonlyRepo,
         id_prefix_context: &IdPrefixContext,
+        imports_from_git: bool,
     ) -> Result<(), CommandError> {
         let Some(mut fmt) = ui.status_formatter() else {
             return Ok(());
@@ -3056,8 +3149,20 @@ impl WorkspaceReporter<'_> {
         // are millions of commits added to the repo, assuming the revset engine can
         // efficiently skip non-conflicting commits. Filter out empty commits mostly so
         // `jj new <conflicted commit>` doesn't result in a message about new conflicts.
-        let conflicts = RevsetExpression::filter(RevsetFilterPredicate::HasConflict)
-            .filtered(RevsetFilterPredicate::File(FilesetExpression::all()));
+        let conflicts = RevsetExpression::filter(RevsetFilterPredicate::HasConflict);
+        let non_empty =
+            RevsetExpression::filter(RevsetFilterPredicate::File(FilesetExpression::all()));
+        let conflicts = if imports_from_git {
+            // Whether a merge commit is empty is known only by merging its parents,
+            // which for a merge of many commits takes seconds, and an import can
+            // bring in many such commits. So the report of an import keeps every
+            // conflicted merge commit, empty or not. The union tests the number of
+            // parents first, so a merge commit's emptiness is never asked.
+            let merges = RevsetExpression::filter(RevsetFilterPredicate::ParentCount(2..u32::MAX));
+            conflicts.intersection(&merges.union(&non_empty))
+        } else {
+            conflicts.intersection(&non_empty)
+        };
         let removed_conflicts_expr = new_heads.range(&old_heads).intersection(&conflicts);
         let added_conflicts_expr = old_heads.range(&new_heads).intersection(&conflicts);
 
@@ -3112,7 +3217,7 @@ impl WorkspaceReporter<'_> {
             writeln!(fmt, "New conflicts appeared in {num_conflicted} commits:")?;
             print_updated_commits(
                 fmt.as_mut(),
-                &self.commit_summary_template(new_repo, id_prefix_context),
+                &self.report_summary_template(new_repo, id_prefix_context, imports_from_git),
                 new_conflicts_by_change_id.values().flatten().copied(),
             )?;
         }
@@ -3229,6 +3334,9 @@ pub struct WorkspaceCommandTransaction<'a> {
     tx: Transaction,
     /// Context for the current MutableRepo state. Its index is built lazily.
     id_prefix_context: Arc<IdPrefixContext>,
+    /// Whether the transaction imports commits from Git. See
+    /// [`Self::mark_import_from_git()`].
+    imports_from_git: bool,
 }
 
 impl WorkspaceCommandTransaction<'_> {
@@ -3290,12 +3398,30 @@ impl WorkspaceCommandTransaction<'_> {
         self.commit_summary_template().format(commit, formatter)
     }
 
-    /// Template for one-line summary of a commit within transaction.
+    /// Marks the transaction as one that imports commits from Git. Its reports
+    /// of the commits it brings in, abandons or leaves conflicted then keep
+    /// every conflicted merge commit, and summarize commits with the import's
+    /// summary template (`import_commit_summary_template_text()`): only merging
+    /// a merge commit's parents can tell whether it is empty, and for a merge
+    /// of many commits that takes seconds, for each such commit the import
+    /// brings in.
+    pub fn mark_import_from_git(&mut self) {
+        self.imports_from_git = true;
+    }
+
+    /// Template for one-line summary of a commit within transaction. In a
+    /// transaction that imports commits from Git, it is the import's summary
+    /// template (see [`Self::mark_import_from_git()`]).
     pub fn commit_summary_template(&self) -> TemplateRenderer<'_, Commit> {
         let language = self.commit_template_language();
+        let text = if self.imports_from_git {
+            &self.helper.import_commit_summary_template_text
+        } else {
+            &self.helper.commit_summary_template_text
+        };
         self.helper
             .env
-            .reparse_valid_template(&language, &self.helper.commit_summary_template_text)
+            .reparse_valid_template(&language, text)
             .labeled(["commit"])
     }
 
@@ -3318,8 +3444,15 @@ impl WorkspaceCommandTransaction<'_> {
     }
 
     pub async fn finish(self, ui: &Ui, description: impl Into<String>) -> Result<(), CommandError> {
-        let Self { helper, tx, .. } = self;
-        helper.finish_transaction(ui, tx, description).await?;
+        let Self {
+            helper,
+            tx,
+            imports_from_git,
+            ..
+        } = self;
+        helper
+            .finish_transaction(ui, tx, description, imports_from_git)
+            .await?;
         Ok(())
     }
 

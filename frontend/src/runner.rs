@@ -200,6 +200,9 @@ pub enum RunnerEvent {
         old_repo: Arc<ReadonlyRepo>,
         /// The repo after the transaction.
         new_repo: ReadonlyUserRepo,
+        /// Whether the transaction imported commits from Git, whose report
+        /// doesn't ask whether a merge commit is empty.
+        imports_from_git: bool,
     },
     /// The user's name or email isn't configured, so new commits will have an
     /// empty author and committer.

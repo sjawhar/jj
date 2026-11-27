@@ -51,6 +51,7 @@ pub mod index_store;
 pub mod iter_util;
 pub mod matchers;
 pub mod merge;
+pub mod merge_fold;
 pub mod merge_rule;
 pub mod merged_tree;
 pub mod merged_tree_builder;
