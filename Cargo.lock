@@ -2971,6 +2971,7 @@ dependencies = [
  "tempfile",
  "test-case",
  "thiserror 2.0.21",
+ "thread_local",
  "tracing",
 ]
 
@@ -3072,6 +3073,7 @@ dependencies = [
  "pollster",
  "prost",
  "rayon",
+ "rustix",
  "serde",
  "tempfile",
  "test-case",
