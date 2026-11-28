@@ -4012,7 +4012,7 @@ fn folded_name_key(path: &RepoPath) -> u64 {
 /// [`has_special_alias_char()`] is true for, or one that ends with a dot or a
 /// space, which Windows strips ("foo." and "foo " are "foo").
 fn component_may_alias_beyond_ascii_case(name: &str) -> bool {
-    has_special_alias_char(name) || name.ends_with(['.', ' '])
+    !name.is_ascii()
 }
 
 /// Whether the coordinating thread checks out `path` alone: if a file system
