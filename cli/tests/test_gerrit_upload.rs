@@ -863,6 +863,7 @@ fn test_gerrit_upload_rejected_by_remote() -> TestResult {
     Found 1 heads to push to Gerrit (remote 'origin'), target branch 'main'.
     Pushing mzvwutvl 887a7016 b | b
     remote: error: hook declined to update refs/for/main        
+    git: error: failed to push some refs to '$TEST_ENV/remote'        
     Warning: The remote rejected the following updates:
       refs/for/main (reason: hook declined)
     Hint: Try checking if you have permission to push to all the bookmarks.
