@@ -207,6 +207,18 @@ codegen-units = 1
 debug = "line-tables-only"
 opt-level = 3
 
+# The test profile optimizes the workspace crates whose code the merge tests
+# run: tests of merges of thousands of paths and levels spend their time spread
+# over code that opt-level 0 leaves unoptimized.
+[profile.test.package.jj-core]
+opt-level = 1
+
+[profile.test.package.jj-lib]
+opt-level = 1
+
+[profile.test.package.testutils]
+opt-level = 1
+
 [profile.release]
 strip = "debuginfo"
 codegen-units = 1
