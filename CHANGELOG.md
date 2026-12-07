@@ -26,6 +26,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed bugs
 
+* A merge whose conflicts have many terms, such as the rebase of a merge over
+  a deep history of criss-cross merges, no longer takes time quadratic in the
+  number of terms. A merge now reads each file of a conflict once, keeping the
+  contents of the files it reads in memory, up to 64 MiB, and writes fewer
+  trees.
+
 * Shell completion now suggests tag names for `jj tag track`, `jj tag untrack`,
   `jj tag list`, `jj git fetch --tag`, and `jj git push --tag`.
 
