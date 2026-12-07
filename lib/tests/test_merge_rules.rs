@@ -38,6 +38,7 @@
 //! that order.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::fmt::Write as _;
 use std::process::Command;
@@ -248,9 +249,38 @@ impl Case {
         parents: &[&Commit],
         values: Vec<(RepoPathBuf, MergedTreeValue)>,
     ) -> TestResult<Commit> {
-        let tree = self.merge(parents)?;
-        let num_sides = tree.tree_ids().num_sides();
-        let mut builder = MergedTreeBuilder::new(tree);
+        let base = self.merge(parents)?;
+        self.commit_values_on(parents, base, values)
+    }
+
+    /// A commit made as [`Self::commit_with_values`] makes it, where `values`
+    /// write every path that the parents hold: the values write over the merge
+    /// of the parents' trees at each of its paths, so the commit's tree is the
+    /// values alone, and the merge is not made. Panics where a parent holds a
+    /// path that `values` does not write.
+    fn commit_over_every_path(
+        &mut self,
+        parents: &[&Commit],
+        values: Vec<(RepoPathBuf, MergedTreeValue)>,
+    ) -> TestResult<Commit> {
+        let written: HashSet<&RepoPath> = values.iter().map(|(path, _)| path.as_ref()).collect();
+        for parent in parents {
+            for (path, _) in parent.tree().entries() {
+                assert!(written.contains(path.as_ref()), "{path:?} is not written");
+            }
+        }
+        let empty = self.store().empty_merged_tree();
+        self.commit_values_on(parents, empty, values)
+    }
+
+    fn commit_values_on(
+        &mut self,
+        parents: &[&Commit],
+        base: MergedTree,
+        values: Vec<(RepoPathBuf, MergedTreeValue)>,
+    ) -> TestResult<Commit> {
+        let num_sides = base.tree_ids().num_sides();
+        let mut builder = MergedTreeBuilder::new(base);
         for (path, mut value) in values {
             if !value.is_resolved() {
                 value.pad_to(num_sides, &None);
@@ -3572,9 +3602,9 @@ fn wide_merge_replaces_one_virtual_base_at_each_path() -> TestResult {
     let o = case.commit_with_values(&[&root], values(&case, "o\n"))?;
     let a = case.commit_with_values(&[&o], values(&case, "x\n"))?;
     let b = case.commit_with_values(&[&o], values(&case, "y\n"))?;
-    let p1 = case.commit_with_values(&[&a, &b], values(&case, "x\n"))?;
-    let p2 = case.commit_with_values(&[&a, &b], values(&case, "y\n"))?;
-    let d = case.commit_with_values(&[&p1, &p2], values(&case, "y\n"))?;
+    let p1 = case.commit_over_every_path(&[&a, &b], values(&case, "x\n"))?;
+    let p2 = case.commit_over_every_path(&[&a, &b], values(&case, "y\n"))?;
+    let d = case.commit_over_every_path(&[&p1, &p2], values(&case, "y\n"))?;
     let rebased = rebase_commit(case.tx.repo_mut(), d, vec![p1.id().clone()]).block_on()?;
     let [o, x, y] = ["o", "x", "y"].map(|value| case.text(value));
     for path in ["f0", "f10000"] {
@@ -4637,10 +4667,10 @@ enum SquashInto {
 /// The value at `f` of the commit that `into` names once P1 is squashed into
 /// it, as `jj squash --from P1 --into <it> -u` does, where P1 and P2, merges
 /// of the merge bases of `history`, hold `x` and `y`, and d, their merge,
-/// holds `y`. The merge base at `highest` (0 for A, 1 for B, 2 for C) is made
-/// again until its commit id is the highest of the three, so that P1's
-/// parents are merged with the other two first. With the value, the tree of
-/// the squashed commit.
+/// holds `y`. The merge bases are made again, all three in each round, until
+/// the one at `highest` (0 for A, 1 for B, 2 for C) has the highest commit id
+/// of the three, so that P1's parents are merged with the other two first.
+/// With the value, the tree of the squashed commit.
 fn squash_p1(
     history: ThreeBases,
     highest: usize,
@@ -4668,16 +4698,22 @@ fn squash_p1(
             ]
         }
     };
-    let mut attempt = 0;
+    // Each round makes all three again, so that the one at `highest` has the
+    // highest id in a third of the rounds. Made again alone, it can take
+    // thousands of rounds where another id starts with `fff`, each a rewrite
+    // of the one before, and the rebase of a debug build checks such a chain
+    // of rewrites in time quadratic in its length.
+    let mut round = 0;
     while bases.iter().any(|base| base.id() > bases[highest].id()) {
-        attempt += 1;
-        let again = case
-            .tx
-            .repo_mut()
-            .rewrite_commit(&bases[highest])
-            .set_description(format!("made again {attempt}"))
-            .write_unwrap();
-        bases[highest] = again;
+        round += 1;
+        for base in &mut bases {
+            *base = case
+                .tx
+                .repo_mut()
+                .rewrite_commit(base)
+                .set_description(format!("made again {round}"))
+                .write_unwrap();
+        }
     }
     let parents = bases.iter().collect_vec();
     let p1 = case.commit(&parents, &[("f", line("x"))])?;
