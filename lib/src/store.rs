@@ -49,6 +49,13 @@ use crate::tree_merge::MergeOptions;
 // commits.
 pub(crate) const COMMIT_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(100).unwrap();
 const TREE_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(1000).unwrap();
+// A merge resolves the same conflict of files again at each step that leaves
+// it, and a debug build merges each resolved tree again to check it; a merge
+// of many paths needs as many entries as it has conflicts of files.
+const FILE_MERGE_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(100_000).unwrap();
+
+/// The path and the file ids of a merge of files' contents, simplified.
+pub(crate) type FileMergeInputs = (RepoPathBuf, Merge<FileId>);
 
 /// Wraps the low-level backend and makes it return more convenient types. Also
 /// adds caching.
@@ -57,6 +64,10 @@ pub struct Store {
     signer: Signer,
     commit_cache: Mutex<CLruCache<CommitId, Arc<backend::Commit>>>,
     tree_cache: Mutex<CLruCache<(RepoPathBuf, TreeId), Arc<backend::Tree>>>,
+    /// The file that each merge of files' contents wrote.
+    ///
+    /// The value is none where the contents did not merge.
+    file_merge_cache: Mutex<CLruCache<FileMergeInputs, Option<FileId>>>,
     merge_options: MergeOptions,
 }
 
@@ -79,6 +90,7 @@ impl Store {
             signer,
             commit_cache: Mutex::new(CLruCache::new(COMMIT_CACHE_CAPACITY)),
             tree_cache: Mutex::new(CLruCache::new(TREE_CACHE_CAPACITY)),
+            file_merge_cache: Mutex::new(CLruCache::new(FILE_MERGE_CACHE_CAPACITY)),
             merge_options,
         })
     }
@@ -248,6 +260,22 @@ impl Store {
         self.backend.write_file(path, contents).await
     }
 
+    /// Returns what this store's merge of the files of `key` gave before.
+    ///
+    /// The merge of the contents of the files of `key` at its path gave the
+    /// file it wrote, or none where the contents did not merge. Returns `None`
+    /// where this store did not merge them before. The merge reads the contents
+    /// and the store's merge options alone, so a merge of the same files gives
+    /// the same.
+    pub(crate) fn cached_file_merge(&self, key: &FileMergeInputs) -> Option<Option<FileId>> {
+        self.file_merge_cache.lock().unwrap().get(key).cloned()
+    }
+
+    /// Keeps what the merge of the contents of the files of `key` gave.
+    pub(crate) fn cache_file_merge(&self, key: FileMergeInputs, merged: Option<FileId>) {
+        self.file_merge_cache.lock().unwrap().put(key, merged);
+    }
+
     pub async fn read_symlink(&self, path: &RepoPath, id: &SymlinkId) -> BackendResult<String> {
         self.backend.read_symlink(path, id).await
     }
@@ -260,5 +288,6 @@ impl Store {
     pub fn clear_caches(&self) {
         self.commit_cache.lock().unwrap().clear();
         self.tree_cache.lock().unwrap().clear();
+        self.file_merge_cache.lock().unwrap().clear();
     }
 }
