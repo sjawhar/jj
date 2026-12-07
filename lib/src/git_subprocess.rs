@@ -291,7 +291,7 @@ impl GitSubprocessContext {
 
         let output = wait_with_progress(self.spawn_cmd(command)?, callback)?;
 
-        parse_git_push_output(output)
+        parse_git_push_output(output, callback)
     }
 
     /// Create a Git worktree at `destination` on the unborn branch
@@ -701,8 +701,15 @@ fn parse_ref_pushes(stdout: &[u8]) -> Result<GitPushStats, GitSubprocessError> {
 // on Ok, return a tuple with
 //  1. list of failed references from test and set
 //  2. list of successful references pushed
-fn parse_git_push_output(output: Output) -> Result<GitPushStats, GitSubprocessError> {
+//
+// When git succeeds, or fails only because some refs were rejected, the
+// captured stderr is forwarded to `callback` first: no error reports it.
+fn parse_git_push_output(
+    output: Output,
+    callback: &mut dyn GitSubprocessCallback,
+) -> Result<GitPushStats, GitSubprocessError> {
     if output.status.success() {
+        forward_captured_stderr(&output.stderr, callback);
         let ref_pushes = parse_ref_pushes(&output.stdout)?;
         return Ok(ref_pushes);
     }
@@ -720,6 +727,7 @@ fn parse_git_push_output(output: Output) -> Result<GitPushStats, GitSubprocessEr
         .lines()
         .any(|line| line.starts_with(b"error: failed to push some refs to "))
     {
+        forward_captured_stderr(&output.stderr, callback);
         parse_ref_pushes(&output.stdout)
     } else {
         Err(external_git_error(&output.stderr))
@@ -888,18 +896,36 @@ fn read_to_end_with_progress<R: Read>(
             )
         {
             callback.progress(&progress).ok();
-            data.truncate(start);
-        } else if let Some(message) = line.strip_prefix(b"remote: ") {
-            let (body, term) = trim_sideband_line(message);
-            callback.remote_sideband(body, term).ok();
-            data.truncate(start);
         } else {
-            let (body, term) = trim_sideband_line(line);
-            callback.local_sideband(body, term).ok();
-            data.truncate(start);
+            forward_sideband_line(line, callback);
         }
+        data.truncate(start);
     }
     Ok(data)
+}
+
+/// Sends a line of git's stderr to `callback` as a remote or local sideband
+/// message. Errors returned by `callback` are suppressed.
+fn forward_sideband_line(line: &[u8], callback: &mut dyn GitSubprocessCallback) {
+    if let Some(message) = line.strip_prefix(b"remote: ") {
+        let (body, term) = trim_sideband_line(message);
+        callback.remote_sideband(body, term).ok();
+    } else {
+        let (body, term) = trim_sideband_line(line);
+        callback.local_sideband(body, term).ok();
+    }
+}
+
+/// Sends each line of `stderr` to `callback`, split as
+/// `read_to_end_with_progress()` splits them. Progress isn't parsed.
+///
+/// `read_to_end_with_progress()` stops at the first line that looks like an
+/// error and returns that line and everything after it. Where the command's
+/// outcome doesn't report that buffer as an error, nothing else shows it.
+fn forward_captured_stderr(stderr: &[u8], callback: &mut dyn GitSubprocessCallback) {
+    for line in stderr.split_inclusive(is_cr_or_lf) {
+        forward_sideband_line(line, callback);
+    }
 }
 
 fn update_progress(line: &[u8], progress: &mut (u64, u64), prefix: &[u8]) -> bool {
@@ -914,6 +940,11 @@ fn update_progress(line: &[u8], progress: &mut (u64, u64), prefix: &[u8]) -> boo
     }
 }
 
+/// Whether `b` ends a line of git's stderr: progress lines end with `\r`.
+fn is_cr_or_lf(b: &u8) -> bool {
+    matches!(*b, b'\r' | b'\n')
+}
+
 fn read_until_cr_or_lf<R: io::BufRead + ?Sized>(
     reader: &mut R,
     dest_buf: &mut Vec<u8>,
@@ -924,7 +955,7 @@ fn read_until_cr_or_lf<R: io::BufRead + ?Sized>(
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
         };
-        let (n, found) = match data.iter().position(|&b| matches!(b, b'\r' | b'\n')) {
+        let (n, found) = match data.iter().position(is_cr_or_lf) {
             Some(i) => (i + 1, true),
             None => (data.len(), false),
         };
@@ -1332,6 +1363,115 @@ Done";
             ]
         );
         assert_eq!(output, b"fatal: some error message\ncontinues");
+    }
+
+    /// Feeds `stderr` through `read_to_end_with_progress()`, as
+    /// `wait_with_progress()` does, and parses the outcome as `git push` output.
+    fn parse_push_sample(
+        code: u8,
+        stdout: &[u8],
+        stderr: &[u8],
+    ) -> (
+        Result<GitPushStats, GitSubprocessError>,
+        GitSubprocessCapture,
+    ) {
+        let mut callback = GitSubprocessCapture::default();
+        let stderr = read_to_end_with_progress(stderr, &mut callback).unwrap();
+        let output = Output {
+            status: exit_status_from_code(code),
+            stdout: stdout.to_vec(),
+            stderr,
+        };
+        let result = parse_git_push_output(output, &mut callback);
+        (result, callback)
+    }
+
+    #[test]
+    fn test_parse_git_push_output_success_forwards_stderr_tail() {
+        let stdout = indoc! {b"
+            To origin
+            *\tdeadbeef:refs/heads/bookmark1\t[new branch]
+            Done
+        "};
+        let stderr = indoc! {b"
+            git-before
+            error: planted
+            after-sentinel
+            remote: remote-after
+        "};
+        let (result, callback) = parse_push_sample(0, stdout, stderr);
+        assert_eq!(
+            result.unwrap().pushed,
+            ["refs/heads/bookmark1"].map(GitRefNameBuf::from)
+        );
+        assert_eq!(
+            callback.local_sideband,
+            [
+                "git-before",
+                "\n",
+                "error: planted",
+                "\n",
+                "after-sentinel",
+                "\n",
+            ]
+        );
+        assert_eq!(callback.remote_sideband, ["remote-after", "\n"]);
+    }
+
+    #[test]
+    fn test_parse_git_push_output_rejected_forwards_stderr_tail() {
+        let stdout = indoc! {b"
+            To origin
+            !\tdeadbeef:refs/heads/bookmark1\t[remote rejected] (hook declined)
+            Done
+        "};
+        let stderr = indoc! {b"
+            git-before
+            error: planted
+            after-sentinel
+            error: failed to push some refs to 'origin'
+        "};
+        let (result, callback) = parse_push_sample(1, stdout, stderr);
+        let reason = Some("hook declined".to_string());
+        assert_eq!(
+            result.unwrap().remote_rejected,
+            vec![("refs/heads/bookmark1".into(), reason)]
+        );
+        assert_eq!(
+            callback.local_sideband,
+            [
+                "git-before",
+                "\n",
+                "error: planted",
+                "\n",
+                "after-sentinel",
+                "\n",
+                "error: failed to push some refs to 'origin'",
+                "\n",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_git_push_output_failure_keeps_stderr_in_error() {
+        let stderr = indoc! {b"
+            git-before
+            error: planted
+            after-sentinel
+            fatal: the remote end hung up unexpectedly
+        "};
+        let (result, callback) = parse_push_sample(1, b"", stderr);
+        let expected_message = indoc! {"
+            External git program failed:
+            error: planted
+            after-sentinel
+            fatal: the remote end hung up unexpectedly
+        "};
+        assert_matches!(
+            result,
+            Err(GitSubprocessError::External(message)) if message == expected_message
+        );
+        assert_eq!(callback.local_sideband, ["git-before", "\n"]);
     }
 
     #[test]

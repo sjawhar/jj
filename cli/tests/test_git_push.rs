@@ -471,6 +471,7 @@ fn test_git_push_forward_unexpectedly_moved() {
     ------- stderr -------
     Changes to push to origin:
       bookmark: bookmark1 [move forward from 9b2e76de3920 to 624f94a35f00]
+    git: error: failed to push some refs to '$TEST_ENV/origin/.jj/repo/store/git'        
     Warning: The following references unexpectedly moved on the remote:
       refs/heads/bookmark1 (reason: stale info)
     Hint: Try fetching from the remote, then make the bookmark point to where you want it to be, and push again.
@@ -485,6 +486,7 @@ fn test_git_push_forward_unexpectedly_moved() {
     ------- stderr -------
     Changes to push to origin:
       bookmark: bookmark1 [move forward from 9b2e76de3920 to 624f94a35f00]
+    git: error: failed to push some refs to '$TEST_ENV/origin/.jj/repo/store/git'        
     [1m[38;5;3mWarning: [39mThe following references unexpectedly moved on the remote:[0m
       [38;5;2mrefs/heads/bookmark1[39m (reason: stale info)
     [1m[38;5;6mHint: [0m[39mTry fetching from the remote, then make the bookmark point to where you want it to be, and push again.[39m
@@ -537,6 +539,7 @@ fn test_git_push_sideways_unexpectedly_moved() {
     ------- stderr -------
     Changes to push to origin:
       bookmark: bookmark1 [move sideways from 9b2e76de3920 to 827b8a385853]
+    git: error: failed to push some refs to '$TEST_ENV/origin/.jj/repo/store/git'        
     Warning: The following references unexpectedly moved on the remote:
       refs/heads/bookmark1 (reason: stale info)
     Hint: Try fetching from the remote, then make the bookmark point to where you want it to be, and push again.
@@ -551,6 +554,7 @@ fn test_git_push_sideways_unexpectedly_moved() {
     ------- stderr -------
     Changes to push to origin:
       bookmark: bookmark1 [move sideways from 9b2e76de3920 to 827b8a385853]
+    git: error: failed to push some refs to '$TEST_ENV/origin/.jj/repo/store/git'        
     [1m[38;5;3mWarning: [39mThe following references unexpectedly moved on the remote:[0m
       [38;5;2mrefs/heads/bookmark1[39m (reason: stale info)
     [1m[38;5;6mHint: [0m[39mTry fetching from the remote, then make the bookmark point to where you want it to be, and push again.[39m
@@ -603,6 +607,7 @@ fn test_git_push_deletion_unexpectedly_moved() {
     ------- stderr -------
     Changes to push to origin:
       bookmark: bookmark1 [delete from 9b2e76de3920]
+    git: error: failed to push some refs to '$TEST_ENV/origin/.jj/repo/store/git'        
     Warning: The following references unexpectedly moved on the remote:
       refs/heads/bookmark1 (reason: stale info)
     Hint: Try fetching from the remote, then make the bookmark point to where you want it to be, and push again.
@@ -652,6 +657,7 @@ fn test_git_push_unexpectedly_deleted() {
     ------- stderr -------
     Changes to push to origin:
       bookmark: bookmark1 [move sideways from 9b2e76de3920 to 09919fb051bf]
+    git: error: failed to push some refs to '$TEST_ENV/origin/.jj/repo/store/git'        
     Warning: The following references unexpectedly moved on the remote:
       refs/heads/bookmark1 (reason: stale info)
     Hint: Try fetching from the remote, then make the bookmark point to where you want it to be, and push again.
@@ -678,6 +684,7 @@ fn test_git_push_unexpectedly_deleted() {
     ------- stderr -------
     Changes to push to origin:
       bookmark: bookmark1 [delete from 9b2e76de3920]
+    git: error: failed to push some refs to '$TEST_ENV/origin/.jj/repo/store/git'        
     Warning: The following references unexpectedly moved on the remote:
       refs/heads/bookmark1 (reason: stale info)
     Hint: Try fetching from the remote, then make the bookmark point to where you want it to be, and push again.
@@ -720,6 +727,7 @@ fn test_git_push_creation_unexpectedly_already_exists() {
     ------- stderr -------
     Changes to push to origin:
       bookmark: bookmark1 [add to a43cb8011c85]
+    git: error: failed to push some refs to '$TEST_ENV/origin/.jj/repo/store/git'        
     Warning: The following references unexpectedly moved on the remote:
       refs/heads/bookmark1 (reason: stale info)
     Hint: Try fetching from the remote, then make the bookmark point to where you want it to be, and push again.
@@ -958,6 +966,7 @@ fn test_git_push_multiple() {
       bookmark: my-bookmark [add to 0cb91ecd4965]
       tag: tag1 [move sideways from 9b2e76de3920 to 0cb91ecd4965]
       tag: tag2 [add to 0cb91ecd4965]
+    git: error: failed to push some refs to '$TEST_ENV/origin/.jj/repo/store/git'        
     Warning: The following references unexpectedly moved on the remote:
       refs/heads/bookmark3 (reason: stale info)
     Hint: Try fetching from the remote, then make the bookmark point to where you want it to be, and push again.
@@ -1467,6 +1476,7 @@ fn test_git_push_changes_with_name_untracked_or_forgotten() {
     ------- stderr -------
     Changes to push to origin:
       bookmark: b1 [add to aa9ad64cb4ce]
+    git: error: failed to push some refs to '$TEST_ENV/origin/.jj/repo/store/git'        
     Warning: The following references unexpectedly moved on the remote:
       refs/heads/b1 (reason: stale info)
     Hint: Try fetching from the remote, then make the bookmark point to where you want it to be, and push again.
@@ -1487,6 +1497,7 @@ fn test_git_push_changes_with_name_untracked_or_forgotten() {
     ------- stderr -------
     Changes to push to origin:
       bookmark: b1 [add to 9a0f76645905]
+    git: error: failed to push some refs to '$TEST_ENV/origin/.jj/repo/store/git'        
     Warning: The following references unexpectedly moved on the remote:
       refs/heads/b1 (reason: stale info)
     Hint: Try fetching from the remote, then make the bookmark point to where you want it to be, and push again.
@@ -2924,6 +2935,7 @@ fn test_git_push_rejected_by_remote() -> TestResult {
         Changes to push to origin:
           bookmark: bookmark1 [move forward from 9b2e76de3920 to 0fc4cf312e83]
         remote: error: hook declined to update refs/heads/bookmark1
+        git: error: failed to push some refs to '$TEST_ENV/origin/.jj/repo/store/git'
         Warning: The remote rejected the following updates:
           refs/heads/bookmark1 (reason: hook declined)
         Hint: Try checking if you have permission to push to all the bookmarks.
