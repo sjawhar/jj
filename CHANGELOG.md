@@ -594,6 +594,11 @@ Thanks to the people who made this release happen!
   commits, about a hundred conflicted merges of about a hundred commits each,
   took minutes for that report alone.
 
+* `jj git push` now shows every line that git and its hooks write to standard
+  error when the push succeeds or fails only because some refs were rejected.
+  Before, jj dropped the first line that starts with `error: ` (or `fatal: `,
+  `usage: `, `unknown option: `) and every line after it.
+
 ## [0.46.0] - 2026-10-07
 
 ### Release highlights
