@@ -248,9 +248,7 @@ impl GitSubprocessContext {
     /// All pushes are forced, using --force-with-lease to perform a test&set
     /// operation on the remote repository
     ///
-    /// Return tuple with
-    ///     1. refs that failed to push
-    ///     2. refs that succeeded to push
+    /// Returns the refs that the remote accepted and the refs it rejected.
     pub(crate) fn spawn_push(
         &self,
         remote_name: &RemoteName,
@@ -698,12 +696,10 @@ fn parse_ref_pushes(stdout: &[u8]) -> Result<GitPushStats, GitSubprocessError> {
     Ok(push_stats)
 }
 
-// on Ok, return a tuple with
-//  1. list of failed references from test and set
-//  2. list of successful references pushed
-//
-// When git succeeds, or fails only because some refs were rejected, the
-// captured stderr is forwarded to `callback` first: no error reports it.
+/// Parses the output of `git push --porcelain`.
+///
+/// When git succeeds, or fails only because some refs were rejected, the
+/// captured stderr is forwarded to `callback` first: no error reports it.
 fn parse_git_push_output(
     output: Output,
     callback: &mut dyn GitSubprocessCallback,
@@ -742,7 +738,11 @@ pub trait GitSubprocessCallback {
     /// Progress of local and remote operations.
     fn progress(&mut self, progress: &GitProgress) -> io::Result<()>;
 
-    /// Single-line message that doesn't look like remote sideband or error.
+    /// Receives a single-line message that doesn't look like remote sideband.
+    ///
+    /// After a push exits 0 or fails only on rejected refs, this also receives
+    /// git's lines from its first error line to the end, once git has exited,
+    /// except for `remote: ` lines, which go to `remote_sideband`.
     ///
     /// This may include authentication request from credential helpers.
     fn local_sideband(
@@ -796,7 +796,9 @@ fn wait_with_output(child: Child) -> Result<Output, GitSubprocessError> {
 /// remote:
 /// ```
 ///
-/// The returned `stderr` content does not include sideband messages.
+/// The returned `stderr` contains the first line starting with any of
+/// `ERROR_PREFIXES` and every line after it, or is empty if no such line exists.
+/// `callback` receives each preceding line.
 fn wait_with_progress(
     mut child: Child,
     callback: &mut dyn GitSubprocessCallback,
@@ -904,8 +906,9 @@ fn read_to_end_with_progress<R: Read>(
     Ok(data)
 }
 
-/// Sends a line of git's stderr to `callback` as a remote or local sideband
-/// message. Errors returned by `callback` are suppressed.
+/// Sends a line of git's stderr to `callback` as a sideband message.
+///
+/// Errors returned by `callback` are suppressed.
 fn forward_sideband_line(line: &[u8], callback: &mut dyn GitSubprocessCallback) {
     if let Some(message) = line.strip_prefix(b"remote: ") {
         let (body, term) = trim_sideband_line(message);
@@ -916,8 +919,10 @@ fn forward_sideband_line(line: &[u8], callback: &mut dyn GitSubprocessCallback) 
     }
 }
 
-/// Sends each line of `stderr` to `callback`, split as
-/// `read_to_end_with_progress()` splits them. Progress isn't parsed.
+/// Sends each line of `stderr` to `callback` as a sideband message.
+///
+/// Lines are split at `\r` or `\n`, as `read_to_end_with_progress()` splits them.
+/// Progress isn't parsed because the command has ended.
 ///
 /// `read_to_end_with_progress()` stops at the first line that looks like an
 /// error and returns that line and everything after it. Where the command's
@@ -940,7 +945,9 @@ fn update_progress(line: &[u8], progress: &mut (u64, u64), prefix: &[u8]) -> boo
     }
 }
 
-/// Whether `b` ends a line of git's stderr: progress lines end with `\r`.
+/// Returns whether `b` ends a line of git's stderr.
+///
+/// Progress lines end with `\r`.
 fn is_cr_or_lf(b: &u8) -> bool {
     matches!(*b, b'\r' | b'\n')
 }
@@ -1397,7 +1404,7 @@ Done";
             git-before
             error: planted
             after-sentinel
-            remote: remote-after
+            remote: Counting objects: 1% (1/100)\rremote: remote-after
         "};
         let (result, callback) = parse_push_sample(0, stdout, stderr);
         assert_eq!(
@@ -1415,7 +1422,11 @@ Done";
                 "\n",
             ]
         );
-        assert_eq!(callback.remote_sideband, ["remote-after", "\n"]);
+        assert_eq!(
+            callback.remote_sideband,
+            ["Counting objects: 1% (1/100)", "\r", "remote-after", "\n",]
+        );
+        assert!(callback.progress.is_empty());
     }
 
     #[test]
