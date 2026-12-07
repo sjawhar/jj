@@ -74,7 +74,6 @@ use blake2::Blake2b512;
 use bstr::BString;
 use bstr::ByteSlice as _;
 use digest::Digest;
-use futures::AsyncReadExt as _;
 use futures::try_join;
 use itertools::Itertools as _;
 
@@ -273,7 +272,7 @@ pub(crate) async fn stored_virtual_base_terms(
     let TreeValue::File { id, .. } = value else {
         return Ok(None);
     };
-    let content = read_file(store, path, id).await?;
+    let content = store.read_file_content(path, id).await?;
     match parse_named_terms(&content) {
         Some(named) if holds_terms(store, path, &named.terms).await? => Ok(Some(named)),
         _ => Ok(None),
@@ -702,12 +701,12 @@ async fn holds_terms(
         let read = match term {
             None => continue,
             Some(TreeValue::File { id, .. }) if index.is_multiple_of(2) => {
-                match read_file(store, path, id).await {
+                match store.read_file_content(path, id).await {
                     Ok(content) if virtual_base_terms(&content).is_some() => return Ok(false),
                     result => result.map(drop),
                 }
             }
-            Some(TreeValue::File { id, .. }) => store.read_file(path, id).await.map(drop),
+            Some(TreeValue::File { id, .. }) => store.read_file_content(path, id).await.map(drop),
             Some(TreeValue::Symlink(id)) => store.read_symlink(path, id).await.map(drop),
             Some(TreeValue::Tree(id)) => store.backend().read_tree(path, id).await.map(drop),
             Some(TreeValue::GitSubmodule(_)) => Ok(()),
@@ -764,26 +763,10 @@ async fn file_contents(
 ) -> BackendResult<Merge<BString>> {
     file_ids
         .try_map_async(async |id| match id {
-            Some(id) => Ok(BString::new(read_file(store, path, id).await?)),
+            Some(id) => Ok(BString::from(&*store.read_file_content(path, id).await?)),
             None => Ok(BString::default()),
         })
         .await
-}
-
-/// The content of the file `id` at `path`.
-async fn read_file(store: &Store, path: &RepoPath, id: &FileId) -> BackendResult<Vec<u8>> {
-    let mut content = vec![];
-    store
-        .read_file(path, id)
-        .await?
-        .read_to_end(&mut content)
-        .await
-        .map_err(|err| BackendError::ReadFile {
-            path: path.to_owned(),
-            id: id.clone(),
-            source: err.into(),
-        })?;
-    Ok(content)
 }
 
 #[cfg(test)]

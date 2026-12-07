@@ -16,12 +16,12 @@
 
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::iter::zip;
 use std::sync::Arc;
 use std::vec;
 
-use futures::AsyncReadExt as _;
 use futures::FutureExt as _;
 use futures::StreamExt as _;
 use futures::future::BoxFuture;
@@ -30,8 +30,8 @@ use futures::stream::FuturesUnordered;
 use itertools::Itertools as _;
 
 use crate::backend;
-use crate::backend::BackendError;
 use crate::backend::BackendResult;
+use crate::backend::FileId;
 use crate::backend::MergedTreeVal;
 use crate::backend::MergedTreeValue;
 use crate::backend::MergedTreeValueExt as _;
@@ -43,7 +43,6 @@ use crate::files::FileMergeHunkLevel;
 use crate::merge::Merge;
 use crate::merge::SameChange;
 use crate::merged_tree::all_merged_tree_entries;
-use crate::object_id::ObjectId as _;
 use crate::repo_path::RepoPath;
 use crate::repo_path::RepoPathBuf;
 use crate::repo_path::RepoPathComponentBuf;
@@ -496,20 +495,13 @@ async fn try_resolve_file_conflict(
     let merged_id = match store.cached_file_merge(&key) {
         Some(merged_id) => merged_id,
         None => {
-            let contents = file_id_conflict
-                .try_map_async(async |file_id| {
-                    let mut content = vec![];
-                    let mut reader = store.read_file(filename, file_id).await?;
-                    reader.read_to_end(&mut content).await.map_err(|err| {
-                        BackendError::ReadObject {
-                            object_type: file_id.object_type(),
-                            hash: file_id.hex(),
-                            source: err.into(),
-                        }
-                    })?;
-                    BackendResult::Ok(content)
-                })
-                .await?;
+            let file_ids = file_id_conflict.iter().copied().unique().collect_vec();
+            let reads = file_ids
+                .iter()
+                .map(|&file_id| store.read_file_content(filename, file_id));
+            let read: HashMap<&FileId, Arc<[u8]>> =
+                zip(file_ids.iter().copied(), try_join_all(reads).await?).collect();
+            let contents = file_id_conflict.map(|file_id| read[file_id].clone());
             let merged_id = match files::try_merge(&contents, options) {
                 Some(merged_content) => Some(
                     store
