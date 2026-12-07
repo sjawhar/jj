@@ -616,7 +616,7 @@ impl FoldedMerge {
 /// How the merge tells terms apart before it resolves: a term of the merge
 /// that the fold carries, by the class of its values, or another term, by its
 /// tree.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq, Hash)]
 enum TermKey<'a> {
     Own(usize),
     Other(&'a TreeId),
