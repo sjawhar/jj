@@ -256,6 +256,11 @@ impl Store {
         path: &RepoPath,
         tree: backend::Tree,
     ) -> BackendResult<Tree> {
+        // Every empty tree has the empty tree's id, whatever its path
+        // (`Backend::empty_tree_id`), so the store writes none.
+        if tree.is_empty() {
+            return Ok(Tree::empty(self.clone(), path.to_owned()));
+        }
         let tree_id = self.backend.write_tree(path, &tree).await?;
         let data = Arc::new(tree);
         {
