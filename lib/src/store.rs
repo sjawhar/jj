@@ -16,18 +16,22 @@
 
 use std::fmt::Debug;
 use std::fmt::Formatter;
+use std::hash::RandomState;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 
 use clru::CLruCache;
+use clru::WeightScale;
 use futures::AsyncRead;
+use futures::AsyncReadExt as _;
 use futures::stream::BoxStream;
 use pollster::FutureExt as _;
 
 use crate::backend;
 use crate::backend::Backend;
+use crate::backend::BackendError;
 use crate::backend::BackendResult;
 use crate::backend::ChangeId;
 use crate::backend::CommitId;
@@ -53,9 +57,28 @@ const TREE_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(1000).unwrap();
 // it, and a debug build merges each resolved tree again to check it; a merge
 // of many paths needs as many entries as it has conflicts of files.
 const FILE_MERGE_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(100_000).unwrap();
+// The bytes allocated for file contents, and one more for each file, that the
+// store keeps for the merges that read them: a merge reads the files of a
+// conflict again at each step that leaves it.
+const FILE_CONTENT_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(64 << 20).unwrap();
 
 /// The path and the file ids of a merge of files' contents, simplified.
 pub(crate) type FileMergeInputs = (RepoPathBuf, Merge<FileId>);
+
+/// The contents of the files that merges read, by path and id.
+///
+/// The cache weighs each content by the bytes allocated for it, which can be
+/// more than the bytes it holds.
+type FileContentCache = CLruCache<(RepoPathBuf, FileId), Arc<Vec<u8>>, RandomState, ContentSize>;
+
+/// Weighs a file's content in the store's cache by its buffer's capacity.
+struct ContentSize;
+
+impl WeightScale<(RepoPathBuf, FileId), Arc<Vec<u8>>> for ContentSize {
+    fn weight(&self, _key: &(RepoPathBuf, FileId), content: &Arc<Vec<u8>>) -> usize {
+        content.capacity()
+    }
+}
 
 /// Wraps the low-level backend and makes it return more convenient types. Also
 /// adds caching.
@@ -68,6 +91,8 @@ pub struct Store {
     ///
     /// The value is none where the contents did not merge.
     file_merge_cache: Mutex<CLruCache<FileMergeInputs, Option<FileId>>>,
+    /// The contents of the files that merges read, by path and id.
+    file_content_cache: Mutex<FileContentCache>,
     merge_options: MergeOptions,
 }
 
@@ -91,6 +116,10 @@ impl Store {
             commit_cache: Mutex::new(CLruCache::new(COMMIT_CACHE_CAPACITY)),
             tree_cache: Mutex::new(CLruCache::new(TREE_CACHE_CAPACITY)),
             file_merge_cache: Mutex::new(CLruCache::new(FILE_MERGE_CACHE_CAPACITY)),
+            file_content_cache: Mutex::new(CLruCache::with_scale(
+                FILE_CONTENT_CACHE_CAPACITY,
+                ContentSize,
+            )),
             merge_options,
         })
     }
@@ -246,6 +275,43 @@ impl Store {
         self.backend.read_file(path, id).await
     }
 
+    /// Reads the content of the file `id` at `path` whole.
+    ///
+    /// A merge reads the files of a conflict this way. The store keeps the
+    /// contents that it read this way, up to 64 MiB of allocated buffers in
+    /// all, so that a later read of a file that it holds comes from the store
+    /// and not from the backend.
+    pub(crate) async fn read_file_content(
+        &self,
+        path: &RepoPath,
+        id: &FileId,
+    ) -> BackendResult<Arc<Vec<u8>>> {
+        let key = (path.to_owned(), id.clone());
+        if let Some(content) = self.file_content_cache.lock().unwrap().get(&key) {
+            return Ok(content.clone());
+        }
+        let mut content = vec![];
+        self.read_file(path, id)
+            .await?
+            .read_to_end(&mut content)
+            .await
+            .map_err(|err| BackendError::ReadFile {
+                path: path.to_owned(),
+                id: id.clone(),
+                source: err.into(),
+            })?;
+        let content = Arc::new(content);
+        // A content whose buffer is larger than the cache is given back, and
+        // not kept.
+        drop(
+            self.file_content_cache
+                .lock()
+                .unwrap()
+                .put_with_weight(key, content.clone()),
+        );
+        Ok(content)
+    }
+
     /// Returns the size of a file's contents if the backend can tell it
     /// without reading them. See [`Backend::file_size()`].
     pub async fn file_size(&self, path: &RepoPath, id: &FileId) -> BackendResult<Option<u64>> {
@@ -289,5 +355,6 @@ impl Store {
         self.commit_cache.lock().unwrap().clear();
         self.tree_cache.lock().unwrap().clear();
         self.file_merge_cache.lock().unwrap().clear();
+        self.file_content_cache.lock().unwrap().clear();
     }
 }
