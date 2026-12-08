@@ -87,7 +87,6 @@ use crate::backend::CopyId;
 use crate::backend::FileId;
 use crate::backend::MergedTreeValue;
 use crate::backend::MergedTreeValueExt as _;
-use crate::backend::ObjectIdRef;
 use crate::backend::ObjectRead;
 use crate::backend::ObjectReadResults;
 use crate::backend::ObjectRequest;
@@ -219,21 +218,9 @@ pub(crate) async fn prefetch_virtual_bases<'a>(
             );
         }
     }
-    let request = ObjectRequest {
-        required: files
-            .iter()
-            .filter(|(path, id)| !store.has_file_content(path, id))
-            .map(|(path, id)| ObjectRead {
-                path,
-                id: ObjectIdRef::File(id),
-            })
-            .collect(),
-        markers: vec![],
-    };
     store
-        .prefetch_objects(&request)
+        .prefetch_file_contents(files.iter().map(|(path, id)| (*path, id)))
         .await
-        .check_required(&request)
 }
 
 /// The terms of V that `content` names, if `content` is VB or M as
@@ -328,12 +315,10 @@ pub(crate) async fn stored_virtual_base_terms(
     if let Some(prepared) = prepared
         && let Some(decoded) = prepared.decoded.get(&(path.to_owned(), value.clone()))
     {
-        prepared
-            .files
-            .check(ObjectRead::from_tree_value(path, value).unwrap())?;
+        prepared.files.check(ObjectRead::file(path, id))?;
         return match decoded {
             Some(named)
-                if holds_terms(store, path, &named.terms, Some(&prepared.markers)).await? =>
+                if holds_prepared_terms(store, path, &named.terms, &prepared.markers).await? =>
             {
                 Ok(Some(named.clone()))
             }
@@ -344,7 +329,7 @@ pub(crate) async fn stored_virtual_base_terms(
     match parse_named_terms(&content) {
         // A candidate outside the prepared frontier has just exposed its terms.
         // It must prepare them, not reuse unrelated candidate-file outcomes.
-        Some(named) if holds_terms(store, path, &named.terms, None).await? => Ok(Some(named)),
+        Some(named) if holds_terms(store, path, &named.terms).await? => Ok(Some(named)),
         _ => Ok(None),
     }
 }
@@ -763,56 +748,58 @@ fn decode_label(encoded: &str) -> Option<String> {
 /// side is thus refused at its first link; one that names the one before as
 /// bases is bounded where a merge replaces the files (see `MergedTree::merge`).
 ///
-/// A caller that prepared several markers together passes the resulting
-/// outcomes in `prepared`. Otherwise a recovery-enabled store prepares this
-/// complete marker here, including calls made directly by snapshot rewriting.
+/// On a recovery-enabled store, prepares this complete marker before reading
+/// its terms. Callers that already prepared several markers together use
+/// [`holds_prepared_terms`].
 pub async fn holds_terms(
     store: &Store,
     path: &RepoPath,
     terms: &MergedTreeValue,
-    prepared: Option<&ObjectReadResults>,
 ) -> BackendResult<bool> {
-    let own_results = if prepared.is_none() && store.supports_object_recovery() {
+    let prepared = if store.supports_object_recovery() {
         let request = ObjectRequest {
             required: Vec::new(),
-            markers: vec![
-                terms
-                    .iter()
-                    .flatten()
-                    .filter_map(|term| ObjectRead::from_tree_value(path, term))
-                    .collect(),
-            ],
+            markers: vec![ObjectRead::marker(path, terms)],
         };
-        Some(store.prefetch_objects(&request).await)
+        store.prefetch_objects(&request).await
     } else {
-        None
+        ObjectReadResults::default()
     };
-    let prepared = prepared.or(own_results.as_ref());
+    holds_prepared_terms(store, path, terms, &prepared).await
+}
+
+/// Like [`holds_terms`], using preparation outcomes that the caller already
+/// obtained for `terms`.
+pub async fn holds_prepared_terms(
+    store: &Store,
+    path: &RepoPath,
+    terms: &MergedTreeValue,
+    prepared: &ObjectReadResults,
+) -> BackendResult<bool> {
     for (index, term) in terms.iter().enumerate() {
-        if let Some(prepared) = prepared
-            && let Some(read) = term
-                .as_ref()
-                .and_then(|term| ObjectRead::from_tree_value(path, term))
-        {
-            match prepared.check(read) {
-                Ok(()) => {}
-                Err(BackendError::ObjectNotFound { .. }) => return Ok(false),
-                Err(err) => return Err(err),
-            }
-        }
-        let read = match term {
-            None => continue,
-            Some(TreeValue::File { id, .. }) => match store.read_file_content(path, id).await {
-                Ok(content)
-                    if index.is_multiple_of(2) && virtual_base_terms(&content).is_some() =>
-                {
-                    return Ok(false);
-                }
-                result => result.map(drop),
+        let Some(term) = term else {
+            continue;
+        };
+        let check = if let Some(read) = ObjectRead::from_tree_value(path, term) {
+            prepared.check(read)
+        } else {
+            Ok(())
+        };
+        let read = match check {
+            Err(err) => Err(err),
+            Ok(()) => match term {
+                TreeValue::File { id, .. } => match store.read_file_content(path, id).await {
+                    Ok(content)
+                        if index.is_multiple_of(2) && virtual_base_terms(&content).is_some() =>
+                    {
+                        return Ok(false);
+                    }
+                    result => result.map(drop),
+                },
+                TreeValue::Symlink(id) => store.read_symlink(path, id).await.map(drop),
+                TreeValue::Tree(id) => store.backend().read_tree(path, id).await.map(drop),
+                TreeValue::GitSubmodule(_) => Ok(()),
             },
-            Some(TreeValue::Symlink(id)) => store.read_symlink(path, id).await.map(drop),
-            Some(TreeValue::Tree(id)) => store.backend().read_tree(path, id).await.map(drop),
-            Some(TreeValue::GitSubmodule(_)) => Ok(()),
         };
         match read {
             Ok(()) => {}

@@ -32,6 +32,7 @@ use std::str::Utf8Error;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
@@ -42,6 +43,7 @@ use futures::AsyncReadExt as _;
 use futures::StreamExt as _;
 use futures::io::Cursor;
 use futures::stream::BoxStream;
+use gix::bstr::BStr;
 use gix::bstr::BString;
 use gix::bstr::ByteSlice as _;
 use gix::error::ErrorExt as _;
@@ -194,18 +196,19 @@ pub enum GitGcError {
 pub struct GitBackend {
     base_repo: gix::ThreadSafeRepository,
     // The handle that object writes (`write_file()`, `write_symlink()`,
-    // `write_tree()`, `write_commit()`), tree and commit reads, imports of Git
-    // commits and gc go through. While gix::Repository can be created from
-    // gix::ThreadSafeRepository, it's cheaper to cache the thread-local
-    // instance behind a mutex than creating one for each backend method call.
-    // These methods are mostly called from one thread at a time.
+    // `write_tree()`, `write_commit()`), full-clone tree reads, commit reads,
+    // imports of Git commits and gc go through. While gix::Repository can be
+    // created from gix::ThreadSafeRepository, it's cheaper to cache the
+    // thread-local instance behind a mutex than creating one for each backend
+    // method call. These methods are mostly called from one thread at a time.
     repo: Mutex<gix::Repository>,
-    /// The repository handle that each thread reads file and symlink contents
-    /// through ([`Self::read_repo()`]): `read_file()` and `read_symlink()`
-    /// (which read through `read_blob_sync()`), and `file_size()`. A checkout
-    /// calls these on several threads at once, which would otherwise wait
-    /// for each other on the lock of `repo`, and each handle keeps a pack
-    /// cache of its own.
+    /// The repository handle that each thread reads through
+    /// ([`Self::read_repo()`]): `read_file()` and `read_symlink()` (which read
+    /// through `read_blob_sync()`), `file_size()`, partial-clone tree reads
+    /// (`read_tree()` and tree metadata preparation), and `object_available()`
+    /// during candidate classification. A checkout calls these on several
+    /// threads at once, which would otherwise wait for each other on the lock
+    /// of `repo`, and each handle keeps a pack cache of its own.
     read_repos: ThreadLocal<gix::Repository>,
     /// How many handles `read_repos` has opened.
     read_repos_opened: AtomicUsize,
@@ -220,6 +223,7 @@ pub struct GitBackend {
     // Recovery never takes `repo`. Callers must release `repo` before taking
     // this lock or waiting for Git; conflict writes prepare their input first.
     recovery: Mutex<()>,
+    recovery_epoch: AtomicU64,
     write_change_id_header: bool,
 }
 
@@ -281,6 +285,7 @@ impl GitBackend {
             git_executable: git_settings.executable_path,
             promisor_remotes,
             recovery: Mutex::new(()),
+            recovery_epoch: AtomicU64::new(0),
             write_change_id_header: git_settings.write_change_id_header,
         })
     }
@@ -622,16 +627,8 @@ impl GitBackend {
         id: ObjectIdRef<'_>,
     ) -> BackendResult<gix::Object<'repo>> {
         let oid = validate_git_object_id(repo, id.object_id())?;
-        if let Some(object) = repo
-            .try_find_object(oid)
-            .map_err(|err| to_read_object_err(err, id.object_id()))?
-        {
-            return Ok(object);
-        }
-        if verify_loose_object_access(repo, id.object_id())?
-            && let Some(object) = repo
-                .try_find_object(oid)
-                .map_err(|err| to_read_object_err(err, id.object_id()))?
+        if let Some(object) =
+            find_local_checked(repo, id.object_id(), || repo.try_find_object(oid))?
         {
             return Ok(object);
         }
@@ -665,33 +662,29 @@ impl GitBackend {
         )
     }
 
-    fn object_available(&self, id: ObjectIdRef<'_>) -> BackendResult<bool> {
-        let repo = self.read_repo();
-        let oid = validate_git_object_id(repo, id.object_id())?;
-        let mut header = repo
-            .try_find_header(oid)
-            .map_err(|err| to_read_object_err(err, id.object_id()))?;
-        if header.is_none() && verify_loose_object_access(repo, id.object_id())? {
-            // An object could have arrived between the lookup and the fallible
-            // loose-path check. Recheck without replacing any existing handle.
-            header = repo
-                .try_find_header(oid)
-                .map_err(|err| to_read_object_err(err, id.object_id()))?;
-        }
-        if let Some(header) = header {
-            validate_object_kind(header.kind(), id)?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-
     fn recheck_candidates(&self, candidates: &mut [RecoveryCandidate<'_>]) {
+        if !candidates
+            .iter()
+            .any(|candidate| matches!(candidate.state, RecoveryState::Missing))
+        {
+            return;
+        }
+        let mut repo = self.base_repo.to_thread_local();
+        let mut refreshed = false;
         for candidate in candidates {
             if matches!(candidate.state, RecoveryState::Missing) {
-                candidate.state = match self.object_available(candidate.id) {
+                candidate.state = match object_available(&repo, candidate.id) {
                     Ok(true) => RecoveryState::Ready,
-                    Ok(false) => RecoveryState::Missing,
+                    Ok(false) => {
+                        if !refreshed {
+                            // The first miss refreshed gix's pack snapshot for
+                            // this pass; avoid rescanning `objects/pack` on
+                            // each subsequent missing candidate.
+                            repo.objects.refresh_never();
+                            refreshed = true;
+                        }
+                        RecoveryState::Missing
+                    }
                     Err(err) => RecoveryState::Failed(Arc::new(err)),
                 };
             }
@@ -704,17 +697,18 @@ impl GitBackend {
     fn fetch_candidate_pass(
         &self,
         candidates: &mut [RecoveryCandidate<'_>],
-        selected: &HashSet<usize>,
+        selected: Option<&HashSet<usize>>,
         diagnostics: &mut Vec<String>,
-    ) {
+    ) -> bool {
         let context = self.subprocess_context();
+        let mut fetched = false;
         for remote in &self.promisor_remotes {
             for trees in [true, false] {
                 let ids: Vec<_> = candidates
                     .iter()
                     .enumerate()
                     .filter(|(index, candidate)| {
-                        selected.contains(index)
+                        selected.is_none_or(|selected| selected.contains(index))
                             && matches!(candidate.state, RecoveryState::Missing)
                             && matches!(candidate.id, ObjectIdRef::Tree(_)) == trees
                     })
@@ -726,6 +720,7 @@ impl GitBackend {
                 if ids.is_empty() {
                     continue;
                 }
+                fetched = true;
                 let message = match context.fetch_objects(remote.as_bstr(), &ids) {
                     Ok(output) => format!(
                         "promisor {remote}: {}; {}",
@@ -737,6 +732,43 @@ impl GitBackend {
                 diagnostics.push(message);
                 self.recheck_candidates(candidates);
             }
+        }
+        fetched
+    }
+
+    fn classify_candidate(
+        &self,
+        context: &GitSubprocessContext,
+        id: ObjectIdRef<'_>,
+        diagnostics: &mut Vec<String>,
+    ) -> RecoveryState {
+        // Local presence and errors win over the classifier.
+        match object_available(self.read_repo(), id) {
+            Ok(true) => return RecoveryState::Ready,
+            Err(err) => return RecoveryState::Failed(Arc::new(err)),
+            Ok(false) => {}
+        }
+        let oid = gix::ObjectId::from_bytes_or_panic(id.object_id().as_bytes());
+        let outcome = context.classify_object(oid).and_then(|output| {
+            diagnostics.push(format!(
+                "cat-file {oid}: {}; {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr),
+            ));
+            parse_cat_file_classification(&output, oid, expected_object_kind(id))
+        });
+        match outcome {
+            Ok(CatFileClassification::Missing) => RecoveryState::NotFound,
+            Ok(CatFileClassification::Present) => match object_available(self.read_repo(), id) {
+                Ok(true) => RecoveryState::Ready,
+                Ok(false) => RecoveryState::Failed(Arc::new(to_read_object_err(
+                    "Classified object disappeared",
+                    id.object_id(),
+                ))),
+                Err(err) => RecoveryState::Failed(Arc::new(err)),
+            },
+            Ok(CatFileClassification::Unresolved) => RecoveryState::Missing,
+            Err(err) => RecoveryState::Failed(Arc::new(to_read_object_err(err, id.object_id()))),
         }
     }
 
@@ -761,6 +793,7 @@ impl GitBackend {
                 });
             }
         }
+        let epoch = self.recovery_epoch.load(Ordering::Acquire);
         self.recheck_candidates(&mut candidates);
         let mut diagnostics = Vec::new();
         if candidates
@@ -768,13 +801,12 @@ impl GitBackend {
             .any(|c| matches!(c.state, RecoveryState::Missing))
         {
             let _recovery = self.recovery.lock().unwrap();
-            self.recheck_candidates(&mut candidates);
-            let first_set: HashSet<_> = candidates
-                .iter()
-                .enumerate()
-                .filter_map(|(i, c)| matches!(c.state, RecoveryState::Missing).then_some(i))
-                .collect();
-            self.fetch_candidate_pass(&mut candidates, &first_set, &mut diagnostics);
+            if self.recovery_epoch.load(Ordering::Acquire) != epoch {
+                self.recheck_candidates(&mut candidates);
+            }
+            if self.fetch_candidate_pass(&mut candidates, None, &mut diagnostics) {
+                self.recovery_epoch.fetch_add(1, Ordering::Release);
+            }
             let still_missing = candidates
                 .iter()
                 .filter(|c| matches!(c.state, RecoveryState::Missing))
@@ -794,52 +826,8 @@ impl GitBackend {
                     let candidate = &mut candidates[index];
                     if matches!(candidate.state, RecoveryState::Missing) && classified.insert(index)
                     {
-                        // Local presence and errors win over the classifier.
-                        match self.object_available(candidate.id) {
-                            Ok(true) => candidate.state = RecoveryState::Ready,
-                            Err(err) => candidate.state = RecoveryState::Failed(Arc::new(err)),
-                            Ok(false) => {
-                                let oid = gix::ObjectId::from_bytes_or_panic(
-                                    candidate.id.object_id().as_bytes(),
-                                );
-                                let outcome = context.classify_object(oid).and_then(|output| {
-                                    diagnostics.push(format!(
-                                        "cat-file {oid}: {}; {}",
-                                        output.status,
-                                        String::from_utf8_lossy(&output.stderr),
-                                    ));
-                                    parse_cat_file_classification(
-                                        &output,
-                                        oid,
-                                        expected_object_kind(candidate.id),
-                                    )
-                                });
-                                match outcome {
-                                    Ok(CatFileClassification::Missing) => {
-                                        candidate.state = RecoveryState::NotFound;
-                                    }
-                                    Ok(CatFileClassification::Present) => {
-                                        candidate.state = match self.object_available(candidate.id)
-                                        {
-                                            Ok(true) => RecoveryState::Ready,
-                                            Ok(false) => {
-                                                RecoveryState::Failed(Arc::new(to_read_object_err(
-                                                    "Classified object disappeared",
-                                                    candidate.id.object_id(),
-                                                )))
-                                            }
-                                            Err(err) => RecoveryState::Failed(Arc::new(err)),
-                                        };
-                                    }
-                                    Ok(CatFileClassification::Unresolved) => {}
-                                    Err(err) => {
-                                        candidate.state = RecoveryState::Failed(Arc::new(
-                                            to_read_object_err(err, candidate.id.object_id()),
-                                        ));
-                                    }
-                                }
-                            }
-                        }
+                        candidate.state =
+                            self.classify_candidate(&context, candidate.id, &mut diagnostics);
                     }
                     if matches!(
                         candidate.state,
@@ -853,8 +841,11 @@ impl GitBackend {
                 }
             }
             retry.retain(|&index| matches!(candidates[index].state, RecoveryState::Missing));
-            if !retry.is_empty() && retry.len() < still_missing {
-                self.fetch_candidate_pass(&mut candidates, &retry, &mut diagnostics);
+            if !retry.is_empty()
+                && retry.len() < still_missing
+                && self.fetch_candidate_pass(&mut candidates, Some(&retry), &mut diagnostics)
+            {
+                self.recovery_epoch.fetch_add(1, Ordering::Release);
             }
         }
         let mut results = ObjectReadResults::default();
@@ -888,42 +879,220 @@ impl GitBackend {
         results
     }
 
+    fn recover_trees(&self, trees: &[TreeId]) -> BackendResult<()> {
+        if trees.is_empty() {
+            return Ok(());
+        }
+        let request = ObjectRequest {
+            required: trees
+                .iter()
+                .map(|id| ObjectRead {
+                    path: RepoPath::root(),
+                    id: ObjectIdRef::Tree(id),
+                })
+                .collect(),
+            markers: Vec::new(),
+        };
+        self.recover_objects(&request).check_required(&request)
+    }
+
     /// Makes the recursive tree metadata used by gix walkers available, without
     /// fetching any file or symlink contents.
     pub(crate) fn prepare_tree_metadata(&self, roots: &[TreeId]) -> BackendResult<()> {
         if self.promisor_remotes.is_empty() {
             return Ok(());
         }
-        let mut pending = roots.to_vec();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::from([self.empty_tree_id.clone()]);
+        let mut pending = roots
+            .iter()
+            .filter(|id| seen.insert((*id).clone()))
+            .cloned()
+            .collect_vec();
+        let repo = self.read_repo();
+        let object_hash = repo.object_hash();
         while !pending.is_empty() {
             let trees = std::mem::take(&mut pending);
-            let request = ObjectRequest {
-                required: trees
-                    .iter()
-                    .map(|id| ObjectRead {
-                        path: RepoPath::root(),
-                        id: ObjectIdRef::Tree(id),
-                    })
-                    .collect(),
-                markers: Vec::new(),
-            };
-            self.recover_objects(&request).check_required(&request)?;
+            self.recover_trees(&trees)?;
             for id in trees {
-                if !seen.insert(id.clone()) {
-                    continue;
-                }
-                let tree = self.read_tree(RepoPath::root(), &id).block_on()?;
-                for entry in tree.entries() {
-                    if let TreeValue::Tree(id) = entry.value()
-                        && !seen.contains(id)
-                    {
-                        pending.push(id.clone());
+                let git_tree = self
+                    .find_object(repo, ObjectIdRef::Tree(&id))?
+                    .try_into_tree()
+                    .map_err(|err| to_read_object_err(err, &id))?;
+                for entry in gix::objs::TreeRefIter::from_bytes(&git_tree.data, object_hash) {
+                    let entry = entry.map_err(|err| to_read_object_err(err, &id))?;
+                    if entry.mode.is_tree() {
+                        let child_id = TreeId::from_bytes(entry.oid.as_bytes());
+                        if seen.insert(child_id.clone()) {
+                            pending.push(child_id);
+                        }
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Makes only differing subtrees between `root_tree` and `head_tree`
+    /// available by depth level, without descending into identical subtrees or
+    /// validating UTF-8 filenames.
+    fn prepare_copy_trees(
+        &self,
+        root_tree: &gix::Tree<'_>,
+        head_tree: &gix::Tree<'_>,
+    ) -> BackendResult<()> {
+        if root_tree.id == head_tree.id {
+            return Ok(());
+        }
+        let repo = self.read_repo();
+        let object_hash = repo.object_hash();
+        let root_id = TreeId::from_bytes(root_tree.id.as_bytes());
+        let head_id = TreeId::from_bytes(head_tree.id.as_bytes());
+        let mut seen_pairs: HashSet<(Option<TreeId>, Option<TreeId>)> = HashSet::new();
+        let mut recovered: HashSet<TreeId> =
+            HashSet::from([self.empty_tree_id.clone(), root_id.clone(), head_id.clone()]);
+        let mut pending_pairs = Vec::new();
+        let mut to_recover = Vec::new();
+
+        let mut enqueue = |left: Option<TreeId>,
+                           right: Option<TreeId>,
+                           pending_pairs: &mut Vec<(Option<TreeId>, Option<TreeId>)>,
+                           to_recover: &mut Vec<TreeId>| {
+            let left = left.filter(|id| id != &self.empty_tree_id);
+            let right = right.filter(|id| id != &self.empty_tree_id);
+            let pair = match (left, right) {
+                (Some(l), Some(r)) if l == r => return,
+                (None, None) => return,
+                (None, Some(r)) => (Some(r), None),
+                pair => pair,
+            };
+            if seen_pairs.insert(pair.clone()) {
+                for id in [pair.0.as_ref(), pair.1.as_ref()].into_iter().flatten() {
+                    if recovered.insert(id.clone()) {
+                        to_recover.push(id.clone());
+                    }
+                }
+                pending_pairs.push(pair);
+            }
+        };
+
+        diff_child_trees(
+            root_tree,
+            &root_id,
+            head_tree,
+            &head_id,
+            object_hash,
+            |l, r| enqueue(l, r, &mut pending_pairs, &mut to_recover),
+        )?;
+
+        while !pending_pairs.is_empty() {
+            let pairs = std::mem::take(&mut pending_pairs);
+            let recover = std::mem::take(&mut to_recover);
+            self.recover_trees(&recover)?;
+            for (left, right) in pairs {
+                match (left, right) {
+                    (Some(left_id), Some(right_id)) => {
+                        let left_tree = self
+                            .find_object(repo, ObjectIdRef::Tree(&left_id))?
+                            .try_into_tree()
+                            .map_err(|err| to_read_object_err(err, &left_id))?;
+                        let right_tree = self
+                            .find_object(repo, ObjectIdRef::Tree(&right_id))?
+                            .try_into_tree()
+                            .map_err(|err| to_read_object_err(err, &right_id))?;
+                        diff_child_trees(
+                            &left_tree,
+                            &left_id,
+                            &right_tree,
+                            &right_id,
+                            object_hash,
+                            |l, r| enqueue(l, r, &mut pending_pairs, &mut to_recover),
+                        )?;
+                    }
+                    (Some(solo_id), None) | (None, Some(solo_id)) => {
+                        let tree = self
+                            .find_object(repo, ObjectIdRef::Tree(&solo_id))?
+                            .try_into_tree()
+                            .map_err(|err| to_read_object_err(err, &solo_id))?;
+                        for entry in gix::objs::TreeRefIter::from_bytes(&tree.data, object_hash) {
+                            let entry = entry.map_err(|err| to_read_object_err(err, &solo_id))?;
+                            if entry.mode.is_tree() {
+                                enqueue(
+                                    Some(TreeId::from_bytes(entry.oid.as_bytes())),
+                                    None,
+                                    &mut pending_pairs,
+                                    &mut to_recover,
+                                );
+                            }
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Recovers the candidate blobs that gix's rewrite tracker reads, skipping
+    /// blob recovery completely when the tree diff has no added destinations.
+    fn prepare_copy_blobs(
+        &self,
+        root_tree: &gix::Tree<'_>,
+        head_tree: &gix::Tree<'_>,
+    ) -> BackendResult<()> {
+        let mut has_addition = false;
+        let mut blob_ids = HashSet::new();
+        root_tree
+            .changes()
+            .map_err(|err| BackendError::Other(err.into()))?
+            .options(|opts| {
+                opts.track_path().track_rewrites(None);
+            })
+            .for_each_to_obtain_tree_with_cache(
+                head_tree,
+                &mut self.new_diff_platform()?,
+                |change| {
+                    use gix::object::tree::diff::Change;
+
+                    let mut collect = |mode: gix::objs::tree::EntryMode, id: gix::Id<'_>| {
+                        if mode.is_blob_or_symlink() {
+                            blob_ids.insert(FileId::from_bytes(id.as_bytes()));
+                        }
+                    };
+                    match change {
+                        Change::Addition { entry_mode, id, .. } => {
+                            if entry_mode.is_blob_or_symlink() {
+                                has_addition = true;
+                                collect(entry_mode, id);
+                            }
+                        }
+                        Change::Deletion { entry_mode, id, .. } => collect(entry_mode, id),
+                        Change::Modification {
+                            previous_entry_mode,
+                            previous_id,
+                            entry_mode,
+                            id,
+                            ..
+                        } => {
+                            collect(previous_entry_mode, previous_id);
+                            collect(entry_mode, id);
+                        }
+                        Change::Rewrite { .. } => unreachable!("rewrites are disabled"),
+                    }
+                    Ok(gix::object::tree::diff::Action::Continue(()))
+                },
+            )
+            .map_err(|err| to_read_object_err(err, &TreeId::from_bytes(root_tree.id.as_bytes())))?;
+        if !has_addition || blob_ids.is_empty() {
+            return Ok(());
+        }
+        let request = ObjectRequest {
+            required: blob_ids
+                .iter()
+                .map(|id| ObjectRead::file(RepoPath::root(), id))
+                .collect(),
+            markers: Vec::new(),
+        };
+        self.recover_objects(&request).check_required(&request)
     }
 
     fn new_diff_platform(&self) -> BackendResult<gix::diff::blob::Platform> {
@@ -1094,6 +1263,70 @@ fn validate_object_kind(kind: gix::objs::Kind, id: ObjectIdRef<'_>) -> BackendRe
             id.object_id(),
         ))
     }
+}
+
+fn find_local_checked<T, E>(
+    repo: &gix::Repository,
+    id: &(impl ObjectId + ?Sized),
+    mut lookup: impl FnMut() -> Result<Option<T>, E>,
+) -> BackendResult<Option<T>>
+where
+    E: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    if let Some(value) = lookup().map_err(|err| to_read_object_err(err, id))? {
+        return Ok(Some(value));
+    }
+    if verify_loose_object_access(repo, id)? {
+        // An object could have arrived between the lookup and the fallible
+        // loose-path check. Recheck without replacing any existing handle.
+        return lookup().map_err(|err| to_read_object_err(err, id));
+    }
+    Ok(None)
+}
+
+fn object_available(repo: &gix::Repository, id: ObjectIdRef<'_>) -> BackendResult<bool> {
+    let oid = validate_git_object_id(repo, id.object_id())?;
+    let Some(header) = find_local_checked(repo, id.object_id(), || repo.try_find_header(oid))?
+    else {
+        return Ok(false);
+    };
+    validate_object_kind(header.kind(), id)?;
+    Ok(true)
+}
+
+fn child_tree_entries<'a>(
+    tree: &'a gix::Tree<'_>,
+    id: &TreeId,
+    object_hash: gix::hash::Kind,
+) -> BackendResult<HashMap<&'a BStr, TreeId>> {
+    let mut entries = HashMap::new();
+    for entry in gix::objs::TreeRefIter::from_bytes(&tree.data, object_hash) {
+        let entry = entry.map_err(|err| to_read_object_err(err, id))?;
+        if entry.mode.is_tree() {
+            entries.insert(entry.filename, TreeId::from_bytes(entry.oid.as_bytes()));
+        }
+    }
+    Ok(entries)
+}
+
+fn diff_child_trees(
+    left_tree: &gix::Tree<'_>,
+    left_id: &TreeId,
+    right_tree: &gix::Tree<'_>,
+    right_id: &TreeId,
+    object_hash: gix::hash::Kind,
+    mut enqueue: impl FnMut(Option<TreeId>, Option<TreeId>),
+) -> BackendResult<()> {
+    let left_entries = child_tree_entries(left_tree, left_id, object_hash)?;
+    let mut right_entries = child_tree_entries(right_tree, right_id, object_hash)?;
+    for (name, left_child) in left_entries {
+        let right_child = right_entries.remove(name);
+        enqueue(Some(left_child), right_child);
+    }
+    for right_child in right_entries.into_values() {
+        enqueue(None, Some(right_child));
+    }
+    Ok(())
 }
 
 /// gix's loose `contains` uses is_file(), which suppresses EACCES. Before
@@ -1661,23 +1894,16 @@ impl Backend for GitBackend {
         // first bytes, and a packed delta gives the size of its result.
         let repo = self.read_repo();
         let git_blob_id = validate_git_object_id(repo, id)?;
-        let mut header = repo
-            .try_find_header(git_blob_id)
-            .map_err(|err| to_read_object_err(err, id))?;
-        if header.is_none() {
-            if verify_loose_object_access(repo, id)? {
-                header = repo
-                    .try_find_header(git_blob_id)
-                    .map_err(|err| to_read_object_err(err, id))?;
-            }
-            if header.is_none() {
-                self.recover_single(ObjectIdRef::File(id))?;
-                header = repo
-                    .try_find_header(git_blob_id)
-                    .map_err(|err| to_read_object_err(err, id))?;
-            }
-        }
-        let header = header.ok_or_else(|| not_found_err(id))?;
+        let header = if let Some(header) =
+            find_local_checked(repo, id, || repo.try_find_header(git_blob_id))?
+        {
+            header
+        } else {
+            self.recover_single(ObjectIdRef::File(id))?;
+            repo.try_find_header(git_blob_id)
+                .map_err(|err| to_read_object_err(err, id))?
+                .ok_or_else(|| not_found_err(id))?
+        };
         validate_object_kind(header.kind(), ObjectIdRef::File(id))?;
         Ok(Some(header.size()))
     }
@@ -2061,62 +2287,8 @@ impl Backend for GitBackend {
         let head_tree = self.read_tree_for_commit(&repo, head_id)?;
 
         if self.supports_object_recovery() {
-            self.prepare_tree_metadata(&[
-                TreeId::from_bytes(root_tree.id.as_bytes()),
-                TreeId::from_bytes(head_tree.id.as_bytes()),
-            ])?;
-            let mut blob_ids = HashSet::new();
-            root_tree
-                .changes()
-                .map_err(|err| BackendError::Other(err.into()))?
-                .options(|opts| {
-                    opts.track_path().track_rewrites(None);
-                })
-                .for_each_to_obtain_tree_with_cache(
-                    &head_tree,
-                    &mut self.new_diff_platform()?,
-                    |change| {
-                        use gix::object::tree::diff::Change;
-
-                        let mut collect = |mode: gix::objs::tree::EntryMode, id: gix::Id<'_>| {
-                            if mode.is_blob_or_symlink() {
-                                blob_ids.insert(FileId::from_bytes(id.as_bytes()));
-                            }
-                        };
-                        match change {
-                            Change::Addition { entry_mode, id, .. }
-                            | Change::Deletion { entry_mode, id, .. } => collect(entry_mode, id),
-                            Change::Modification {
-                                previous_entry_mode,
-                                previous_id,
-                                entry_mode,
-                                id,
-                                ..
-                            } => {
-                                collect(previous_entry_mode, previous_id);
-                                collect(entry_mode, id);
-                            }
-                            Change::Rewrite { .. } => unreachable!("rewrites are disabled"),
-                        }
-                        Ok(gix::object::tree::diff::Action::Continue(()))
-                    },
-                )
-                .map_err(|err| {
-                    to_read_object_err(err, &TreeId::from_bytes(root_tree.id.as_bytes()))
-                })?;
-            if !blob_ids.is_empty() {
-                let request = ObjectRequest {
-                    required: blob_ids
-                        .iter()
-                        .map(|id| ObjectRead {
-                            path: RepoPath::root(),
-                            id: ObjectIdRef::File(id),
-                        })
-                        .collect(),
-                    markers: Vec::new(),
-                };
-                self.recover_objects(&request).check_required(&request)?;
-            }
+            self.prepare_copy_trees(&root_tree, &head_tree)?;
+            self.prepare_copy_blobs(&root_tree, &head_tree)?;
         }
 
         let change_to_copy_record =

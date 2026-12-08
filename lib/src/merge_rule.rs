@@ -91,22 +91,30 @@ async fn rule_overrides(
     )
     .await?;
     if store.supports_object_recovery() {
-        let mut inputs = vec![];
-        for path in &paths {
+        let mut inputs = Vec::with_capacity(paths.len());
+        for path in paths {
             let (terms1, base_terms, terms2) = try_join!(
-                side1.term_values(path),
-                base.term_values(path),
-                side2.term_values(path),
+                side1.term_values(&path),
+                base.term_values(&path),
+                side2.term_values(&path),
             )?;
-            inputs.push((path.as_ref(), base_terms, terms1, terms2));
+            inputs.push((path, base_terms, terms1, terms2));
         }
         prefetch_parent_merges(
             store,
             inputs
                 .iter()
-                .map(|(path, base, side1, side2)| (*path, base, side1, side2)),
+                .map(|(path, base, side1, side2)| (path.as_ref(), base, side1, side2)),
         )
         .await?;
+        let mut overrides = Vec::with_capacity(inputs.len());
+        for (path, base_terms, terms1, terms2) in inputs {
+            let value =
+                merge_parent_values(store, &path, &base_terms, base.labels(), &terms1, &terms2)
+                    .await?;
+            overrides.push((path, value));
+        }
+        return Ok(overrides);
     }
 
     // The futures are made before they are buffered: with the closure that
@@ -243,12 +251,12 @@ enum ParentMerge {
     Parent2,
     /// The three-way merge of the parents against the base.
     ThreeWay,
-    /// The merge of the parents against this virtual base.
+    /// The merge of the parents against a virtual base.
     VirtualBase,
 }
 
-/// How the values that two parents hold at `path` merge against `base`, each
-/// merged trivially, as [`merge_parent_values`] says.
+/// How two parent values merge against `base`, each merged trivially, as
+/// [`merge_parent_values`] says.
 fn parent_merge(
     same_change: SameChange,
     base: &MergedTreeValue,

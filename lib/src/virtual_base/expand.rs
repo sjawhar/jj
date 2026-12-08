@@ -32,6 +32,7 @@ use super::parse_named_terms;
 use super::stored_virtual_base_terms;
 use crate::backend::BackendError;
 use crate::backend::BackendResult;
+use crate::backend::FileId;
 use crate::backend::MergedTreeValue;
 use crate::backend::ObjectRead;
 use crate::backend::ObjectReadResults;
@@ -134,8 +135,10 @@ pub(crate) fn prepare_named_terms<'store, 'value>(
     // frontier's borrowing iterator across await prevents Send inference.
     let values = values
         .into_iter()
-        .filter(|(_, value)| matches!(value, TreeValue::File { .. }))
-        .map(|(path, value)| (path.to_owned(), value.clone()))
+        .filter_map(|(path, value)| match value {
+            TreeValue::File { id, .. } => Some((path.to_owned(), id.clone(), value.clone())),
+            _ => None,
+        })
         .unique()
         .collect_vec();
     prepare_named_candidates(store, values)
@@ -143,32 +146,18 @@ pub(crate) fn prepare_named_terms<'store, 'value>(
 
 async fn prepare_named_candidates(
     store: &Store,
-    values: Vec<(RepoPathBuf, TreeValue)>,
+    values: Vec<(RepoPathBuf, FileId, TreeValue)>,
 ) -> PreparedNamedTerms {
-    let request = ObjectRequest {
-        required: values
-            .iter()
-            .filter(|(path, value)| {
-                let TreeValue::File { id, .. } = value else {
-                    unreachable!()
-                };
-                !store.has_file_content(path, id)
-            })
-            .filter_map(|(path, value)| ObjectRead::from_tree_value(path, value))
-            .collect(),
-        markers: vec![],
-    };
-    let mut files = store.prefetch_objects(&request).await;
-    let mut decoded = HashMap::new();
-    for (path, value) in &values {
-        let read = ObjectRead::from_tree_value(path, value).unwrap();
+    let mut files = store
+        .prefetch_uncached_files(values.iter().map(|(path, id, _)| (path.as_ref(), id)))
+        .await;
+    let mut decoded = Vec::with_capacity(values.len());
+    for (path, id, _) in &values {
+        let read = ObjectRead::file(path, id);
         if files.check(read).is_err() {
-            decoded.insert((path.clone(), value.clone()), None);
+            decoded.push(None);
             continue;
         }
-        let TreeValue::File { id, .. } = value else {
-            unreachable!()
-        };
         let candidate = match store.read_file_content(path, id).await {
             Ok(content) => parse_named_terms(&content),
             Err(error) => {
@@ -176,24 +165,26 @@ async fn prepare_named_candidates(
                 None
             }
         };
-        decoded.insert((path.clone(), value.clone()), candidate);
+        decoded.push(candidate);
     }
     let request = ObjectRequest {
         required: vec![],
         markers: values
             .iter()
-            .filter_map(|key| decoded[key].as_ref().map(|named| (&key.0, named)))
-            .map(|(path, named)| {
-                named
-                    .terms
-                    .iter()
-                    .flatten()
-                    .filter_map(|term| ObjectRead::from_tree_value(path, term))
-                    .collect()
+            .zip(&decoded)
+            .filter_map(|((path, _, _), candidate)| {
+                candidate
+                    .as_ref()
+                    .map(|named| ObjectRead::marker(path, &named.terms))
             })
             .collect(),
     };
     let markers = store.prefetch_objects(&request).await;
+    let decoded = values
+        .into_iter()
+        .zip(decoded)
+        .map(|((path, _, value), candidate)| ((path, value), candidate))
+        .collect();
     PreparedNamedTerms {
         decoded,
         files,

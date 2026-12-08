@@ -335,6 +335,7 @@ async fn with_virtual_bases(
         let absent = iter::repeat_n(None, value.removes().len());
         Merge::from_removes_adds(absent, value.adds().cloned())
     };
+    let mut bases = vec![];
     if tree.store().supports_object_recovery() {
         let mut inputs = vec![];
         for (path, value) in tree.conflicts() {
@@ -352,25 +353,36 @@ async fn with_virtual_bases(
                 .map(|(path, base, side1, side2)| (path.as_ref(), base, side1, side2)),
         )
         .await?;
-    }
-
-    let mut bases = vec![];
-    for (path, value) in tree.conflicts() {
-        let value = value?;
-        if value.to_file_merge().is_none() {
-            continue;
+        for (path, value, side1_value, side2_value) in inputs {
+            let base = virtual_base::virtual_merge_base(
+                tree.store(),
+                &path,
+                &value,
+                tree.labels(),
+                &side1_value,
+                &side2_value,
+            )
+            .await?;
+            bases.push((path, base));
         }
-        let (value1, value2) = try_join!(side1.path_value(&path), side2.path_value(&path))?;
-        let base = virtual_base::virtual_merge_base(
-            tree.store(),
-            &path,
-            &value,
-            tree.labels(),
-            &sides(value1),
-            &sides(value2),
-        )
-        .await?;
-        bases.push((path, base));
+    } else {
+        for (path, value) in tree.conflicts() {
+            let value = value?;
+            if value.to_file_merge().is_none() {
+                continue;
+            }
+            let (value1, value2) = try_join!(side1.path_value(&path), side2.path_value(&path))?;
+            let base = virtual_base::virtual_merge_base(
+                tree.store(),
+                &path,
+                &value,
+                tree.labels(),
+                &sides(value1),
+                &sides(value2),
+            )
+            .await?;
+            bases.push((path, base));
+        }
     }
     if bases.is_empty() {
         return Ok((tree, vec![]));

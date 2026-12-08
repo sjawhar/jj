@@ -210,52 +210,67 @@ impl FoldedMerge {
         .await?;
         let mut overrides = BTreeMap::new();
         if store.supports_object_recovery() {
-            let mut inputs = vec![];
-            for path in &paths {
-                let Some(own) = self.term_values(&resolved, path).await? else {
+            let mut inputs = Vec::with_capacity(paths.len());
+            for path in paths {
+                let Some(own) = self.term_values(&resolved, &path).await? else {
                     return Ok(None);
                 };
+                // A directory of this merge where the rule writes a value.
                 if holds_tree(&own) {
                     return Ok(None);
                 }
                 let (base_terms, next_terms) =
-                    try_join!(base.term_values(path), next.term_values(path))?;
-                inputs.push((path.as_ref(), base_terms, own, next_terms));
+                    try_join!(base.term_values(&path), next.term_values(&path))?;
+                inputs.push((path, base_terms, own, next_terms));
             }
             merge_rule::prefetch_parent_merges(
                 store,
                 inputs
                     .iter()
-                    .map(|(path, base, own, next)| (*path, base, own, next)),
+                    .map(|(path, base, own, next)| (path.as_ref(), base, own, next)),
             )
             .await?;
-        }
-
-        for path in paths {
-            let Some(own) = self.term_values(&resolved, &path).await? else {
-                return Ok(None);
-            };
-            // A directory of this merge where the rule writes a value.
-            if holds_tree(&own) {
-                return Ok(None);
+            for (path, base_terms, own, next_terms) in inputs {
+                let value = merge_rule::merge_parent_values(
+                    store,
+                    &path,
+                    &base_terms,
+                    base.labels(),
+                    &own,
+                    &next_terms,
+                )
+                .await?;
+                if holds_tree(&value) {
+                    return Ok(None);
+                }
+                overrides.insert(path, value);
             }
-            let (base_terms, next_terms) =
-                try_join!(base.term_values(&path), next.term_values(&path))?;
-            let value = merge_rule::merge_parent_values(
-                store,
-                &path,
-                &base_terms,
-                base.labels(),
-                &own,
-                &next_terms,
-            )
-            .await?;
-            if holds_tree(&value) {
-                return Ok(None);
+        } else {
+            for path in paths {
+                let Some(own) = self.term_values(&resolved, &path).await? else {
+                    return Ok(None);
+                };
+                // A directory of this merge where the rule writes a value.
+                if holds_tree(&own) {
+                    return Ok(None);
+                }
+                let (base_terms, next_terms) =
+                    try_join!(base.term_values(&path), next.term_values(&path))?;
+                let value = merge_rule::merge_parent_values(
+                    store,
+                    &path,
+                    &base_terms,
+                    base.labels(),
+                    &own,
+                    &next_terms,
+                )
+                .await?;
+                if holds_tree(&value) {
+                    return Ok(None);
+                }
+                overrides.insert(path, value);
             }
-            overrides.insert(path, value);
         }
-
         // The terms of the base and of the next commit, after this merge's,
         // in the order the merge flattens them, with the rule's values.
         let mut others = Merge::from_vec(vec![
@@ -431,15 +446,8 @@ impl FoldedMerge {
                 pending.push((path.clone(), terms, simplified, failed));
                 continue;
             }
-            match merge_path(store, path, terms, None, failed).await? {
-                Outcome::Resolved(value) => builder.set_or_remove(path.clone(), value),
-                Outcome::Conflict(conflict) => {
-                    if !self.conflicts.contains_key(path) {
-                        builder.remove(path.clone());
-                    }
-                    conflicts.insert(path.clone(), conflict);
-                }
-            }
+            let outcome = merge_path(store, path, terms, None, failed).await?;
+            self.apply_outcome(&mut builder, &mut conflicts, path.clone(), outcome);
         }
 
         // Every other conflict takes the added terms, which are the same at
@@ -478,12 +486,7 @@ impl FoldedMerge {
             }
             let outcome =
                 merge_path(store, path, terms, simplified, conflict.failed.clone()).await?;
-            match outcome {
-                Outcome::Resolved(value) => builder.set_or_remove(path.clone(), value),
-                Outcome::Conflict(conflict) => {
-                    conflicts.insert(path.clone(), conflict);
-                }
-            }
+            self.apply_outcome(&mut builder, &mut conflicts, path.clone(), outcome);
         }
         if let Some(pending) = pending {
             prefetch_file_merges(
@@ -491,28 +494,35 @@ impl FoldedMerge {
                 pending
                     .iter()
                     .filter_map(|(path, terms, simplified, failed)| {
-                        let key = FileMergeKey::new(simplified);
-                        (terms
-                            .resolve_trivial(store.merge_options().same_change)
-                            .is_none()
-                            && key.as_ref().is_none_or(|key| !failed.contains(key)))
-                        .then_some((path.as_ref(), simplified))
+                        needs_file_merge(store, terms, simplified, failed)
+                            .then_some((path.as_ref(), simplified))
                     }),
             )
             .await?;
             for (path, terms, simplified, failed) in pending {
-                match merge_path(store, &path, terms, Some(simplified), failed).await? {
-                    Outcome::Resolved(value) => builder.set_or_remove(path, value),
-                    Outcome::Conflict(conflict) => {
-                        if !self.conflicts.contains_key(&path) {
-                            builder.remove(path.clone());
-                        }
-                        conflicts.insert(path, conflict);
-                    }
-                }
+                let outcome = merge_path(store, &path, terms, Some(simplified), failed).await?;
+                self.apply_outcome(&mut builder, &mut conflicts, path, outcome);
             }
         }
         Ok(Some((builder.write_tree().await?, conflicts)))
+    }
+
+    fn apply_outcome(
+        &self,
+        builder: &mut TreeBuilder,
+        conflicts: &mut BTreeMap<RepoPathBuf, Conflict>,
+        path: RepoPathBuf,
+        outcome: Outcome,
+    ) {
+        match outcome {
+            Outcome::Resolved(value) => builder.set_or_remove(path, value),
+            Outcome::Conflict(conflict) => {
+                if !self.conflicts.contains_key(&path) {
+                    builder.remove(path.clone());
+                }
+                conflicts.insert(path, conflict);
+            }
+        }
     }
 
     /// The merge of `num_terms` terms whose resolved tree is `resolved`, with
@@ -733,8 +743,7 @@ async fn merge_path(
         return Ok(Outcome::Resolved(value.clone()));
     }
     let simplified = simplified.unwrap_or_else(|| terms.simplify());
-    let key = FileMergeKey::new(&simplified);
-    if key.as_ref().is_none_or(|key| !failed.contains(key)) {
+    if let Some(key) = untried_file_merge_key(&simplified, &failed) {
         if let Some(value) = merge_simplified_file_values(store, path, &simplified).await? {
             return Ok(Outcome::Resolved(Some(value)));
         }
@@ -745,6 +754,28 @@ async fn merge_path(
         simplified: Some(simplified),
         failed,
     }))
+}
+
+fn untried_file_merge_key(
+    simplified: &MergedTreeValue,
+    failed: &[FileMergeKey],
+) -> Option<Option<FileMergeKey>> {
+    let key = FileMergeKey::new(simplified);
+    key.as_ref()
+        .is_none_or(|key| !failed.contains(key))
+        .then_some(key)
+}
+
+fn needs_file_merge(
+    store: &Store,
+    terms: &MergedTreeValue,
+    simplified: &MergedTreeValue,
+    failed: &[FileMergeKey],
+) -> bool {
+    terms
+        .resolve_trivial(store.merge_options().same_change)
+        .is_none()
+        && untried_file_merge_key(simplified, failed).is_some()
 }
 
 /// What the merge of the files of a path's terms, which are simplified, gives:

@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Real Git stores, deliberately cold after initialization. Scalar inventory
-//! rows also fail on the unchanged backend; the request rows exercise ordered
-//! recovery through the shared Backend/Store API.
+//! Real Git stores, deliberately cold after initialization. The tests exercise
+//! scalar reads and batched, ordered recovery through the shared Backend/Store
+//! API.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -75,6 +75,7 @@ use jj_lib::secret_backend::SecretBackend;
 use jj_lib::settings::UserSettings;
 use jj_lib::store::Store;
 use jj_lib::tree_builder::TreeBuilder;
+use jj_lib::virtual_base::holds_prepared_terms;
 use jj_lib::virtual_base::holds_terms;
 use jj_lib::virtual_base::virtual_base_terms;
 use jj_lib::virtual_base::virtual_merge_base;
@@ -322,7 +323,7 @@ impl Source {
         .block_on()
         .unwrap();
         let TreeValue::File { id: marker_id, .. } = marker else {
-            panic!("candidate did not write a file as a virtual base");
+            panic!("virtual_merge_base did not write a file");
         };
         let marker_bytes = read_bytes(source_backend, &marker_id).unwrap();
         assert_eq!(virtual_base_terms(&marker_bytes), Some(base));
@@ -551,7 +552,7 @@ impl Source {
         )
         .block_on()?;
         let TreeValue::File { id, .. } = outer else {
-            panic!("candidate did not write an outer marker");
+            panic!("virtual_merge_base did not write an outer marker");
         };
         let bytes = read_bytes(backend(&self.test_repo.repo), &id)?;
         assert_eq!(virtual_base_terms(&bytes), Some(base));
@@ -616,7 +617,7 @@ impl Cold {
         #[cfg(unix)]
         {
             // Exclude only recorded classifiers' proven transport-blocked
-            // children, matching plan v14 / contrib/partial-clone-check.py.
+            // children, matching contrib/partial-clone-check.py.
             for pid in fs::read_to_string(self.evidence.join("fetch-order"))
                 .unwrap_or_default()
                 .lines()
@@ -887,7 +888,7 @@ fn copy_records(
 ) -> TestResult<Vec<(String, String, FileId)>> {
     let records = backend.get_copy_records(None, &source.b, &source.x)?;
     let mut result = Vec::new();
-    // Unlike the old warm-only test helper, an error in the stream must fail.
+    // Propagate any stream error instead of ignoring it.
     for record in block_on_stream(records) {
         let record = record?;
         result.push((
@@ -1077,27 +1078,7 @@ fn inventory_row(row: &str) -> TestResult {
 
 #[test]
 fn test_partial_clone_read_path_inventory() {
-    let mut failures = Vec::new();
-    for row in ROWS {
-        let result = std::panic::catch_unwind(|| inventory_row(row));
-        match result {
-            Ok(Ok(())) => eprintln!("partial-clone inventory {row}: passed"),
-            Ok(Err(error)) => failures.push(format!("{row}: {error:?}")),
-            Err(error) => {
-                let text = error
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or_else(|| error.downcast_ref::<&str>().copied())
-                    .unwrap_or("non-string panic");
-                failures.push(format!("{row}: {text}"));
-            }
-        }
-    }
-    assert!(
-        failures.is_empty(),
-        "cold read-path inventory failed:\n{}",
-        failures.join("\n")
-    );
+    fixture_rows(&ROWS, inventory_row);
 }
 
 #[test]
@@ -1423,18 +1404,9 @@ fn test_partial_clone_secret_backend_preserves_access() -> TestResult {
         cold.missing(cold_id);
     }
     let reads = [
-        ObjectRead {
-            path: repo_path("f"),
-            id: ObjectIdRef::File(allowed),
-        },
-        ObjectRead {
-            path: repo_path("private"),
-            id: ObjectIdRef::File(id),
-        },
-        ObjectRead {
-            path: repo_path("secret-path"),
-            id: ObjectIdRef::File(path_denied),
-        },
+        ObjectRead::file(repo_path("f"), allowed),
+        ObjectRead::file(repo_path("private"), id),
+        ObjectRead::file(repo_path("secret-path"), path_denied),
     ];
     let request = ObjectRequest {
         required: reads.to_vec(),
@@ -1647,14 +1619,11 @@ fn fixture_marker(
         &Merge::normal(right.clone()),
     )
     .block_on()?;
-    // Read the exact bytes at the marker's own path through the public reader.
-    let mut reader = store.read_file(path, fixture_file_id(&marker)).block_on()?;
-    let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes).block_on()?;
+    let bytes = testutils::read_file(store, path, fixture_file_id(&marker));
     assert_eq!(
         virtual_base_terms(&bytes),
         Some(terms.clone()),
-        "candidate did not write the expected VB/M at {path:?}"
+        "virtual_merge_base did not write the expected VB/M at {path:?}"
     );
     Ok(marker)
 }
@@ -1675,7 +1644,6 @@ fn assert_fixture_batches(cold: &Cold, rounds: &[Vec<FileId>]) {
         })
         .collect();
     let actual = cold.fetch_sets();
-    eprintln!("complete discovery rounds: {actual:?}");
     assert_eq!(
         actual, expected,
         "out-of-order, incomplete, or per-path discovery frontier"
@@ -1720,7 +1688,7 @@ fn fixture_rows(rows: &[&str], mut run: impl FnMut(&str) -> TestResult) {
     let mut failures = Vec::new();
     for &row in rows {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(row))) {
-            Ok(Ok(())) => eprintln!("partial-clone {row}: passed"),
+            Ok(Ok(())) => {}
             Ok(Err(error)) => failures.push(format!("{row}: {error:?}")),
             Err(error) => {
                 let text = error
@@ -2039,7 +2007,7 @@ struct SnapshotCase {
 
 fn snapshot_fixture() -> TestResult<(Source, Vec<SnapshotCase>)> {
     let source = Source::new();
-    // Generate every marker with the candidate, then copy only its outer
+    // Generate every marker with virtual_merge_base, then copy only its outer
     // contents and the promised terms. Dropping this repository removes the
     // absent terms; none is ever written into the source or either clone.
     let scratch = TestRepo::init_with_backend(TestRepoBackend::Git);
@@ -2286,22 +2254,13 @@ fn test_partial_clone_virtual_base_snapshot_recovery() -> TestResult {
 }
 
 fn request_file(id: &FileId) -> ObjectRead<'_> {
-    ObjectRead {
-        path: repo_path("f"),
-        id: ObjectIdRef::File(id),
-    }
+    ObjectRead::file(repo_path("f"), id)
 }
 
 fn request_marker<'a>(required: &'a [FileId], terms: &'a MergedTreeValue) -> ObjectRequest<'a> {
     ObjectRequest {
         required: required.iter().map(request_file).collect(),
-        markers: vec![
-            terms
-                .iter()
-                .flatten()
-                .filter_map(|value| ObjectRead::from_tree_value(repo_path("f"), value))
-                .collect(),
-        ],
+        markers: vec![ObjectRead::marker(repo_path("f"), terms)],
     }
 }
 
@@ -2351,7 +2310,7 @@ fn test_partial_clone_mixed_batch_and_retry() -> TestResult {
             .map(|id| Some(file_value(id)))
             .collect::<Vec<_>>(),
     );
-    assert!(!holds_terms(full.repo.store(), repo_path("f"), &terms, None).block_on()?);
+    assert!(!holds_terms(full.repo.store(), repo_path("f"), &terms).block_on()?);
 
     // Git refuses the complete set. Only U1 is classified; U2/U3 are an
     // exclusive suffix, so the one reduced retry consists of P1/P2 exactly.
@@ -2368,7 +2327,9 @@ fn test_partial_clone_mixed_batch_and_retry() -> TestResult {
         outcomes.check(request_file(&absent[0])),
         Err(BackendError::ObjectNotFound { .. })
     ));
-    assert!(!holds_terms(cold.repo.store(), repo_path("f"), &terms, Some(&outcomes)).block_on()?);
+    assert!(
+        !holds_prepared_terms(cold.repo.store(), repo_path("f"), &terms, &outcomes).block_on()?
+    );
     for (id, bytes) in &source.packs[..2] {
         assert_eq!(read_bytes(cold.backend(), id)?, *bytes);
     }
@@ -2397,15 +2358,15 @@ fn test_partial_clone_mixed_batch_and_retry() -> TestResult {
     let outcomes = shared.backend().prefetch_objects(&request).block_on();
     outcomes.check_required(&request)?;
     assert!(
-        !holds_terms(
+        !holds_prepared_terms(
             shared.repo.store(),
             repo_path("f"),
             &shared_terms,
-            Some(&outcomes),
+            &outcomes,
         )
         .block_on()?
     );
-    assert!(!holds_terms(full.repo.store(), repo_path("f"), &shared_terms, None).block_on()?);
+    assert!(!holds_terms(full.repo.store(), repo_path("f"), &shared_terms).block_on()?);
     for (id, bytes) in &source.packs[..3] {
         assert_eq!(read_bytes(shared.backend(), id)?, *bytes);
     }
@@ -2437,11 +2398,11 @@ fn test_partial_clone_mixed_batch_and_retry() -> TestResult {
         Err(BackendError::ReadObject { .. })
     ));
     assert!(
-        !holds_terms(
+        !holds_prepared_terms(
             suffix.repo.store(),
             repo_path("f"),
             &shared_terms,
-            Some(&outcomes),
+            &outcomes,
         )
         .block_on()?
     );
@@ -2479,11 +2440,11 @@ fn test_partial_clone_mixed_batch_and_retry() -> TestResult {
     ]);
     let request = request_marker(&[], &prefix_terms);
     let outcomes = prefix.backend().prefetch_objects(&request).block_on();
-    let error = holds_terms(
+    let error = holds_prepared_terms(
         prefix.repo.store(),
         repo_path("f"),
         &prefix_terms,
-        Some(&outcomes),
+        &outcomes,
     )
     .block_on()
     .unwrap_err();
@@ -2545,8 +2506,8 @@ fn test_partial_clone_mixed_batch_and_retry() -> TestResult {
         let request = request_marker(&[], &terms);
         let outcomes = cold.backend().prefetch_objects(&request).block_on();
         let actual =
-            holds_terms(cold.repo.store(), repo_path("f"), &terms, Some(&outcomes)).block_on();
-        let expected = holds_terms(full.repo.store(), repo_path("f"), &terms, None).block_on();
+            holds_prepared_terms(cold.repo.store(), repo_path("f"), &terms, &outcomes).block_on();
+        let expected = holds_terms(full.repo.store(), repo_path("f"), &terms).block_on();
         match (actual, expected) {
             (Ok(actual), Ok(expected)) => assert_eq!(actual, expected),
             (Err(actual), Err(expected)) => {

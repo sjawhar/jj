@@ -2624,14 +2624,15 @@ impl TreeState {
             };
 
         let prepared = if self.store.supports_object_recovery() {
-            let mut after = conflicts_to_rematerialize.clone();
+            let mut diff_after = vec![];
             let mut diff = old_tree.diff_stream_for_file_system(new_tree, matcher);
             while let Some(TreeDiffEntry { path, values }) = diff.next().block_on() {
-                after.insert(path, values?.after);
+                diff_after.push((path, values?.after));
             }
             let request = ObjectRequest {
-                required: after
+                required: conflicts_to_rematerialize
                     .iter()
+                    .chain(diff_after.iter().map(|(path, value)| (path, value)))
                     .flat_map(|(path, value)| checkout_reads(path, value))
                     .collect(),
                 markers: vec![],

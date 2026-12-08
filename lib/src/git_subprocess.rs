@@ -401,7 +401,6 @@ pub(crate) fn parse_cat_file_classification(
         let prefix = format!("{id} {kind} ");
         if let Some(size) = output.stdout.strip_prefix(prefix.as_bytes())
             && let Some(size) = size.strip_suffix(b"\n")
-            && !size.is_empty()
             && size.iter().all(u8::is_ascii_digit)
             && size
                 .to_str()
@@ -871,14 +870,14 @@ fn wait_with_object_ids(
     ids: &[gix::ObjectId],
 ) -> Result<Output, GitSubprocessError> {
     thread::scope(|scope| {
-        let mut stdin = child.stdin.take().expect("stdin should be piped");
+        let mut stdin = io::BufWriter::new(child.stdin.take().expect("stdin should be piped"));
         let mut stdout = child.stdout.take().expect("stdout should be piped");
         let mut stderr = child.stderr.take().expect("stderr should be piped");
         let writer = scope.spawn(move || -> io::Result<()> {
             for id in ids {
                 writeln!(stdin, "{id}")?;
             }
-            Ok(())
+            stdin.flush()
         });
         let stdout_reader = scope.spawn(move || {
             let mut bytes = Vec::new();
@@ -1243,47 +1242,38 @@ Done";
             stdout: stdout.to_vec(),
             stderr: b"diagnostic text is not a classification".to_vec(),
         };
-        let sample = |bytes: &[u8]| bytes.replace(b"\r\n", b"\n");
         for (id, kind, status, stdout, expected) in [
             (
                 absent,
                 gix::objs::Kind::Blob,
                 0,
-                sample(include_bytes!(
-                    "../../contrib/test-data/partial-clone/classification-single-unpromised.stdout"
-                )),
+                b"1234567890123456789012345678901234567890 missing\n".as_slice(),
                 CatFileClassification::Missing,
             ),
             (
                 blob,
                 gix::objs::Kind::Blob,
                 0,
-                sample(include_bytes!(
-                    "../../contrib/test-data/partial-clone/classification-single-present.stdout"
-                )),
+                b"ff6e6b1a505523bd4c9af36bd9d70d136872b225 blob 19\n".as_slice(),
                 CatFileClassification::Present,
             ),
             (
                 blob,
                 gix::objs::Kind::Blob,
                 128,
-                sample(include_bytes!(
-                    "../../contrib/test-data/partial-clone/classification-single-promised.stdout"
-                )),
+                b"".as_slice(),
                 CatFileClassification::Unresolved,
             ),
             (
                 tree,
                 gix::objs::Kind::Tree,
                 128,
-                sample(include_bytes!(
-                    "../../contrib/test-data/partial-clone/classification-single-tree.stdout"
-                )),
+                b"".as_slice(),
                 CatFileClassification::Unresolved,
             ),
         ] {
             assert_eq!(
-                parse_cat_file_classification(&output(status, &stdout), id, kind).unwrap(),
+                parse_cat_file_classification(&output(status, stdout), id, kind).unwrap(),
                 expected
             );
         }

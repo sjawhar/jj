@@ -36,9 +36,6 @@ use crate::backend::FileId;
 use crate::backend::MergedTreeVal;
 use crate::backend::MergedTreeValue;
 use crate::backend::MergedTreeValueExt as _;
-use crate::backend::ObjectIdRef;
-use crate::backend::ObjectRead;
-use crate::backend::ObjectRequest;
 use crate::backend::TreeId;
 use crate::backend::TreeValue;
 use crate::config::ConfigGetError;
@@ -461,24 +458,13 @@ pub(crate) async fn prefetch_file_merges<'a>(
             inputs.push(key);
         }
     }
-    let request = ObjectRequest {
-        required: inputs
-            .iter()
-            .flat_map(|(path, ids)| {
-                ids.iter()
-                    .filter(move |id| !store.has_file_content(path, id))
-                    .map(move |id| ObjectRead {
-                        path,
-                        id: ObjectIdRef::File(id),
-                    })
-            })
-            .collect(),
-        markers: vec![],
-    };
     store
-        .prefetch_objects(&request)
+        .prefetch_file_contents(
+            inputs
+                .iter()
+                .flat_map(|(path, ids)| ids.iter().map(move |id| (path.as_ref(), id))),
+        )
         .await
-        .check_required(&request)
 }
 
 /// Determines file compatibility, trivial resolution and merge-cache hits

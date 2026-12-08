@@ -577,7 +577,7 @@ impl MergedTree {
 /// The files that `removes`, the trees at the bases of a merge, hold as bases
 /// of their conflicts, by path, outside `override_paths`: in the merge, each is
 /// a side.
-pub(crate) fn inverted_bases<'a>(
+fn inverted_bases<'a>(
     removes: impl IntoIterator<Item = &'a MergedTree>,
     override_paths: impl IntoIterator<Item = &'a RepoPath>,
 ) -> BackendResult<BTreeMap<RepoPathBuf, HashSet<TreeValue>>> {

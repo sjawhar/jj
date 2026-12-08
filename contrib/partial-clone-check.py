@@ -13,17 +13,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Real-process partial-clone checks. Run in a disposable, non-root build Job.
+"""Real-process partial-clone checks for jj. Run as a non-root user.
 
 Every case retains commands, raw output, cold inventories, shim records, trace2,
 and exact comparisons under --output. An assertion failure is never a skip.
-Library-only rows have their own exact cargo selectors in the approved plan.
 External format samples and their capture producer are in test-data/partial-clone.
 """
 
 import argparse
 import base64
 import contextlib
+import functools
 import hashlib
 import http.server
 import json
@@ -69,6 +69,14 @@ def write_json(path, value):
 def blob_id(data):
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
+
+@functools.cache
+def sha256_file(path):
+    hasher = hashlib.sha256()
+    with Path(path).open("rb") as executable:
+        for chunk in iter(lambda: executable.read(65536), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
 
 def parse_inventory(data):
     """rev-list --objects --missing=print; see captured rev-list sample."""
@@ -223,11 +231,8 @@ class Run:
         self.shim.chmod(0o755)
         identities = {}
         for name, exe in (("git", git), ("jj", jj)):
-            with Path(exe).open("rb") as executable:
-                digest = hashlib.file_digest(executable, "sha256").hexdigest()
-            identities[name] = dict(path=exe, sha256=digest,
+            identities[name] = dict(path=exe, sha256=sha256_file(exe),
                                     version=self.cmd(output, exe, "--version").stdout.decode())
-        self.cmd(Path(__file__).resolve().parent, git, "rev-parse", "HEAD", ok=False)
         write_json(output / "executables.json", identities)
 
     def cmd(self, cwd, *argv, data=None, env=None, ok=True, timeout=60):
@@ -285,7 +290,7 @@ class Run:
         return parse_tree(self.g(cwd, "ls-tree", "-rz", "--full-tree", revision,
                                  env={"GIT_NO_LAZY_FETCH": "1"}).stdout)
 
-    def inventory(self, cwd, label, required=(), missing=True):
+    def inventory(self, cwd, label, required=()):
         raw = self.g(cwd, "rev-list", "--objects", "--missing=print", "--all",
                      env={"GIT_NO_LAZY_FETCH": "1"}).stdout
         present, absent = parse_inventory(raw)
@@ -299,11 +304,9 @@ class Run:
         for oid, row in zip(ids, rows):
             require(row.startswith(oid.encode() + b" "), f"unordered object inventory {row!r}")
             exact[oid] = row.decode()
-            require(row.endswith(b" missing") == missing,
-                    f"{'warm' if missing else 'missing'} required object {oid}: {row!r}")
+            require(row.endswith(b" missing"), f"warm required object {oid}: {row!r}")
         write_json(self.output / (label + ".inventory.json"),
                    dict(present=sorted(present), missing=sorted(absent), exact=exact))
-        return absent
 
     def hydrate(self, cwd, ids):
         ids = sorted(set(ids))
@@ -501,7 +504,7 @@ class Fixture:
                 r.j(scratch, "new", *order, "-m", label + " resolved side")
                 (scratch / "f").write_bytes(text)
                 sides.append(r.jid(scratch))
-            r.j(scratch, "new", *sides, "-m", label + " candidate merge")
+            r.j(scratch, "new", *sides, "-m", label + " merge")
             merge_id = r.jid(scratch)
             # Copy only the conflicted tree onto B, never its criss-cross history.
             r.j(scratch, "new", "B@origin", "-m", "C" + label)
@@ -509,20 +512,20 @@ class Fixture:
             cv = r.jid(scratch)
             r.j(scratch, "bookmark", "set", "C" + label, "-r", cv)
             entries = r.tree(scratch, cv)
-            candidates = [(p, oid) for p, (_, kind, oid) in entries.items()
-                          if kind == "blob" and ".jjconflict-base-" in p and p.endswith("/f")]
-            require(candidates, "candidate merge did not store a conflict base at f")
+            base_entries = [(p, oid) for p, (_, kind, oid) in entries.items()
+                            if kind == "blob" and ".jjconflict-base-" in p and p.endswith("/f")]
+            require(base_entries, "merge did not store a conflict base at f")
             markers = []
-            for path, oid in candidates:
+            for path, oid in base_entries:
                 content = r.g(scratch, "cat-file", "blob", oid).stdout
                 terms = marker_terms(content)
                 if terms:
                     markers.append((oid, terms))
-            require(len(markers) == 1, "candidate merge must create one valid VB/M base")
+            require(len(markers) == 1, "merge must create one valid VB/M base")
             marker, terms = markers[0]
             absent = blob_id(right) if label == "V" else None
             require((absent in terms) if absent else all(t in self.contents for t in terms),
-                    "candidate VB/M names unexpected terms")
+                    "VB/M names unexpected terms")
             r.j(scratch, "new", cv, "-m", "D" + label)
             (scratch / "f").write_bytes(("resolution D" + label + "\n").encode())
             dv = r.jid(scratch)
@@ -546,10 +549,10 @@ class Fixture:
 
 
 def marker_terms(content):
-    """Verify candidate-written VB/M hashes before trusting its named OIDs.
+    """Verify jj-written VB/M hashes before trusting their named OIDs.
 
     This is the format in virtual_base.rs, shared with vb-chain.py. It does not
-    plant or repair the marker: CV/CW must be produced by the candidate's merge.
+    plant or repair the marker: CV/CW must be produced by jj's merge.
     """
     lines = content.splitlines(keepends=True)
     opens = []
@@ -590,7 +593,7 @@ def marker_terms(content):
             hashed(side)
         hashed(b"".join(lines[end + 1:]) if ordinal == len(selected) - 1 else b"")
         hasher.update(struct.pack("<Q", salt))
-        require(hasher.digest()[:16].hex().encode() == token, "invalid candidate VB/M hash")
+        require(hasher.digest()[:16].hex().encode() == token, "invalid VB/M hash")
         previous = end + 1
         for term in re.findall(rb"file:([0-9a-f]{40})(?=[:@ ]|$)", tail):
             oid = term.decode()
@@ -748,9 +751,9 @@ def virtual_paths_case(r, case):
                 terms = marker_terms(content)
                 if terms:
                     markers[path] = sorted(terms)
-        write_json(r.output / "candidate-multi-path-markers.json", markers)
+        write_json(r.output / "multi-path-markers.json", markers)
         require(len(markers) == len(f.virtual_paths),
-                "multi-path fold fixture did not create a candidate VB/M at every path")
+                "multi-path fold fixture did not create a VB/M at every path")
 
 
 def ordinary_case(r, case):
@@ -819,7 +822,7 @@ def ordinary_case(r, case):
     expected = r.j(full, *args)
     actual, accounting, _ = r.trace(partial, "driven", *args, ok=False)
     require(actual.returncode == expected.returncode,
-            f"{case}: candidate exit {actual.returncode} != full exit {expected.returncode}; see driven evidence")
+            f"{case}: partial exit {actual.returncode} != full exit {expected.returncode}; see driven evidence")
     if case in ("F-file-show", "F-similarity"):
         require(actual.stdout == expected.stdout and actual.stdout, f"{case}: output bytes differ or are empty")
         if case == "F-similarity":
@@ -906,7 +909,7 @@ def declarations_case(r):
                          if e["event"] == "child_start" and "fetch" in e.get("argv", [])]
         actual_routes = [rec["argv"][rec["argv"].index("fetch") + 1] for rec in accounting["direct"]]
         require(actual_routes == oracle_routes,
-                f"{name}: candidate routes/order {actual_routes} != Git {oracle_routes}")
+                f"{name}: jj routes/order {actual_routes} != Git {oracle_routes}")
         if name == "false-promisor":
             require(result.returncode != 0 and accounting["retrieval_count"] == 0,
                     "false promisor declaration enabled recovery")
@@ -1252,7 +1255,7 @@ def virtual_case(r, case, mode="forward", isolation=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--jj", required=True, help="candidate jj executable (not necessarily on PATH)")
+    parser.add_argument("--jj", required=True, help="jj executable to test (not necessarily on PATH)")
     parser.add_argument("--git", required=True, help="real Git executable to forward to")
     parser.add_argument("--case", choices=("all-before-merge", *CASES), required=True)
     parser.add_argument("--output", type=Path, required=True, help="new evidence directory on disposable storage")

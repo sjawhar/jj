@@ -39,6 +39,7 @@ use itertools::Itertools as _;
 use tempfile::TempDir;
 use thiserror::Error;
 
+use crate::backend::Backend as _;
 use crate::backend::BackendError;
 use crate::backend::ChangeId;
 use crate::backend::CommitId;
@@ -2315,12 +2316,23 @@ async fn reset_index(
         } else {
             // If the parent tree is resolved, we can use gix's `index_from_tree` method.
             // This is more efficient than iterating over the tree and adding each entry.
-            get_git_backend(repo.store())?
-                .prepare_tree_metadata(std::slice::from_ref(tree_id))
-                .map_err(GitResetHeadError::from_git)?;
-            git_repo
-                .index_from_tree(&gix::ObjectId::from_bytes_or_panic(tree_id.as_bytes()))
-                .map_err(GitResetHeadError::from_git)?
+            let oid = gix::ObjectId::from_bytes_or_panic(tree_id.as_bytes());
+            match git_repo.index_from_tree(&oid) {
+                Ok(index) => index,
+                Err(err) => {
+                    let backend = get_git_backend(repo.store())?;
+                    if backend.supports_object_recovery() {
+                        backend
+                            .prepare_tree_metadata(std::slice::from_ref(tree_id))
+                            .map_err(GitResetHeadError::from_git)?;
+                        git_repo
+                            .index_from_tree(&oid)
+                            .map_err(GitResetHeadError::from_git)?
+                    } else {
+                        return Err(GitResetHeadError::from_git(err));
+                    }
+                }
+            }
         }
     } else {
         build_index_from_merged_tree(git_repo, &parent_tree)?

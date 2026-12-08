@@ -436,6 +436,14 @@ pub struct ObjectRead<'a> {
 }
 
 impl<'a> ObjectRead<'a> {
+    /// Returns a read of regular file contents at `path`.
+    pub fn file(path: &'a RepoPath, id: &'a FileId) -> Self {
+        Self {
+            path,
+            id: ObjectIdRef::File(id),
+        }
+    }
+
     /// Returns the read performed for this tree value. Submodules are external
     /// repositories and do not request an object from this backend.
     pub fn from_tree_value(path: &'a RepoPath, value: &'a TreeValue) -> Option<Self> {
@@ -446,6 +454,15 @@ impl<'a> ObjectRead<'a> {
             TreeValue::GitSubmodule(_) => return None,
         };
         Some(Self { path, id })
+    }
+
+    /// Returns the ordered reads for all terms named by a virtual-base marker.
+    pub fn marker(path: &'a RepoPath, terms: &'a MergedTreeValue) -> Vec<Self> {
+        terms
+            .iter()
+            .flatten()
+            .filter_map(|term| Self::from_tree_value(path, term))
+            .collect()
     }
 }
 

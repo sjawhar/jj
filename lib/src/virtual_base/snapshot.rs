@@ -191,7 +191,7 @@ pub(crate) async fn rewrite_virtual_base(
     let Some(NamedTerms { terms, labels }) = named_terms(&blocks) else {
         return Ok(None);
     };
-    if !holds_terms(store, path, &terms, None).await? {
+    if !holds_terms(store, path, &terms).await? {
         return Ok(None);
     }
     let (term_contents, is_text) = match text_file_contents(store, path, &terms).await? {
@@ -410,7 +410,7 @@ async fn write_edited_terms(
     // VB or M, such as text that the person pasted from a base into an absent
     // term: none would read back (see [`holds_terms`]). The base then stays
     // the one that the file showed.
-    if !holds_terms(store, path, &base, None).await? {
+    if !holds_terms(store, path, &base).await? {
         return Ok(old_id.clone());
     }
     // The base is the VB of the edited terms where they are a conflict of text
@@ -443,7 +443,7 @@ fn rewrite_inner_virtual_base<'a>(
         let Some(named) = named_terms(&blocks) else {
             return Ok(None);
         };
-        if !holds_terms(store, path, &named.terms, None).await? {
+        if !holds_terms(store, path, &named.terms).await? {
             return Ok(None);
         }
         let Some(term_contents) = text_file_contents(store, path, &named.terms).await? else {

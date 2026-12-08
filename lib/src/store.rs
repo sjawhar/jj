@@ -26,6 +26,7 @@ use clru::CLruCache;
 use clru::WeightScale;
 use futures::AsyncRead;
 use futures::AsyncReadExt as _;
+use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use pollster::FutureExt as _;
 
@@ -37,6 +38,7 @@ use crate::backend::ChangeId;
 use crate::backend::CommitId;
 use crate::backend::CopyRecord;
 use crate::backend::FileId;
+use crate::backend::ObjectRead;
 use crate::backend::ObjectReadResults;
 use crate::backend::ObjectRequest;
 use crate::backend::SigningFn;
@@ -187,6 +189,43 @@ impl Store {
         self.backend.prefetch_objects(request).await
     }
 
+    fn uncached_file_request<'a>(
+        &self,
+        files: impl IntoIterator<Item = (&'a RepoPath, &'a FileId)>,
+    ) -> ObjectRequest<'a> {
+        ObjectRequest {
+            required: files
+                .into_iter()
+                .filter(|&(path, id)| !self.has_file_content(path, id))
+                .map(|(path, id)| ObjectRead::file(path, id))
+                .collect(),
+            markers: vec![],
+        }
+    }
+
+    /// Prepares file contents that are not already in the store's content cache.
+    pub(crate) fn prefetch_uncached_files<'a>(
+        &'a self,
+        files: impl IntoIterator<Item = (&'a RepoPath, &'a FileId)>,
+    ) -> BoxFuture<'a, ObjectReadResults> {
+        let request = self.uncached_file_request(files);
+        Box::pin(async move { self.prefetch_objects(&request).await })
+    }
+
+    /// Prepares file contents that are not already in the store's content cache
+    /// and reports any preparation failure in request order.
+    pub(crate) fn prefetch_file_contents<'a>(
+        &'a self,
+        files: impl IntoIterator<Item = (&'a RepoPath, &'a FileId)>,
+    ) -> BoxFuture<'a, BackendResult<()>> {
+        let request = self.uncached_file_request(files);
+        Box::pin(async move {
+            self.prefetch_objects(&request)
+                .await
+                .check_required(&request)
+        })
+    }
+
     pub fn empty_merged_tree(self: &Arc<Self>) -> MergedTree {
         let empty_tree_id = self.backend.empty_tree_id().clone();
         MergedTree::resolved(self.clone(), empty_tree_id)
@@ -293,7 +332,7 @@ impl Store {
     }
 
     /// Whether the existing content cache can satisfy this read without I/O.
-    pub(crate) fn has_file_content(&self, path: &RepoPath, id: &FileId) -> bool {
+    fn has_file_content(&self, path: &RepoPath, id: &FileId) -> bool {
         self.file_content_cache
             .lock()
             .unwrap()

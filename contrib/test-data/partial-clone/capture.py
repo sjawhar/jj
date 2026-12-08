@@ -47,23 +47,69 @@ def main():
                GIT_AUTHOR_DATE="2001-01-01T00:00:00Z",
                GIT_COMMITTER_DATE="2001-01-01T00:00:00Z", LC_ALL="C")
     samples = {}
-
-    def run(name, cwd, *argv, data=b"", extra=None, executable=git):
-        result = subprocess.run([executable, *map(str, argv)], cwd=cwd,
-                                env=env | (extra or {}), input=data,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                timeout=30, check=False)
-        record = dict(command=[executable, *map(str, argv)], cwd=str(cwd),
-                      environment=extra or {}, stdin_base64=base64.b64encode(data).decode(),
-                      status=result.returncode,
-                      stdout_base64=base64.b64encode(result.stdout).decode(),
-                      stderr_base64=base64.b64encode(result.stderr).decode())
-        if name:
-            samples[name] = record
-        return result.stdout.strip()
+    git_paths = []
+    for candidate in (git, os.path.realpath(git), "/usr/bin/git"):
+        if candidate and candidate not in git_paths:
+            git_paths.append(candidate)
 
     with tempfile.TemporaryDirectory(prefix="git-shapes-", dir=args.scratch) as root:
         root = Path(root)
+        root_prefixes = []
+        for prefix in (str(root), str(root.resolve())):
+            if prefix and prefix not in root_prefixes:
+                root_prefixes.append(prefix)
+
+        def normalize_text(text, normalize_git=False):
+            for prefix in root_prefixes:
+                text = text.replace(prefix, "<scratch>")
+            if normalize_git:
+                for candidate in git_paths:
+                    text = text.replace(candidate, "git")
+            return text
+
+        def normalize_stderr(raw):
+            for prefix in root_prefixes:
+                raw = raw.replace(prefix.encode(), b"<scratch>")
+            return raw
+
+        def normalize_trace2(text):
+            lines = []
+            for line in normalize_text(text, normalize_git=True).splitlines():
+                event = json.loads(line)
+                if event.get("event") == "cmd_ancestry" and isinstance(event.get("ancestry"), list):
+                    ancestry = event["ancestry"]
+                    if "python3" in ancestry:
+                        event["ancestry"] = ancestry[:ancestry.index("python3") + 1]
+                    else:
+                        event["ancestry"] = ancestry[:1]
+                    lines.append(json.dumps(event, separators=(",", ":")))
+                else:
+                    lines.append(line)
+            return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+
+        def run(name, cwd, *argv, data=b"", extra=None, executable=git):
+            result = subprocess.run([executable, *map(str, argv)], cwd=cwd,
+                                    env=env | (extra or {}), input=data,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    timeout=30, check=False)
+            command = [
+                normalize_text(str(executable), normalize_git=True),
+                *(normalize_text(str(arg)) for arg in argv),
+            ]
+            environment = {
+                k: normalize_text(str(v))
+                for k, v in (extra or {}).items()
+            }
+            record = dict(command=command, cwd=normalize_text(str(cwd)),
+                          environment=environment,
+                          stdin_base64=base64.b64encode(data).decode(),
+                          status=result.returncode,
+                          stdout_base64=base64.b64encode(result.stdout).decode(),
+                          stderr_base64=base64.b64encode(normalize_stderr(result.stderr)).decode())
+            if name:
+                samples[name] = record
+            return result.stdout.strip()
+
         source = root / "source"
         source.mkdir()
         run(None, source, "init", "-b", "E")
@@ -96,7 +142,7 @@ def main():
             "fetch", "origin", "--no-tags", "--no-write-fetch-head",
             "--recurse-submodules=no", "--filter=blob:none", "--stdin",
             data=(blob + "\n").encode(), extra={"GIT_TRACE2_EVENT": str(trace)})
-        samples["fetch-success"]["trace2"] = trace.read_text()
+        samples["fetch-success"]["trace2"] = normalize_trace2(trace.read_text())
         unreachable = clone("unreachable")
         run(None, unreachable, "remote", "set-url", "origin", root / "absent")
         run("fetch-unreachable", unreachable, "-c", "fetch.negotiationAlgorithm=noop",
@@ -121,7 +167,7 @@ def main():
             run(name, path, "cat-file", "--batch-check",
                 data=(missing + "\n" + blob + "\n").encode(),
                 extra={"GIT_TRACE2_EVENT": str(trace)})
-            samples[name]["trace2"] = trace.read_text()
+            samples[name]["trace2"] = normalize_trace2(trace.read_text())
         path = clone("classification-refmap")
         run(None, path, "config", "--add", "remote.origin.fetch",
             "+" + blob + ":refs/fixture/exact-oid")
@@ -157,7 +203,7 @@ def main():
             after = run(None, path, "for-each-ref", "--format=%(refname) %(objectname)")
             samples[name]["refs_before_base64"] = base64.b64encode(before).decode()
             samples[name]["refs_after_base64"] = base64.b64encode(after).decode()
-            samples[name]["trace2"] = trace.read_text()
+            samples[name]["trace2"] = normalize_trace2(trace.read_text())
         for name, requested, filter_name, hydrate, unreachable in [
             ("classification-single-unpromised", missing, "blob:none", False, False),
             ("classification-single-promised", blob, "blob:none", False, True),
@@ -178,14 +224,12 @@ def main():
             after = run(None, path, "for-each-ref", "--format=%(refname) %(objectname)")
             samples[name]["refs_before_base64"] = base64.b64encode(before).decode()
             samples[name]["refs_after_base64"] = base64.b64encode(after).decode()
-            samples[name]["trace2"] = trace.read_text()
+            samples[name]["trace2"] = normalize_trace2(trace.read_text())
         version = subprocess.check_output([git, "--version"]).decode().strip()
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(dict(git_version=version, samples=samples),
                                           indent=2, ensure_ascii=False) + "\n")
-        for name in ("classification-reachable", "classification-unreachable", "classification-tree",
-                     "classification-local-cold", "classification-local-present", "classification-local-tree",
-                     "classification-single-unpromised", "classification-single-promised",
+        for name in ("classification-single-unpromised", "classification-single-promised",
                      "classification-single-present", "classification-single-tree"):
             args.output.with_name(name + ".stdout").write_bytes(
                 base64.b64decode(samples[name]["stdout_base64"]))
