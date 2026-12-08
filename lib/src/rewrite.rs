@@ -335,6 +335,25 @@ async fn with_virtual_bases(
         let absent = iter::repeat_n(None, value.removes().len());
         Merge::from_removes_adds(absent, value.adds().cloned())
     };
+    if tree.store().supports_object_recovery() {
+        let mut inputs = vec![];
+        for (path, value) in tree.conflicts() {
+            let value = value?;
+            if value.to_file_merge().is_none() {
+                continue;
+            }
+            let (value1, value2) = try_join!(side1.path_value(&path), side2.path_value(&path))?;
+            inputs.push((path, value, sides(value1), sides(value2)));
+        }
+        virtual_base::prefetch_virtual_bases(
+            tree.store(),
+            inputs
+                .iter()
+                .map(|(path, base, side1, side2)| (path.as_ref(), base, side1, side2)),
+        )
+        .await?;
+    }
+
     let mut bases = vec![];
     for (path, value) in tree.conflicts() {
         let value = value?;

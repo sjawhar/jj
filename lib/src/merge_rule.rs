@@ -31,7 +31,6 @@ use itertools::Itertools as _;
 
 use crate::backend::BackendResult;
 use crate::backend::MergedTreeValue;
-use crate::backend::TreeValue;
 use crate::conflict_labels::ConflictLabels;
 use crate::merge::Merge;
 use crate::merge::SameChange;
@@ -91,6 +90,25 @@ async fn rule_overrides(
         side2,
     )
     .await?;
+    if store.supports_object_recovery() {
+        let mut inputs = vec![];
+        for path in &paths {
+            let (terms1, base_terms, terms2) = try_join!(
+                side1.term_values(path),
+                base.term_values(path),
+                side2.term_values(path),
+            )?;
+            inputs.push((path.as_ref(), base_terms, terms1, terms2));
+        }
+        prefetch_parent_merges(
+            store,
+            inputs
+                .iter()
+                .map(|(path, base, side1, side2)| (*path, base, side1, side2)),
+        )
+        .await?;
+    }
+
     // The futures are made before they are buffered: with the closure that
     // makes them inside the stream, rustc cannot prove that the merge's future
     // is `Send`.
@@ -226,36 +244,64 @@ enum ParentMerge {
     /// The three-way merge of the parents against the base.
     ThreeWay,
     /// The merge of the parents against this virtual base.
-    VirtualBase(TreeValue),
+    VirtualBase,
 }
 
 /// How the values that two parents hold at `path` merge against `base`, each
 /// merged trivially, as [`merge_parent_values`] says.
-async fn parent_merge(
-    store: &Store,
-    path: &RepoPath,
+fn parent_merge(
+    same_change: SameChange,
     base: &MergedTreeValue,
-    base_labels: &ConflictLabels,
     parent1: &MergedTreeValue,
     parent2: &MergedTreeValue,
-) -> BackendResult<ParentMerge> {
-    let same_change = store.merge_options().same_change;
+) -> ParentMerge {
     if base.resolve_trivial(same_change).is_some() {
         if same_change == SameChange::Accept && parent1.same_terms_as(parent2) {
-            return Ok(ParentMerge::Parent1);
+            return ParentMerge::Parent1;
         }
-        return Ok(ParentMerge::ThreeWay);
+        return ParentMerge::ThreeWay;
     }
     if parent1.same_terms_as(parent2) || parent2.same_terms_as(base) {
-        Ok(ParentMerge::Parent1)
+        ParentMerge::Parent1
     } else if parent1.same_terms_as(base) {
-        Ok(ParentMerge::Parent2)
+        ParentMerge::Parent2
     } else {
-        let virtual_base =
-            virtual_base::virtual_merge_base(store, path, base, base_labels, parent1, parent2)
-                .await?;
-        Ok(ParentMerge::VirtualBase(virtual_base))
+        ParentMerge::VirtualBase
     }
+}
+
+/// Prepares exactly the paths for which the shared rule constructs a virtual base.
+pub(crate) async fn prefetch_parent_merges<'a>(
+    store: &Store,
+    inputs: impl IntoIterator<
+        Item = (
+            &'a RepoPath,
+            &'a MergedTreeValue,
+            &'a MergedTreeValue,
+            &'a MergedTreeValue,
+        ),
+    >,
+) -> BackendResult<()> {
+    let same_change = store.merge_options().same_change;
+    let inputs = inputs
+        .into_iter()
+        .filter_map(|(path, base, parent1, parent2)| {
+            let [base, parent1, parent2] =
+                [base, parent1, parent2].map(|terms| trivially_merged(terms, same_change));
+            matches!(
+                parent_merge(same_change, &base, &parent1, &parent2),
+                ParentMerge::VirtualBase
+            )
+            .then_some((path, base, parent1, parent2))
+        })
+        .collect_vec();
+    virtual_base::prefetch_virtual_bases(
+        store,
+        inputs
+            .iter()
+            .map(|(path, base, parent1, parent2)| (*path, base, parent1, parent2)),
+    )
+    .await
 }
 
 /// Merges the values that two parents, `parent1` and `parent2`, hold at
@@ -292,11 +338,20 @@ pub async fn merge_parent_values(
         [base, parent1, parent2].map(|terms| trivially_merged(terms, same_change));
     let absent = |terms: &MergedTreeValue| Merge::repeated(None, terms.num_sides());
     let (segment1, base_segment, segment2) =
-        match parent_merge(store, path, &base_value, base_labels, &value1, &value2).await? {
+        match parent_merge(same_change, &base_value, &value1, &value2) {
             ParentMerge::Parent1 => (parent1.clone(), absent(base), absent(parent2)),
             ParentMerge::Parent2 => (absent(parent1), absent(base), parent2.clone()),
             ParentMerge::ThreeWay => (parent1.clone(), base.clone(), parent2.clone()),
-            ParentMerge::VirtualBase(virtual_base) => {
+            ParentMerge::VirtualBase => {
+                let virtual_base = virtual_base::virtual_merge_base(
+                    store,
+                    path,
+                    &base_value,
+                    base_labels,
+                    &value1,
+                    &value2,
+                )
+                .await?;
                 let mut virtual_base_terms = Merge::normal(virtual_base);
                 virtual_base_terms.pad_to(base.num_sides(), &None);
                 (parent1.clone(), virtual_base_terms, parent2.clone())

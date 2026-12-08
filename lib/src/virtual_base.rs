@@ -87,6 +87,7 @@ use crate::backend::CopyId;
 use crate::backend::FileId;
 use crate::backend::MergedTreeValue;
 use crate::backend::MergedTreeValueExt as _;
+use crate::backend::ObjectIdRef;
 use crate::backend::ObjectRead;
 use crate::backend::ObjectReadResults;
 use crate::backend::ObjectRequest;
@@ -111,10 +112,14 @@ mod expand;
 mod snapshot;
 
 pub(crate) use expand::Expansion;
+pub(crate) use expand::ExpansionInput;
 pub(crate) use expand::NamedTermsCache;
+pub(crate) use expand::PreparedNamedTerms;
 pub(crate) use expand::Replacements;
 pub(crate) use expand::Substitute;
 pub(crate) use expand::append_pairs;
+pub(crate) use expand::prepare_named_terms;
+pub(crate) use expand::replacement_candidates;
 pub(crate) use expand::replaces_at;
 pub(crate) use snapshot::rewrite_virtual_base;
 
@@ -185,6 +190,50 @@ pub async fn virtual_merge_base(
         executable,
         copy_id,
     })
+}
+
+/// Prepares the file contents read by virtual-base construction at known paths.
+pub(crate) async fn prefetch_virtual_bases<'a>(
+    store: &Store,
+    inputs: impl IntoIterator<
+        Item = (
+            &'a RepoPath,
+            &'a MergedTreeValue,
+            &'a MergedTreeValue,
+            &'a MergedTreeValue,
+        ),
+    >,
+) -> BackendResult<()> {
+    let mut files = vec![];
+    for (path, base, parent1, parent2) in inputs {
+        let base = base.simplify();
+        if let Some(ids) = text_file_ids(&base) {
+            files.extend(ids.into_iter().flatten().map(|id| (path, id)));
+        }
+        for parent in [parent1, parent2] {
+            files.extend(
+                file_term_ids(parent)
+                    .into_iter()
+                    .flatten()
+                    .map(|id| (path, id)),
+            );
+        }
+    }
+    let request = ObjectRequest {
+        required: files
+            .iter()
+            .filter(|(path, id)| !store.has_file_content(path, id))
+            .map(|(path, id)| ObjectRead {
+                path,
+                id: ObjectIdRef::File(id),
+            })
+            .collect(),
+        markers: vec![],
+    };
+    store
+        .prefetch_objects(&request)
+        .await
+        .check_required(&request)
 }
 
 /// The terms of V that `content` names, if `content` is VB or M as
@@ -271,19 +320,31 @@ pub(crate) async fn stored_virtual_base_terms(
     store: &Store,
     path: &RepoPath,
     value: &TreeValue,
-    prepared: Option<&ObjectReadResults>,
+    prepared: Option<&PreparedNamedTerms>,
 ) -> BackendResult<Option<NamedTerms>> {
     let TreeValue::File { id, .. } = value else {
         return Ok(None);
     };
     if let Some(prepared) = prepared
-        && let Some(read) = ObjectRead::from_tree_value(path, value)
+        && let Some(decoded) = prepared.decoded.get(&(path.to_owned(), value.clone()))
     {
-        prepared.check(read)?;
+        prepared
+            .files
+            .check(ObjectRead::from_tree_value(path, value).unwrap())?;
+        return match decoded {
+            Some(named)
+                if holds_terms(store, path, &named.terms, Some(&prepared.markers)).await? =>
+            {
+                Ok(Some(named.clone()))
+            }
+            _ => Ok(None),
+        };
     }
     let content = store.read_file_content(path, id).await?;
     match parse_named_terms(&content) {
-        Some(named) if holds_terms(store, path, &named.terms, prepared).await? => Ok(Some(named)),
+        // A candidate outside the prepared frontier has just exposed its terms.
+        // It must prepare them, not reuse unrelated candidate-file outcomes.
+        Some(named) if holds_terms(store, path, &named.terms, None).await? => Ok(Some(named)),
         _ => Ok(None),
     }
 }
@@ -771,15 +832,29 @@ async fn text_file_contents(
     path: &RepoPath,
     base: &MergedTreeValue,
 ) -> BackendResult<Option<Merge<BString>>> {
-    let Some(file_ids) = base.to_file_merge() else {
+    let Some(file_ids) = text_file_ids(base) else {
         return Ok(None);
     };
-    if file_ids.adds().any(Option::is_none) {
-        return Ok(None);
-    }
     let contents = file_contents(store, path, &file_ids).await?;
     let is_text = contents.iter().all(|content| !is_binary_content(content));
     Ok(is_text.then_some(contents))
+}
+
+/// The metadata-only text-file eligibility used by construction and preparation.
+fn text_file_ids(base: &MergedTreeValue) -> Option<Merge<Option<FileId>>> {
+    let ids = base.to_file_merge()?;
+    if ids.adds().any(Option::is_none) {
+        None
+    } else {
+        Some(ids)
+    }
+}
+
+fn file_term_ids(value: &MergedTreeValue) -> Merge<Option<FileId>> {
+    value.map(|term| match term {
+        Some(TreeValue::File { id, .. }) => Some(id.clone()),
+        _ => None,
+    })
 }
 
 /// The contents of the file terms of `value`, and an empty content for each
@@ -789,10 +864,7 @@ async fn file_term_contents(
     path: &RepoPath,
     value: &MergedTreeValue,
 ) -> BackendResult<Merge<BString>> {
-    let file_ids = value.map(|term| match term {
-        Some(TreeValue::File { id, .. }) => Some(id.clone()),
-        _ => None,
-    });
+    let file_ids = file_term_ids(value);
     file_contents(store, path, &file_ids).await
 }
 

@@ -56,7 +56,6 @@ use crate::matchers::EverythingMatcher;
 use crate::merge::Merge;
 use crate::merge_rule;
 use crate::merged_tree::MergedTree;
-use crate::merged_tree::inverted_bases;
 use crate::merged_tree_builder::MergedTreeBuilder;
 use crate::repo_path::RepoPath;
 use crate::repo_path::RepoPathBuf;
@@ -64,7 +63,7 @@ use crate::store::Store;
 use crate::tree::Tree;
 use crate::tree_builder::TreeBuilder;
 use crate::tree_merge::merge_simplified_file_values;
-use crate::virtual_base;
+use crate::tree_merge::prefetch_file_merges;
 
 /// A path where a [`FoldedMerge`] does not resolve.
 #[derive(Clone, Debug)]
@@ -187,8 +186,7 @@ impl FoldedMerge {
     ///
     /// None where the step is one that this merge does not carry: where a path
     /// that the step merges holds a directory in some term and something else
-    /// in another, or holds a directory with a conflict inside it; where the
-    /// merge would replace a virtual merge base with the terms it names; and
+    /// in another, or holds a directory with a conflict inside it; and
     /// where, before it resolves, the merge would drop a pair of terms of which
     /// one is this merge's.
     pub(crate) async fn merge_next(
@@ -211,6 +209,28 @@ impl FoldedMerge {
         )
         .await?;
         let mut overrides = BTreeMap::new();
+        if store.supports_object_recovery() {
+            let mut inputs = vec![];
+            for path in &paths {
+                let Some(own) = self.term_values(&resolved, path).await? else {
+                    return Ok(None);
+                };
+                if holds_tree(&own) {
+                    return Ok(None);
+                }
+                let (base_terms, next_terms) =
+                    try_join!(base.term_values(path), next.term_values(path))?;
+                inputs.push((path.as_ref(), base_terms, own, next_terms));
+            }
+            merge_rule::prefetch_parent_merges(
+                store,
+                inputs
+                    .iter()
+                    .map(|(path, base, own, next)| (*path, base, own, next)),
+            )
+            .await?;
+        }
+
         for path in paths {
             let Some(own) = self.term_values(&resolved, &path).await? else {
                 return Ok(None);
@@ -234,23 +254,6 @@ impl FoldedMerge {
                 return Ok(None);
             }
             overrides.insert(path, value);
-        }
-
-        // Where the merge would replace a virtual merge base with the terms
-        // it names.
-        let override_paths: Vec<&RepoPath> = overrides.keys().map(|path| path.as_ref()).collect();
-        let candidates = inverted_bases([base], override_paths)?;
-        for (path, candidates) in &candidates {
-            let Some(own) = self.term_values(&resolved, path).await? else {
-                return Ok(None);
-            };
-            let (base_terms, next_terms) =
-                try_join!(base.term_values(path), next.term_values(path))?;
-            let terms = Merge::from_vec(vec![own, base_terms, next_terms]).flatten();
-            let mut named = virtual_base::NamedTermsCache::new();
-            if virtual_base::replaces_at(store, path, &terms, candidates, &mut named).await? {
-                return Ok(None);
-            }
         }
 
         // The terms of the base and of the next commit, after this merge's,
@@ -386,6 +389,7 @@ impl FoldedMerge {
 
         let mut builder = TreeBuilder::new(store.clone(), self.resolved.clone());
         let mut conflicts = BTreeMap::new();
+        let mut pending = store.supports_object_recovery().then(Vec::new);
         for path in &changed {
             let inside_conflict = path
                 .ancestors()
@@ -422,6 +426,11 @@ impl FoldedMerge {
                 .get(path)
                 .map(|conflict| conflict.failed.clone())
                 .unwrap_or_default();
+            if let Some(pending) = &mut pending {
+                let simplified = terms.simplify();
+                pending.push((path.clone(), terms, simplified, failed));
+                continue;
+            }
             match merge_path(store, path, terms, None, failed).await? {
                 Outcome::Resolved(value) => builder.set_or_remove(path.clone(), value),
                 Outcome::Conflict(conflict) => {
@@ -462,12 +471,44 @@ impl FoldedMerge {
             // Terms whose files failed to merge before fail again, and terms
             // that cancel do not resolve them trivially either, so
             // `merge_path` reads the files at such a path no more than once.
+            if let Some(pending) = &mut pending {
+                let simplified = simplified.unwrap_or_else(|| terms.simplify());
+                pending.push((path.clone(), terms, simplified, conflict.failed.clone()));
+                continue;
+            }
             let outcome =
                 merge_path(store, path, terms, simplified, conflict.failed.clone()).await?;
             match outcome {
                 Outcome::Resolved(value) => builder.set_or_remove(path.clone(), value),
                 Outcome::Conflict(conflict) => {
                     conflicts.insert(path.clone(), conflict);
+                }
+            }
+        }
+        if let Some(pending) = pending {
+            prefetch_file_merges(
+                store,
+                pending
+                    .iter()
+                    .filter_map(|(path, terms, simplified, failed)| {
+                        let key = FileMergeKey::new(simplified);
+                        (terms
+                            .resolve_trivial(store.merge_options().same_change)
+                            .is_none()
+                            && key.as_ref().is_none_or(|key| !failed.contains(key)))
+                        .then_some((path.as_ref(), simplified))
+                    }),
+            )
+            .await?;
+            for (path, terms, simplified, failed) in pending {
+                match merge_path(store, &path, terms, Some(simplified), failed).await? {
+                    Outcome::Resolved(value) => builder.set_or_remove(path, value),
+                    Outcome::Conflict(conflict) => {
+                        if !self.conflicts.contains_key(&path) {
+                            builder.remove(path.clone());
+                        }
+                        conflicts.insert(path, conflict);
+                    }
                 }
             }
         }

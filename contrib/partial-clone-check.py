@@ -742,7 +742,8 @@ def virtual_paths_case(r, case):
         stored = r.tree(partial, r.jid(partial, revision))
         markers = {}
         for path, (_, kind, oid) in stored.items():
-            if kind == "blob" and path.startswith(".jjconflict-base-"):
+            if (kind == "blob" and path.startswith(".jjconflict-base-")
+                    and path.split("/", 1)[1] in f.virtual_paths):
                 content = r.g(partial, "cat-file", "blob", oid, env={"GIT_NO_LAZY_FETCH": "1"}).stdout
                 terms = marker_terms(content)
                 if terms:

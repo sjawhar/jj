@@ -292,6 +292,15 @@ impl Store {
         self.backend.read_file(path, id).await
     }
 
+    /// Whether the existing content cache can satisfy this read without I/O.
+    pub(crate) fn has_file_content(&self, path: &RepoPath, id: &FileId) -> bool {
+        self.file_content_cache
+            .lock()
+            .unwrap()
+            .peek(&(path.to_owned(), id.clone()))
+            .is_some()
+    }
+
     /// Reads the content of the file `id` at `path` whole.
     ///
     /// A merge reads the files of a conflict this way. The store keeps the

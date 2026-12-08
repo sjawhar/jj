@@ -472,15 +472,54 @@ impl MergedTree {
         let tree = Self::merge_unsimplified(merge);
         let store = tree.store();
         let mut replaced = vec![];
+        let mut recognition = store.supports_object_recovery().then(Vec::new);
         for (path, candidates) in inverted_bases {
             let terms = tree.term_values(&path).await?;
+            if let Some(recognition) = &mut recognition {
+                recognition.push((path, terms, candidates));
+                continue;
+            }
             let mut named = virtual_base::NamedTermsCache::new();
-            if virtual_base::replaces_at(store, &path, &terms, &candidates, &mut named).await? {
+            if virtual_base::replaces_at(store, &path, &terms, &candidates, &mut named, None)
+                .await?
+            {
                 replaced.push((path, terms, named));
+            }
+        }
+        if let Some(recognition) = recognition {
+            let candidates = recognition
+                .iter()
+                .flat_map(|(path, terms, candidates)| {
+                    virtual_base::replacement_candidates(terms, candidates)
+                        .map(move |value| (path, value))
+                })
+                .collect_vec();
+            let prepared = virtual_base::prepare_named_terms(
+                store,
+                candidates
+                    .iter()
+                    .map(|(path, value)| (path.as_ref(), value)),
+            )
+            .await;
+            for (path, terms, candidates) in recognition {
+                let mut named = virtual_base::NamedTermsCache::new();
+                if virtual_base::replaces_at(
+                    store,
+                    &path,
+                    &terms,
+                    &candidates,
+                    &mut named,
+                    Some(&prepared),
+                )
+                .await?
+                {
+                    replaced.push((path, terms, named));
+                }
             }
         }
         let mut replacements = virtual_base::Replacements::new(replaced.len());
         let mut expansions = vec![];
+        let mut pending = store.supports_object_recovery().then(Vec::new);
         for (path, terms, named) in replaced {
             let mut substitutes = vec![];
             for (slots, tree, unresolved, label) in &substituted {
@@ -494,6 +533,15 @@ impl MergedTree {
                     },
                 });
             }
+            if let Some(pending) = &mut pending {
+                pending.push(virtual_base::ExpansionInput {
+                    path,
+                    terms,
+                    substitutes,
+                    named,
+                });
+                continue;
+            }
             let expansion = virtual_base::Expansion::new(
                 store,
                 &path,
@@ -504,6 +552,9 @@ impl MergedTree {
             )
             .await?;
             expansions.push((path, expansion));
+        }
+        if let Some(pending) = pending {
+            expansions = virtual_base::Expansion::all(store, pending, &mut replacements).await?;
         }
         let replaced_paths = expansions.iter().map(|(path, _)| path.clone()).collect();
         let tree = if overrides.is_empty() && expansions.is_empty() {
