@@ -489,31 +489,42 @@ async fn try_resolve_file_conflict(
     //    cannot
     let file_id_conflict = file_id_conflict.simplify();
 
-    let contents = file_id_conflict
-        .try_map_async(async |file_id| {
-            let mut content = vec![];
-            let mut reader = store.read_file(filename, file_id).await?;
-            reader
-                .read_to_end(&mut content)
-                .await
-                .map_err(|err| BackendError::ReadObject {
-                    object_type: file_id.object_type(),
-                    hash: file_id.hex(),
-                    source: err.into(),
-                })?;
-            BackendResult::Ok(content)
-        })
-        .await?;
-    if let Some(merged_content) = files::try_merge(&contents, options) {
-        let id = store
-            .write_file(filename, &mut merged_content.as_slice())
-            .await?;
-        Ok(Some(TreeValue::File {
-            id,
-            executable,
-            copy_id: copy_id.clone(),
-        }))
-    } else {
-        Ok(None)
-    }
+    // A merge that leaves a conflict resolves it again at each later step,
+    // and a debug build merges each resolved tree again: the store keeps what
+    // a merge of the same files at the same path gave.
+    let key = (filename.to_owned(), file_id_conflict.cloned());
+    let merged_id = match store.cached_file_merge(&key) {
+        Some(merged_id) => merged_id,
+        None => {
+            let contents = file_id_conflict
+                .try_map_async(async |file_id| {
+                    let mut content = vec![];
+                    let mut reader = store.read_file(filename, file_id).await?;
+                    reader.read_to_end(&mut content).await.map_err(|err| {
+                        BackendError::ReadObject {
+                            object_type: file_id.object_type(),
+                            hash: file_id.hex(),
+                            source: err.into(),
+                        }
+                    })?;
+                    BackendResult::Ok(content)
+                })
+                .await?;
+            let merged_id = match files::try_merge(&contents, options) {
+                Some(merged_content) => Some(
+                    store
+                        .write_file(filename, &mut merged_content.as_slice())
+                        .await?,
+                ),
+                None => None,
+            };
+            store.cache_file_merge(key, merged_id.clone());
+            merged_id
+        }
+    };
+    Ok(merged_id.map(|id| TreeValue::File {
+        id,
+        executable,
+        copy_id: copy_id.clone(),
+    }))
 }
