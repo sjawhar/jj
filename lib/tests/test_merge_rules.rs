@@ -4637,10 +4637,10 @@ enum SquashInto {
 /// The value at `f` of the commit that `into` names once P1 is squashed into
 /// it, as `jj squash --from P1 --into <it> -u` does, where P1 and P2, merges
 /// of the merge bases of `history`, hold `x` and `y`, and d, their merge,
-/// holds `y`. The merge base at `highest` (0 for A, 1 for B, 2 for C) is made
-/// again until its commit id is the highest of the three, so that P1's
-/// parents are merged with the other two first. With the value, the tree of
-/// the squashed commit.
+/// holds `y`. The merge bases are made again, all three in each round, until
+/// the one at `highest` (0 for A, 1 for B, 2 for C) has the highest commit id
+/// of the three, so that P1's parents are merged with the other two first.
+/// With the value, the tree of the squashed commit.
 fn squash_p1(
     history: ThreeBases,
     highest: usize,
@@ -4668,16 +4668,22 @@ fn squash_p1(
             ]
         }
     };
-    let mut attempt = 0;
+    // Each round makes all three again, so that the one at `highest` has the
+    // highest id in a third of the rounds. Made again alone, it can take
+    // thousands of rounds where another id starts with `fff`, each a rewrite
+    // of the one before, and the rebase of a debug build checks such a chain
+    // of rewrites in time quadratic in its length.
+    let mut round = 0;
     while bases.iter().any(|base| base.id() > bases[highest].id()) {
-        attempt += 1;
-        let again = case
-            .tx
-            .repo_mut()
-            .rewrite_commit(&bases[highest])
-            .set_description(format!("made again {attempt}"))
-            .write_unwrap();
-        bases[highest] = again;
+        round += 1;
+        for base in &mut bases {
+            *base = case
+                .tx
+                .repo_mut()
+                .rewrite_commit(base)
+                .set_description(format!("made again {round}"))
+                .write_unwrap();
+        }
     }
     let parents = bases.iter().collect_vec();
     let p1 = case.commit(&parents, &[("f", line("x"))])?;
