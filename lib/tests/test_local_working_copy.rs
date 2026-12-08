@@ -79,8 +79,8 @@ use jj_working_copy::working_copy::WorkingCopy as _;
 use pollster::FutureExt as _;
 use prost::Message as _;
 use test_case::test_case;
-use testutils::PaddedTreeBuilder;
 use testutils::CommitBuilderExt as _;
+use testutils::PaddedTreeBuilder;
 use testutils::TestRepo;
 use testutils::TestRepoBackend;
 use testutils::TestResult;
@@ -3525,29 +3525,28 @@ fn test_checkout_threads_same_result() -> TestResult {
         let base_id = testutils::write_file(&store, conflict_path, "base\n");
         let left_id = testutils::write_file(&store, conflict_path, "left\n");
         let right_id = testutils::write_file(&store, conflict_path, "right\n");
-        builder
-            .set_or_remove_merge(
-                conflict_path.to_owned(),
-                Merge::from_removes_adds(
-                    vec![Some(TreeValue::File {
-                        id: base_id,
+        builder.set_or_remove_merge(
+            conflict_path.to_owned(),
+            Merge::from_removes_adds(
+                vec![Some(TreeValue::File {
+                    id: base_id,
+                    executable: false,
+                    copy_id: copy_id.clone(),
+                })],
+                vec![
+                    Some(TreeValue::File {
+                        id: left_id,
                         executable: false,
                         copy_id: copy_id.clone(),
-                    })],
-                    vec![
-                        Some(TreeValue::File {
-                            id: left_id,
-                            executable: false,
-                            copy_id: copy_id.clone(),
-                        }),
-                        Some(TreeValue::File {
-                            id: right_id,
-                            executable: false,
-                            copy_id: copy_id.clone(),
-                        }),
-                    ],
-                ),
-            );
+                    }),
+                    Some(TreeValue::File {
+                        id: right_id,
+                        executable: false,
+                        copy_id: copy_id.clone(),
+                    }),
+                ],
+            ),
+        );
 
         let tree = builder.write_tree().block_on()?;
         let commit = commit_with_tree(&store, tree);

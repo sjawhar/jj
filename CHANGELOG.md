@@ -313,6 +313,11 @@ Thanks to the people who made this release happen!
 
 * `jj workspace add -r` with an invalid revision no longer leaves a
   half-created workspace behind.
+* A merge whose conflicts have many terms, such as the rebase of a merge over
+  a deep history of criss-cross merges, no longer takes time quadratic in the
+  number of terms. A merge now keeps the contents of the files that it reads
+  in memory, up to 64 MiB, and its file merge reads each distinct file of a
+  conflict once.
 
 * Shell completion now suggests tag names for `jj tag track`, `jj tag untrack`,
   `jj tag list`, `jj git fetch --tag`, and `jj git push --tag`.

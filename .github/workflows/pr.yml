@@ -24,7 +24,15 @@ jobs:
               repo: context.repo.repo,
             };
 
-            const { data: commits } = await github.rest.pulls.listCommits(pullRequest);
+            const { data: { commits: commitCount } } = await github.rest.pulls.get(pullRequest);
+            const commits = await github.paginate(github.rest.pulls.listCommits, { ...pullRequest, per_page: 100 });
+
+            // GitHub lists at most 250 commits of a pull request, even with pages.
+            if (!Number.isInteger(commitCount) || commits.length < commitCount) {
+              core.setFailed(`The pull request holds ${commitCount} commits and ${commits.length} were read, `
+                + 'so not every subject line can be checked. GitHub lists at most 250 commits of a pull request.');
+              return;
+            }
 
             // Ensure commit subject lines are in the form `area or areas: description`.
             const subjectLineFormat = /^.+:\s.+$/;
