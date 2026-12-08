@@ -32,6 +32,10 @@ use crate::backend::CopyHistory;
 use crate::backend::CopyId;
 use crate::backend::CopyRecord;
 use crate::backend::FileId;
+use crate::backend::ObjectIdRef;
+use crate::backend::ObjectRead;
+use crate::backend::ObjectReadResults;
+use crate::backend::ObjectRequest;
 use crate::backend::RelatedCopy;
 use crate::backend::SigningFn;
 use crate::backend::SymlinkId;
@@ -124,6 +128,52 @@ impl Backend for SecretBackend {
 
     fn concurrency(&self) -> usize {
         1
+    }
+
+    fn supports_object_recovery(&self) -> bool {
+        self.inner.supports_object_recovery()
+    }
+
+    async fn prefetch_objects(&self, request: &ObjectRequest<'_>) -> ObjectReadResults {
+        let mut outcomes = ObjectReadResults::default();
+        let filtered = {
+            let mut check_read = |read: ObjectRead<'_>| {
+                let result = match read.id {
+                    ObjectIdRef::File(id) => check_access(read.path, "file", id.hex()),
+                    ObjectIdRef::Symlink(id) => check_access(read.path, "symlink", id.hex()),
+                    ObjectIdRef::Tree(_) => Ok(()),
+                };
+                let permitted = result.is_ok();
+                outcomes.record(read, result);
+                permitted
+            };
+            let mut required = Vec::with_capacity(request.required.len());
+            for &read in &request.required {
+                if check_read(read) {
+                    required.push(read);
+                }
+            }
+            let mut markers = Vec::with_capacity(request.markers.len());
+            for marker in &request.markers {
+                let mut allowed = Vec::with_capacity(marker.len());
+                for &read in marker {
+                    if !check_read(read) {
+                        break;
+                    }
+                    allowed.push(read);
+                }
+                if !allowed.is_empty() {
+                    markers.push(allowed);
+                }
+            }
+            ObjectRequest { required, markers }
+        };
+        // Denied-only IDs never reach Git. Their outcome is delivered only to
+        // the reader that reaches them; checkout keeps its existing skip path.
+        if !filtered.required.is_empty() || !filtered.markers.is_empty() {
+            outcomes.extend(self.inner.prefetch_objects(&filtered).await);
+        }
+        outcomes
     }
 
     async fn read_file(

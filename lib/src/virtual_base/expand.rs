@@ -452,7 +452,7 @@ async fn cached_named_terms(
     if let Some(found) = named.get(value) {
         return Ok(found.clone());
     }
-    let found = stored_virtual_base_terms(store, path, value).await?;
+    let found = stored_virtual_base_terms(store, path, value, None).await?;
     named.insert(value.clone(), found.clone());
     Ok(found)
 }

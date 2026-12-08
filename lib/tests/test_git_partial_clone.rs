@@ -12,12 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Real Git stores, deliberately cold after initialization. These tests use only
-//! the existing Backend API so the initial control fails on behavior, not on a
-//! missing prefetch method. CLI/process batching rows live in contrib's driver.
+//! Real Git stores, deliberately cold after initialization. Scalar inventory
+//! rows also fail on the unchanged backend; the request rows exercise ordered
+//! recovery through the shared Backend/Store API.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::path::Path;
@@ -37,6 +38,9 @@ use jj_lib::backend::CopyId;
 use jj_lib::backend::FileId;
 use jj_lib::backend::MergedTreeValue;
 use jj_lib::backend::MergedTreeValueExt as _;
+use jj_lib::backend::ObjectIdRef;
+use jj_lib::backend::ObjectRead;
+use jj_lib::backend::ObjectRequest;
 use jj_lib::backend::SymlinkId;
 use jj_lib::backend::TreeId;
 use jj_lib::backend::TreeValue;
@@ -71,6 +75,7 @@ use jj_lib::secret_backend::SecretBackend;
 use jj_lib::settings::UserSettings;
 use jj_lib::store::Store;
 use jj_lib::tree_builder::TreeBuilder;
+use jj_lib::virtual_base::holds_terms;
 use jj_lib::virtual_base::virtual_base_terms;
 use jj_lib::virtual_base::virtual_merge_base;
 use jj_lib::workspace::Workspace;
@@ -98,6 +103,112 @@ const ROWS: [&str; 10] = [
     "conflict-tree-write",
     "virtual-base-term",
 ];
+
+#[cfg(unix)]
+const LOGGING_GIT_SHIM: &str = r#"#!/bin/sh
+ev=$EVIDENCE
+git_dir=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--git-dir" ]; then
+    git_dir="$a"
+    break
+  fi
+  prev="$a"
+done
+snapshot_refs() {
+  if [ -n "$git_dir" ]; then
+    GIT_NO_LAZY_FETCH=1 git --git-dir "$git_dir" for-each-ref \
+      --format='%(refname) %(objectname)' >"$1.refs"
+    if [ -f "$git_dir/FETCH_HEAD" ]; then
+      cp "$git_dir/FETCH_HEAD" "$1.fetch_head"
+    fi
+  fi
+}
+case " $* " in
+  *' fetch '*' --stdin '*)
+    input="$ev/fetch-$$.stdin"
+    cat >"$input"
+    printf '%s\n' "$$" >>"$ev/fetch-order"
+    snapshot_refs "$ev/fetch-$$.before"
+    GIT_TRACE2_EVENT="$ev/fetch.trace2" git "$@" <"$input"
+    rc=$?
+    snapshot_refs "$ev/fetch-$$.after"
+    exit "$rc"
+    ;;
+  *' cat-file --batch-check '*)
+    input="$ev/classify-$$.stdin"
+    cat >"$input"
+    snapshot_refs "$ev/classify-$$.before"
+    GIT_TRACE2_EVENT="$ev/fetch.trace2" \
+      sh -c 'printf "%s\n" "$$" >"$1"; shift; exec git "$@"' _ "$ev/classify-$$.cpid" "$@" \
+      <"$input"
+    rc=$?
+    snapshot_refs "$ev/classify-$$.after"
+    cpid=$(cat "$ev/classify-$$.cpid")
+    {
+      printf 'pid=%s\n' "$$"
+      printf 'child_pid=%s\n' "$cpid"
+      printf 'status=%s\n' "$rc"
+      printf 'allow_protocol=%s\n' "${GIT_ALLOW_PROTOCOL-__UNSET__}"
+      printf 'no_lazy_fetch=%s\n' "${GIT_NO_LAZY_FETCH-__UNSET__}"
+    } >"$ev/classify-$$.meta"
+    printf '%s\n' "$$" >>"$ev/classify-order"
+    exit "$rc"
+    ;;
+  *)
+    exec env GIT_TRACE2_EVENT="$ev/fetch.trace2" git "$@"
+    ;;
+esac
+"#;
+
+#[cfg(unix)]
+fn json_str_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\":\"");
+    let rest = line.split_once(&needle)?.1;
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+#[cfg(unix)]
+fn json_i32_field(line: &str, key: &str) -> Option<i32> {
+    let needle = format!("\"{key}\":");
+    let rest = line.split_once(&needle)?.1;
+    let digits: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    digits.parse().ok()
+}
+
+#[cfg(unix)]
+fn trace_sid_pid(sid: &str) -> Option<u32> {
+    let last = sid.rsplit('/').next()?;
+    let hex = last.rsplit_once("-P")?.1;
+    u32::from_str_radix(hex, 16).ok()
+}
+
+#[cfg(unix)]
+fn parse_kv_meta(text: &str) -> HashMap<String, String> {
+    text.lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
+}
+
+#[cfg(unix)]
+fn assert_process_refs_unchanged(evidence: &Path, kind: &str, pid: &str) {
+    for suffix in ["refs", "fetch_head"] {
+        let before = fs::read(evidence.join(format!("{kind}-{pid}.before.{suffix}"))).ok();
+        let after = fs::read(evidence.join(format!("{kind}-{pid}.after.{suffix}"))).ok();
+        assert_eq!(
+            before,
+            after,
+            "{kind} pid {pid} mutated {suffix} in {}",
+            evidence.display()
+        );
+    }
+}
 
 fn git_output(path: &Path, args: &[&str]) -> Output {
     Command::new("git")
@@ -233,9 +344,10 @@ impl Source {
                 );
             }
         }
-        let old_bytes = (0..30)
-            .map(|i| format!("similarity line {i:02}\n"))
-            .collect::<String>();
+        let old_bytes = (0..30).fold(String::new(), |mut content, i| {
+            writeln!(content, "similarity line {i:02}").unwrap();
+            content
+        });
         b.file(repo_path("nested/old name"), &old_bytes);
         x.file(
             repo_path("f"),
@@ -329,7 +441,18 @@ impl Source {
         // Keep all separately fetched packs for the pack-growth assertion.
         git_ok(&root, &["config", "gc.auto", "0"]);
         git_ok(&root, &["config", "maintenance.auto", "false"]);
-        let trace = root.join("fetch.trace2");
+        // The parent Job can retain evidence beyond TestRepo's TempDir lifetime.
+        // Keep a unique output directory for every clone, also under parallel tests.
+        let evidence = if let Some(output) = std::env::var_os("JJ_PARTIAL_CLONE_EVIDENCE") {
+            fs::create_dir_all(&output)?;
+            tempfile::Builder::new()
+                .prefix(&format!("{name}-"))
+                .tempdir_in(output)?
+                .keep()
+        } else {
+            root.clone()
+        };
+        let trace = evidence.join("fetch.trace2");
         let config = testutils::base_user_config();
         #[cfg(unix)]
         let config = {
@@ -339,14 +462,7 @@ impl Source {
             let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
             fs::write(
                 &shim,
-                format!(
-                    "#!/bin/sh\nexport GIT_TRACE2_EVENT={}\ncase \" $* \" in\n*' fetch '*' \
-                     --stdin '*) input={}/fetch-$$.stdin; cat >\"$input\"; printf '%s\\n' \"$$\" \
-                     >>{}/fetch-order; exec git \"$@\" <\"$input\";;\n*) exec git \"$@\";;\nesac\n",
-                    quote(trace.to_str().unwrap()),
-                    quote(root.to_str().unwrap()),
-                    quote(root.to_str().unwrap()),
-                ),
+                LOGGING_GIT_SHIM.replace("$EVIDENCE", &quote(evidence.to_str().unwrap())),
             )?;
             fs::set_permissions(&shim, fs::Permissions::from_mode(0o755))?;
             let mut layer = ConfigLayer::empty(ConfigSource::User);
@@ -369,7 +485,7 @@ impl Source {
         .block_on()?;
         let repo = tx.commit("import cold Git commits").block_on()?;
         fs::write(
-            root.join("cold.inventory"),
+            evidence.join("cold.inventory"),
             git_ok(
                 &root,
                 &["rev-list", "--objects", "--missing=print", "--all"],
@@ -377,6 +493,7 @@ impl Source {
         )?;
         Ok(Cold {
             root,
+            evidence,
             repo,
             workspace,
             settings,
@@ -455,6 +572,7 @@ impl Source {
 
 struct Cold {
     root: PathBuf,
+    evidence: PathBuf,
     repo: Arc<ReadonlyRepo>,
     workspace: Workspace,
     settings: UserSettings,
@@ -468,6 +586,18 @@ impl Cold {
 
     fn missing(&self, id: &impl jj_lib::object_id::ObjectId) {
         let output = git_output(&self.root, &["cat-file", "-e", &id.hex()]);
+        writeln!(
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.evidence.join("cold-exact.inventory"))
+                .unwrap(),
+            "{}: {}; {}",
+            id.hex(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+        )
+        .unwrap();
         assert!(
             !output.status.success(),
             "fixture unexpectedly warm for {}",
@@ -476,15 +606,177 @@ impl Cold {
     }
 
     fn fetches(&self) -> usize {
-        // cmd_name is one event per real process. Do not count trace child_start
-        // again, or count maintenance and index-pack as retrieval processes.
-        fs::read_to_string(&self.trace)
+        if !self.trace.exists() {
+            return 0;
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+        #[cfg(unix)]
+        {
+            // Exclude only recorded classifiers' proven transport-blocked
+            // children, matching plan v14 / contrib/partial-clone-check.py.
+            for pid in fs::read_to_string(self.evidence.join("fetch-order"))
+                .unwrap_or_default()
+                .lines()
+            {
+                assert_process_refs_unchanged(&self.evidence, "fetch", pid);
+            }
+            let trace_text = fs::read_to_string(&self.trace).unwrap_or_default();
+            let mut names: HashMap<&str, &str> = HashMap::new();
+            let mut starts: HashMap<&str, &str> = HashMap::new();
+            let mut exits: HashMap<&str, i32> = HashMap::new();
+            let mut child_starts: Vec<&str> = Vec::new();
+            for line in trace_text.lines() {
+                let Some(event) = json_str_field(line, "event") else {
+                    continue;
+                };
+                let Some(sid) = json_str_field(line, "sid") else {
+                    continue;
+                };
+                match event {
+                    "cmd_name" => {
+                        if let Some(name) = json_str_field(line, "name") {
+                            names.insert(sid, name);
+                        }
+                    }
+                    "start" => {
+                        starts.insert(sid, line);
+                    }
+                    "atexit" => {
+                        if let Some(code) = json_i32_field(line, "code") {
+                            exits.entry(sid).or_insert(code);
+                        }
+                    }
+                    "exit" => {
+                        if let Some(code) = json_i32_field(line, "code") {
+                            exits.insert(sid, code);
+                        }
+                    }
+                    "child_start" => {
+                        child_starts.push(sid);
+                    }
+                    _ => {}
+                }
+            }
+            let mut classifiers: HashMap<&str, i32> = HashMap::new();
+            for pid in fs::read_to_string(self.evidence.join("classify-order"))
+                .unwrap_or_default()
+                .lines()
+            {
+                assert_process_refs_unchanged(&self.evidence, "classify", pid);
+                let meta = parse_kv_meta(
+                    &fs::read_to_string(self.evidence.join(format!("classify-{pid}.meta")))
+                        .unwrap(),
+                );
+                if meta.get("allow_protocol").map(String::as_str) != Some("")
+                    || meta.get("no_lazy_fetch").map(String::as_str) != Some("0")
+                {
+                    continue;
+                }
+                let Some(child_pid) = meta.get("child_pid").and_then(|s| s.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                let Some(status) = meta.get("status").and_then(|s| s.parse::<i32>().ok()) else {
+                    continue;
+                };
+                for (&sid, &name) in &names {
+                    let argv_ok = starts.get(sid).is_some_and(|line| {
+                        line.contains("\"cat-file\"") && line.contains("\"--batch-check\"")
+                    });
+                    if name == "cat-file" && trace_sid_pid(sid) == Some(child_pid) && argv_ok {
+                        classifiers.insert(sid, status);
+                    }
+                }
+            }
+            let mut fetch_sids: Vec<&str> = names
+                .iter()
+                .filter_map(|(&sid, &name)| (name == "fetch").then_some(sid))
+                .collect();
+            fetch_sids.sort_unstable();
+            let mut retrievals = Vec::new();
+            let mut excluded = Vec::new();
+            for sid in fetch_sids {
+                let ancestor = classifiers
+                    .keys()
+                    .copied()
+                    .filter(|parent| {
+                        sid.starts_with(parent) && sid.as_bytes().get(parent.len()) == Some(&b'/')
+                    })
+                    .max_by_key(|parent| parent.len());
+                let fetch_exit = exits.get(sid).copied().unwrap_or(0);
+                let has_child = child_starts.iter().any(|&child_sid| {
+                    child_sid == sid
+                        || (child_sid.starts_with(sid)
+                            && child_sid.as_bytes().get(sid.len()) == Some(&b'/'))
+                });
+                if let Some(parent) = ancestor
+                    && fetch_exit != 0
+                    && !has_child
+                {
+                    excluded.push((sid, fetch_exit, parent, classifiers[parent]));
+                } else {
+                    retrievals.push(sid);
+                }
+            }
+            let mut accounting = String::from("{\n  \"retrievals\": [\n");
+            for (i, sid) in retrievals.iter().enumerate() {
+                let comma = if i + 1 < retrievals.len() { "," } else { "" };
+                writeln!(accounting, "    \"{sid}\"{comma}").unwrap();
+            }
+            accounting.push_str("  ],\n  \"excluded_classifier_fetches\": [\n");
+            for (i, (fetch_sid, fetch_exit, classifier_sid, classifier_exit)) in
+                excluded.iter().enumerate()
+            {
+                let comma = if i + 1 < excluded.len() { "," } else { "" };
+                writeln!(
+                    accounting,
+                    "    {{\"fetch_sid\": \"{fetch_sid}\", \"fetch_exit\": {fetch_exit}, \
+                     \"classifier_sid\": \"{classifier_sid}\", \"classifier_exit\": \
+                     {classifier_exit}}}{comma}"
+                )
+                .unwrap();
+            }
+            accounting.push_str("  ]\n}\n");
+            fs::write(self.evidence.join("fetch-accounting.json"), accounting).unwrap();
+            retrievals.len()
+        }
+    }
+
+    #[cfg(unix)]
+    fn classified_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        for pid in fs::read_to_string(self.evidence.join("classify-order"))
             .unwrap_or_default()
             .lines()
-            .filter(|line| {
-                line.contains("\"event\":\"cmd_name\"") && line.contains("\"name\":\"fetch\"")
-            })
-            .count()
+        {
+            assert_process_refs_unchanged(&self.evidence, "classify", pid);
+            let meta = parse_kv_meta(
+                &fs::read_to_string(self.evidence.join(format!("classify-{pid}.meta"))).unwrap(),
+            );
+            assert_eq!(
+                meta.get("allow_protocol").map(String::as_str),
+                Some(""),
+                "classifier ran without empty GIT_ALLOW_PROTOCOL: {meta:?}"
+            );
+            assert_eq!(
+                meta.get("no_lazy_fetch").map(String::as_str),
+                Some("0"),
+                "classifier ran without GIT_NO_LAZY_FETCH=0: {meta:?}"
+            );
+            let stdin =
+                fs::read_to_string(self.evidence.join(format!("classify-{pid}.stdin"))).unwrap();
+            let lines: Vec<_> = stdin.lines().collect();
+            assert_eq!(
+                lines.len(),
+                1,
+                "classifier was not one process per ID: {stdin:?}"
+            );
+            ids.push(lines[0].to_owned());
+        }
+        ids
     }
 
     fn promisor_packs(&self) -> usize {
@@ -502,11 +794,11 @@ impl Cold {
 
     #[cfg(unix)]
     fn fetch_sets(&self) -> Vec<Vec<String>> {
-        fs::read_to_string(self.root.join("fetch-order"))
+        fs::read_to_string(self.evidence.join("fetch-order"))
             .unwrap_or_default()
             .lines()
             .map(|pid| {
-                let input = self.root.join(format!("fetch-{pid}.stdin"));
+                let input = self.evidence.join(format!("fetch-{pid}.stdin"));
                 let mut ids: Vec<_> = fs::read_to_string(input)
                     .unwrap()
                     .lines()
@@ -870,20 +1162,18 @@ fn test_partial_clone_invalid_ids_do_not_fetch() -> TestResult {
     let source = Source::new();
     let cold = source.cold("blob:none", "invalid")?;
     let bad = FileId::new(vec![0xab; 3]);
-    let error = match cold.backend().read_file(repo_path("f"), &bad).block_on() {
-        Ok(_) => panic!("wrong-length ID was accepted"),
-        Err(error) => error,
+    let Err(error) = cold.backend().read_file(repo_path("f"), &bad).block_on() else {
+        panic!("wrong-length ID was accepted");
     };
     assert!(matches!(error, BackendError::InvalidHashLength { .. }));
     assert!(error.to_string().contains(&bad.hex()));
     let wrong_kind = FileId::from_bytes(source.b.as_bytes());
-    let error = match cold
+    let Err(error) = cold
         .backend()
         .read_file(repo_path("f"), &wrong_kind)
         .block_on()
-    {
-        Ok(_) => panic!("commit object was read as file contents"),
-        Err(error) => error,
+    else {
+        panic!("commit object was read as file contents");
     };
     assert!(error.to_string().contains(&wrong_kind.hex()));
     let error = cold
@@ -933,12 +1223,11 @@ fn test_partial_clone_permission_errors_do_not_fetch() -> TestResult {
     }
     for path in [object.clone(), object.parent().unwrap().to_owned()] {
         let restore = Restore(path.clone(), fs::metadata(&path)?.permissions());
-        fs::set_permissions(&path, fs::Permissions::from_mode(0))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o0))?;
         // A new backend/process-style handle must perform an actual disk lookup.
         let loaded = GitBackend::load(&cold.settings, &cold.workspace.repo_path().join("store"))?;
-        let error = match read_bytes(&loaded, &id) {
-            Ok(_) => panic!("unreadable object was successfully read"),
-            Err(error) => error,
+        let Err(error) = read_bytes(&loaded, &id) else {
+            panic!("unreadable object was successfully read");
         };
         let message = format!("{error:?}");
         assert!(message.contains(&hex), "lost object context: {message}");
@@ -1109,6 +1398,108 @@ fn test_partial_clone_secret_backend_preserves_access() -> TestResult {
     ));
     assert_eq!(cold.fetches(), before, "denied content caused a fetch");
     cold.missing(id);
+
+    // The shared prefetch request applies the same policy as scalar reads:
+    // only the allowed cold blob reaches Git, and each denied read (by
+    // content and by path) keeps its access error for the reader that
+    // reaches it.
+    let x_value = MergedTree::resolved(source_store.clone(), source.x_tree.clone())
+        .path_value(repo_path("f"))
+        .block_on()?;
+    let Some(TreeValue::File { id: allowed, .. }) = x_value.as_resolved().unwrap() else {
+        panic!("missing allowed cold fixture");
+    };
+    let path_value = tree.path_value(repo_path("secret-path")).block_on()?;
+    let Some(TreeValue::File {
+        id: path_denied, ..
+    }) = path_value.as_resolved().unwrap()
+    else {
+        panic!("missing denied-path fixture");
+    };
+    assert_ne!(allowed, id);
+    assert_ne!(allowed, path_denied);
+    assert_ne!(id, path_denied);
+    for cold_id in [allowed, id, path_denied] {
+        cold.missing(cold_id);
+    }
+    let reads = [
+        ObjectRead {
+            path: repo_path("f"),
+            id: ObjectIdRef::File(allowed),
+        },
+        ObjectRead {
+            path: repo_path("private"),
+            id: ObjectIdRef::File(id),
+        },
+        ObjectRead {
+            path: repo_path("secret-path"),
+            id: ObjectIdRef::File(path_denied),
+        },
+    ];
+    let request = ObjectRequest {
+        required: reads.to_vec(),
+        markers: Vec::new(),
+    };
+    assert!(repo.store().supports_object_recovery());
+    // The logging shim, and so the fetch record, exists only on Unix.
+    #[cfg(unix)]
+    let (sets_before, fetches_before) = (cold.fetch_sets(), cold.fetches());
+    let outcomes = repo.store().prefetch_objects(&request).block_on();
+    outcomes.check(reads[0])?;
+    for read in &reads[1..] {
+        let result = outcomes.check(*read);
+        assert!(
+            matches!(result, Err(BackendError::ReadAccessDenied { .. })),
+            "denied prefetch read lost its access error: {result:?}"
+        );
+    }
+    // A non-hydrating Git read shows the request itself delivered the allowed
+    // bytes, before any scalar read could repair it.
+    let x_bytes = b"X first line\nunchanged middle\nlast line\n";
+    assert_eq!(
+        git_ok(&cold.root, &["cat-file", "blob", &allowed.hex()]),
+        x_bytes
+    );
+    cold.missing(id);
+    cold.missing(path_denied);
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            cold.fetches(),
+            fetches_before + 1,
+            "prefetch did not fetch the allowed blob exactly once"
+        );
+        let sets = cold.fetch_sets();
+        assert_eq!(sets[..sets_before.len()], sets_before[..]);
+        assert_eq!(
+            sets[sets_before.len()..].to_vec(),
+            vec![vec![allowed.hex()]],
+            "a denied ID reached Git, or the allowed ID was not fetched alone"
+        );
+    }
+    // Scalar readers still enforce access afterwards and fetch nothing.
+    for (path, denied) in [
+        (repo_path("private"), id),
+        (repo_path("secret-path"), path_denied),
+    ] {
+        assert!(matches!(
+            repo.store().backend().read_file(path, denied).block_on(),
+            Err(BackendError::ReadAccessDenied { .. })
+        ));
+        assert!(matches!(
+            repo.store().backend().file_size(path, denied).block_on(),
+            Err(BackendError::ReadAccessDenied { .. })
+        ));
+    }
+    assert_eq!(read_bytes(repo.store().backend(), allowed)?, x_bytes);
+    #[cfg(unix)]
+    assert_eq!(
+        cold.fetches(),
+        fetches_before + 1,
+        "reads after the prefetch started another fetch"
+    );
+    cold.missing(id);
+    cold.missing(path_denied);
     Ok(())
 }
 
@@ -1891,5 +2282,333 @@ fn test_partial_clone_virtual_base_snapshot_recovery() -> TestResult {
             Ok(())
         },
     );
+    Ok(())
+}
+
+fn request_file(id: &FileId) -> ObjectRead<'_> {
+    ObjectRead {
+        path: repo_path("f"),
+        id: ObjectIdRef::File(id),
+    }
+}
+
+fn request_marker<'a>(required: &'a [FileId], terms: &'a MergedTreeValue) -> ObjectRequest<'a> {
+    ObjectRequest {
+        required: required.iter().map(request_file).collect(),
+        markers: vec![
+            terms
+                .iter()
+                .flatten()
+                .filter_map(|value| ObjectRead::from_tree_value(repo_path("f"), value))
+                .collect(),
+        ],
+    }
+}
+
+fn request_ref_state(cold: &Cold, ids: &[FileId]) -> (Vec<u8>, Option<Vec<u8>>) {
+    for (index, id) in ids.iter().enumerate() {
+        git_ok(
+            &cold.root,
+            &[
+                "config",
+                "--add",
+                "remote.origin.fetch",
+                &format!("+{}:refs/partial-clone-test/oid-{index}", id.hex()),
+            ],
+        );
+    }
+    fs::write(
+        cold.root.join(".git/FETCH_HEAD"),
+        b"fixture FETCH_HEAD sentinel\n",
+    )
+    .unwrap();
+    current_ref_state(cold)
+}
+
+fn current_ref_state(cold: &Cold) -> (Vec<u8>, Option<Vec<u8>>) {
+    (
+        git_ok(
+            &cold.root,
+            &["for-each-ref", "--format=%(refname) %(objectname)"],
+        ),
+        fs::read(cold.root.join(".git/FETCH_HEAD")).ok(),
+    )
+}
+
+#[test]
+fn test_partial_clone_mixed_batch_and_retry() -> TestResult {
+    let source = Source::new();
+    let full = source.clone_repo(None, "mixed-full")?;
+    let absent = [
+        FileId::from_hex("1234567890123456789012345678901234567890"),
+        FileId::from_hex("2234567890123456789012345678901234567890"),
+        FileId::from_hex("3234567890123456789012345678901234567890"),
+    ];
+    let promised: Vec<_> = source.packs[..3].iter().map(|(id, _)| id.clone()).collect();
+    let terms = Merge::from_vec(
+        absent
+            .iter()
+            .map(|id| Some(file_value(id)))
+            .collect::<Vec<_>>(),
+    );
+    assert!(!holds_terms(full.repo.store(), repo_path("f"), &terms, None).block_on()?);
+
+    // Git refuses the complete set. Only U1 is classified; U2/U3 are an
+    // exclusive suffix, so the one reduced retry consists of P1/P2 exactly.
+    let cold = source.cold("blob:none", "mixed-retry")?;
+    let before = request_ref_state(&cold, &promised);
+    for id in promised[..2].iter().chain(&absent) {
+        cold.missing(id);
+    }
+    let request = request_marker(&promised[..2], &terms);
+    let outcomes = cold.repo.store().prefetch_objects(&request).block_on();
+    assert_eq!(current_ref_state(&cold), before);
+    outcomes.check_required(&request)?;
+    assert!(matches!(
+        outcomes.check(request_file(&absent[0])),
+        Err(BackendError::ObjectNotFound { .. })
+    ));
+    assert!(!holds_terms(cold.repo.store(), repo_path("f"), &terms, Some(&outcomes)).block_on()?);
+    for (id, bytes) in &source.packs[..2] {
+        assert_eq!(read_bytes(cold.backend(), id)?, *bytes);
+    }
+    #[cfg(unix)]
+    {
+        let mut first = promised[..2].to_vec();
+        first.extend(absent.clone());
+        assert_fixture_batches(&cold, &[first, promised[..2].to_vec()]);
+        assert_eq!(cold.classified_ids(), vec![absent[0].hex()]);
+    }
+    assert_eq!(current_ref_state(&cold), before);
+
+    // P3 is in a rejected marker's suffix, but its independent reader still
+    // needs it. Membership, not the rejected marker, controls the retry.
+    let shared = source.cold("blob:none", "mixed-shared")?;
+    let shared_terms = Merge::from_vec(vec![
+        Some(file_value(&absent[0])),
+        Some(file_value(&promised[2])),
+        Some(file_value(&absent[1])),
+    ]);
+    let before = request_ref_state(&shared, &promised);
+    for id in promised.iter().chain(&absent[..2]) {
+        shared.missing(id);
+    }
+    let request = request_marker(&promised, &shared_terms);
+    let outcomes = shared.backend().prefetch_objects(&request).block_on();
+    outcomes.check_required(&request)?;
+    assert!(
+        !holds_terms(
+            shared.repo.store(),
+            repo_path("f"),
+            &shared_terms,
+            Some(&outcomes),
+        )
+        .block_on()?
+    );
+    assert!(!holds_terms(full.repo.store(), repo_path("f"), &shared_terms, None).block_on()?);
+    for (id, bytes) in &source.packs[..3] {
+        assert_eq!(read_bytes(shared.backend(), id)?, *bytes);
+    }
+    #[cfg(unix)]
+    {
+        let mut first = promised.clone();
+        first.extend_from_slice(&absent[..2]);
+        assert_fixture_batches(&shared, &[first, promised.clone()]);
+        assert_eq!(shared.classified_ids(), vec![absent[0].hex()]);
+    }
+    assert_eq!(current_ref_state(&shared), before);
+
+    // A later unavailable promised term cannot turn U1's false into an error.
+    let suffix = source.cold("blob:none", "mixed-suffix-error")?;
+    let before = request_ref_state(&suffix, &promised);
+    git_ok(
+        &suffix.root,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            suffix.root.join("unavailable").to_str().unwrap(),
+        ],
+    );
+    let request = request_marker(&[], &shared_terms);
+    let outcomes = suffix.backend().prefetch_objects(&request).block_on();
+    assert!(matches!(
+        outcomes.check(request_file(&promised[2])),
+        Err(BackendError::ReadObject { .. })
+    ));
+    assert!(
+        !holds_terms(
+            suffix.repo.store(),
+            repo_path("f"),
+            &shared_terms,
+            Some(&outcomes),
+        )
+        .block_on()?
+    );
+    #[cfg(unix)]
+    {
+        assert_fixture_batches(
+            &suffix,
+            &[vec![
+                absent[0].clone(),
+                promised[2].clone(),
+                absent[1].clone(),
+            ]],
+        );
+        assert_eq!(suffix.classified_ids(), vec![absent[0].hex()]);
+    }
+    assert_eq!(current_ref_state(&suffix), before);
+
+    // An earlier unresolved promised term must remain an error even though a
+    // later term is definitely absent. The reduced retry retains that prefix.
+    let prefix = source.cold("blob:none", "mixed-prefix-error")?;
+    let before = request_ref_state(&prefix, &promised);
+    git_ok(
+        &prefix.root,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            prefix.root.join("unavailable").to_str().unwrap(),
+        ],
+    );
+    let prefix_terms = Merge::from_vec(vec![
+        Some(file_value(&promised[2])),
+        Some(file_value(&absent[0])),
+        Some(file_value(&absent[1])),
+    ]);
+    let request = request_marker(&[], &prefix_terms);
+    let outcomes = prefix.backend().prefetch_objects(&request).block_on();
+    let error = holds_terms(
+        prefix.repo.store(),
+        repo_path("f"),
+        &prefix_terms,
+        Some(&outcomes),
+    )
+    .block_on()
+    .unwrap_err();
+    assert!(matches!(error, BackendError::ReadObject { .. }));
+    let diagnostic = format!("{error:?}");
+    assert!(
+        diagnostic.contains(&promised[2].hex()) && diagnostic.contains("fatal:"),
+        "{diagnostic}"
+    );
+    #[cfg(unix)]
+    {
+        assert_fixture_batches(
+            &prefix,
+            &[
+                vec![promised[2].clone(), absent[0].clone(), absent[1].clone()],
+                vec![promised[2].clone()],
+            ],
+        );
+        assert_eq!(
+            prefix.classified_ids(),
+            vec![promised[2].hex(), absent[0].hex()]
+        );
+    }
+    assert_eq!(current_ref_state(&prefix), before);
+    // Same backend, fresh independent read: a prior failed request is not a
+    // persistent failure memo. Restoring transport retrieves the real bytes.
+    git_ok(
+        &prefix.root,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("file://{}", source.path().display()),
+        ],
+    );
+    assert_eq!(
+        read_bytes(prefix.backend(), &promised[2])?,
+        source.packs[2].1
+    );
+    assert_eq!(current_ref_state(&prefix), before);
+    #[cfg(unix)]
+    assert_fixture_batches(
+        &prefix,
+        &[
+            vec![promised[2].clone(), absent[0].clone(), absent[1].clone()],
+            vec![promised[2].clone()],
+            vec![promised[2].clone()],
+        ],
+    );
+
+    // Wrong-kind failures retain full-clone ordering too, without a
+    // classification or a second scalar recovery of the failed term.
+    let wrong = FileId::from_bytes(source.b.as_bytes());
+    for ids in [
+        [&absent[0], &wrong, &absent[1]],
+        [&wrong, &absent[0], &absent[1]],
+    ] {
+        let terms = Merge::from_vec(ids.map(|id| Some(file_value(id))).to_vec());
+        let request = request_marker(&[], &terms);
+        let outcomes = cold.backend().prefetch_objects(&request).block_on();
+        let actual =
+            holds_terms(cold.repo.store(), repo_path("f"), &terms, Some(&outcomes)).block_on();
+        let expected = holds_terms(full.repo.store(), repo_path("f"), &terms, None).block_on();
+        match (actual, expected) {
+            (Ok(actual), Ok(expected)) => assert_eq!(actual, expected),
+            (Err(actual), Err(expected)) => {
+                assert!(matches!(actual, BackendError::ReadObject { .. }));
+                assert!(matches!(expected, BackendError::ReadObject { .. }));
+                assert!(actual.to_string().contains(&wrong.hex()));
+            }
+            (actual, expected) => panic!("ordered result differs: {actual:?} vs {expected:?}"),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_partial_clone_tree_and_child_blob_request() -> TestResult {
+    let source = Source::new();
+    let cold = source.cold("tree:0", "tree-and-child")?;
+    cold.missing(&source.b_tree);
+    cold.missing(&source.f);
+    let before = request_ref_state(&cold, std::slice::from_ref(&source.f));
+    let request = ObjectRequest {
+        required: vec![
+            ObjectRead {
+                path: repo_path(""),
+                id: ObjectIdRef::Tree(&source.b_tree),
+            },
+            request_file(&source.f),
+        ],
+        markers: Vec::new(),
+    };
+    let outcomes = cold.backend().prefetch_objects(&request).block_on();
+    outcomes.check_required(&request)?;
+    assert_eq!(current_ref_state(&cold), before);
+    assert_eq!(
+        cold.backend()
+            .read_tree(repo_path(""), &source.b_tree)
+            .block_on()?,
+        backend(&source.test_repo.repo)
+            .read_tree(repo_path(""), &source.b_tree)
+            .block_on()?,
+    );
+    assert_eq!(read_bytes(cold.backend(), &source.f)?, FILE_BYTES);
+    assert_eq!(
+        cold.backend()
+            .file_size(repo_path("f"), &source.f)
+            .block_on()?,
+        Some(FILE_BYTES.len() as u64)
+    );
+    cold.missing(&source.packs[83].0);
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            cold.fetch_sets(),
+            vec![vec![source.b_tree.hex()], vec![source.f.hex()]]
+        );
+        assert_eq!(
+            cold.fetches(),
+            2,
+            "tree and child blob need separate ordered fetches"
+        );
+        assert!(cold.classified_ids().is_empty());
+    }
+    assert_eq!(current_ref_state(&cold), before);
     Ok(())
 }

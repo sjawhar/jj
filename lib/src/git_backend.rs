@@ -14,7 +14,9 @@
 
 #![expect(missing_docs)]
 
+use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::hash_map;
 use std::ffi::OsStr;
 use std::fmt::Debug;
 use std::fmt::Error;
@@ -41,6 +43,8 @@ use futures::StreamExt as _;
 use futures::io::Cursor;
 use futures::stream::BoxStream;
 use gix::bstr::BString;
+use gix::bstr::ByteSlice as _;
+use gix::error::ErrorExt as _;
 use gix::objs::CommitRefIter;
 use gix::objs::Exists as _;
 use gix::objs::Write as _;
@@ -67,6 +71,10 @@ use crate::backend::CopyId;
 use crate::backend::CopyRecord;
 use crate::backend::FileId;
 use crate::backend::MillisSinceEpoch;
+use crate::backend::ObjectIdRef;
+use crate::backend::ObjectRead;
+use crate::backend::ObjectReadResults;
+use crate::backend::ObjectRequest;
 use crate::backend::RelatedCopy;
 use crate::backend::SecureSig;
 use crate::backend::Signature;
@@ -83,6 +91,10 @@ use crate::file_util::BadPathEncoding;
 use crate::file_util::IoResultExt as _;
 use crate::file_util::PathError;
 use crate::git::GitSettings;
+use crate::git::GitSubprocessOptions;
+use crate::git_subprocess::CatFileClassification;
+use crate::git_subprocess::GitSubprocessContext;
+use crate::git_subprocess::parse_cat_file_classification;
 use crate::index::Index;
 use crate::lock::FileLock;
 use crate::merge::Merge;
@@ -204,8 +216,28 @@ pub struct GitBackend {
     extra_metadata_store: TableStore,
     cached_extra_metadata: Mutex<Option<Arc<ReadonlyTable>>>,
     git_executable: PathBuf,
+    promisor_remotes: Vec<BString>,
+    // Recovery never takes `repo`. Callers must release `repo` before taking
+    // this lock or waiting for Git; conflict writes prepare their input first.
+    recovery: Mutex<()>,
     write_change_id_header: bool,
 }
+
+struct RecoveryCandidate<'a> {
+    id: ObjectIdRef<'a>,
+    state: RecoveryState,
+}
+
+enum RecoveryState {
+    Missing,
+    Ready,
+    NotFound,
+    Failed(Arc<BackendError>),
+}
+
+#[derive(Debug, Error)]
+#[error("Object recovery did not provide the requested object\n{0}")]
+struct RecoveryDiagnostics(String);
 
 impl GitBackend {
     pub const NAME: &str = "git";
@@ -214,13 +246,28 @@ impl GitBackend {
         base_repo: gix::ThreadSafeRepository,
         extra_metadata_store: TableStore,
         git_settings: GitSettings,
-    ) -> Self {
+    ) -> Result<Self, gix::Error> {
+        let initial = base_repo.to_thread_local();
+        let promisor_remotes = promisor_remotes(&initial)?;
+        // gix fixes this table at open. Only partial clones need room for packs
+        // fetched later. Reopen before publishing any shared/read handles.
+        let base_repo = if promisor_remotes.is_empty() {
+            base_repo
+        } else {
+            gix::ThreadSafeRepository::open_opts(
+                initial.path(),
+                initial
+                    .open_options()
+                    .clone()
+                    .object_store_slots(gix::odb::store::init::Slots::Given(32767)),
+            )?
+        };
         let repo = base_repo.to_thread_local();
         let root_commit_id = CommitId::from_bytes(repo.object_hash().null_ref().as_bytes());
         let root_change_id = ChangeId::from_bytes(&[0; CHANGE_ID_LENGTH]);
         let empty_tree_id =
             TreeId::from_bytes(gix::ObjectId::empty_tree(repo.object_hash()).as_bytes());
-        Self {
+        Ok(Self {
             base_repo,
             repo: Mutex::new(repo),
             read_repos: ThreadLocal::new(),
@@ -232,8 +279,10 @@ impl GitBackend {
             extra_metadata_store,
             cached_extra_metadata: Mutex::new(None),
             git_executable: git_settings.executable_path,
+            promisor_remotes,
+            recovery: Mutex::new(()),
             write_change_id_header: git_settings.write_change_id_header,
-        }
+        })
     }
 
     pub fn init_internal(
@@ -340,7 +389,8 @@ impl GitBackend {
             extra_path,
             repo.to_thread_local().object_hash().len_in_bytes(),
         );
-        Ok(Self::new(repo, extra_metadata_store, git_settings))
+        Self::new(repo, extra_metadata_store, git_settings)
+            .map_err(|err| Box::new(GitBackendInitError::OpenRepository(err)))
     }
 
     pub fn load(
@@ -370,7 +420,8 @@ impl GitBackend {
         );
         let git_settings =
             GitSettings::from_settings(settings).map_err(GitBackendLoadError::Config)?;
-        Ok(Self::new(repo, extra_metadata_store, git_settings))
+        Self::new(repo, extra_metadata_store, git_settings)
+            .map_err(|err| Box::new(GitBackendLoadError::OpenRepository(err)))
     }
 
     fn lock_git_repo(&self) -> MutexGuard<'_, gix::Repository> {
@@ -555,16 +606,324 @@ impl GitBackend {
         self.save_extra_metadata_table(mut_table, &table_lock)
     }
 
-    fn read_blob_sync(&self, id: &impl ObjectId) -> BackendResult<Vec<u8>> {
-        let repo = self.read_repo();
-        let git_blob_id = validate_git_object_id(repo, id)?;
-        let mut blob = repo
-            .try_find_object(git_blob_id)
-            .map_err(|err| to_read_object_err(err, id))?
-            .ok_or_else(|| not_found_err(id))?
+    fn read_blob_sync(&self, id: ObjectIdRef<'_>) -> BackendResult<Vec<u8>> {
+        let mut blob = self
+            .find_object(self.read_repo(), id)?
             .try_into_blob()
-            .map_err(|err| to_read_object_err(err, id))?;
+            .map_err(|err| to_read_object_err(err, id.object_id()))?;
         Ok(blob.take_data())
+    }
+
+    /// The missing-read → Git → one read retry boundary, shared by ordinary
+    /// contents, trees and copy-root reads. Local errors never start Git.
+    fn find_object<'repo>(
+        &self,
+        repo: &'repo gix::Repository,
+        id: ObjectIdRef<'_>,
+    ) -> BackendResult<gix::Object<'repo>> {
+        let oid = validate_git_object_id(repo, id.object_id())?;
+        if let Some(object) = repo
+            .try_find_object(oid)
+            .map_err(|err| to_read_object_err(err, id.object_id()))?
+        {
+            return Ok(object);
+        }
+        if verify_loose_object_access(repo, id.object_id())?
+            && let Some(object) = repo
+                .try_find_object(oid)
+                .map_err(|err| to_read_object_err(err, id.object_id()))?
+        {
+            return Ok(object);
+        }
+        self.recover_single(id)?;
+        repo.try_find_object(oid)
+            .map_err(|err| to_read_object_err(err, id.object_id()))?
+            .ok_or_else(|| not_found_err(id.object_id()))
+    }
+
+    fn recover_single(&self, id: ObjectIdRef<'_>) -> BackendResult<()> {
+        if self.promisor_remotes.is_empty() {
+            return Err(not_found_err(id.object_id()));
+        }
+        let request = ObjectRequest {
+            required: vec![ObjectRead {
+                path: RepoPath::root(),
+                id,
+            }],
+            markers: Vec::new(),
+        };
+        self.recover_objects(&request).check_required(&request)
+    }
+
+    fn subprocess_context(&self) -> GitSubprocessContext {
+        GitSubprocessContext::new(
+            self.git_repo_path(),
+            GitSubprocessOptions {
+                executable_path: self.git_executable.clone(),
+                environment: HashMap::new(),
+            },
+        )
+    }
+
+    fn object_available(&self, id: ObjectIdRef<'_>) -> BackendResult<bool> {
+        let repo = self.read_repo();
+        let oid = validate_git_object_id(repo, id.object_id())?;
+        let mut header = repo
+            .try_find_header(oid)
+            .map_err(|err| to_read_object_err(err, id.object_id()))?;
+        if header.is_none() && verify_loose_object_access(repo, id.object_id())? {
+            // An object could have arrived between the lookup and the fallible
+            // loose-path check. Recheck without replacing any existing handle.
+            header = repo
+                .try_find_header(oid)
+                .map_err(|err| to_read_object_err(err, id.object_id()))?;
+        }
+        if let Some(header) = header {
+            validate_object_kind(header.kind(), id)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn recheck_candidates(&self, candidates: &mut [RecoveryCandidate<'_>]) {
+        for candidate in candidates {
+            if matches!(candidate.state, RecoveryState::Missing) {
+                candidate.state = match self.object_available(candidate.id) {
+                    Ok(true) => RecoveryState::Ready,
+                    Ok(false) => RecoveryState::Missing,
+                    Err(err) => RecoveryState::Failed(Arc::new(err)),
+                };
+            }
+        }
+    }
+
+    /// One direct pass, including fallback between promisors. Even when a tree
+    /// and its child blob were both requested, the blob must have its own fetch:
+    /// Git's blob:none filter can omit it from a combined request.
+    fn fetch_candidate_pass(
+        &self,
+        candidates: &mut [RecoveryCandidate<'_>],
+        selected: &HashSet<usize>,
+        diagnostics: &mut Vec<String>,
+    ) {
+        let context = self.subprocess_context();
+        for remote in &self.promisor_remotes {
+            for trees in [true, false] {
+                let ids: Vec<_> = candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, candidate)| {
+                        selected.contains(index)
+                            && matches!(candidate.state, RecoveryState::Missing)
+                            && matches!(candidate.id, ObjectIdRef::Tree(_)) == trees
+                    })
+                    .map(|(_, candidate)| {
+                        gix::ObjectId::from_bytes_or_panic(candidate.id.object_id().as_bytes())
+                    })
+                    .unique()
+                    .collect();
+                if ids.is_empty() {
+                    continue;
+                }
+                let message = match context.fetch_objects(remote.as_bstr(), &ids) {
+                    Ok(output) => format!(
+                        "promisor {remote}: {}; {}",
+                        output.status,
+                        String::from_utf8_lossy(&output.stderr),
+                    ),
+                    Err(err) => format!("promisor {remote}: {err}"),
+                };
+                diagnostics.push(message);
+                self.recheck_candidates(candidates);
+            }
+        }
+    }
+
+    fn recover_objects(&self, request: &ObjectRequest<'_>) -> ObjectReadResults {
+        if self.promisor_remotes.is_empty() {
+            return ObjectReadResults::default();
+        }
+        let reads = || {
+            request
+                .required
+                .iter()
+                .chain(request.markers.iter().flatten())
+        };
+        let mut positions = HashMap::new();
+        let mut candidates = Vec::new();
+        for read in reads() {
+            if let hash_map::Entry::Vacant(entry) = positions.entry(read.id) {
+                entry.insert(candidates.len());
+                candidates.push(RecoveryCandidate {
+                    id: read.id,
+                    state: RecoveryState::Missing,
+                });
+            }
+        }
+        self.recheck_candidates(&mut candidates);
+        let mut diagnostics = Vec::new();
+        if candidates
+            .iter()
+            .any(|c| matches!(c.state, RecoveryState::Missing))
+        {
+            let _recovery = self.recovery.lock().unwrap();
+            self.recheck_candidates(&mut candidates);
+            let first_set: HashSet<_> = candidates
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| matches!(c.state, RecoveryState::Missing).then_some(i))
+                .collect();
+            self.fetch_candidate_pass(&mut candidates, &first_set, &mut diagnostics);
+            let still_missing = candidates
+                .iter()
+                .filter(|c| matches!(c.state, RecoveryState::Missing))
+                .count();
+            let context = self.subprocess_context();
+            let mut classified = HashSet::new();
+            let mut retry = HashSet::new();
+            for read in &request.required {
+                let index = positions[&read.id];
+                if matches!(candidates[index].state, RecoveryState::Missing) {
+                    retry.insert(index);
+                }
+            }
+            for marker in &request.markers {
+                for read in marker {
+                    let index = positions[&read.id];
+                    let candidate = &mut candidates[index];
+                    if matches!(candidate.state, RecoveryState::Missing) && classified.insert(index)
+                    {
+                        // Local presence and errors win over the classifier.
+                        match self.object_available(candidate.id) {
+                            Ok(true) => candidate.state = RecoveryState::Ready,
+                            Err(err) => candidate.state = RecoveryState::Failed(Arc::new(err)),
+                            Ok(false) => {
+                                let oid = gix::ObjectId::from_bytes_or_panic(
+                                    candidate.id.object_id().as_bytes(),
+                                );
+                                let outcome = context.classify_object(oid).and_then(|output| {
+                                    diagnostics.push(format!(
+                                        "cat-file {oid}: {}; {}",
+                                        output.status,
+                                        String::from_utf8_lossy(&output.stderr),
+                                    ));
+                                    parse_cat_file_classification(
+                                        &output,
+                                        oid,
+                                        expected_object_kind(candidate.id),
+                                    )
+                                });
+                                match outcome {
+                                    Ok(CatFileClassification::Missing) => {
+                                        candidate.state = RecoveryState::NotFound;
+                                    }
+                                    Ok(CatFileClassification::Present) => {
+                                        candidate.state = match self.object_available(candidate.id)
+                                        {
+                                            Ok(true) => RecoveryState::Ready,
+                                            Ok(false) => {
+                                                RecoveryState::Failed(Arc::new(to_read_object_err(
+                                                    "Classified object disappeared",
+                                                    candidate.id.object_id(),
+                                                )))
+                                            }
+                                            Err(err) => RecoveryState::Failed(Arc::new(err)),
+                                        };
+                                    }
+                                    Ok(CatFileClassification::Unresolved) => {}
+                                    Err(err) => {
+                                        candidate.state = RecoveryState::Failed(Arc::new(
+                                            to_read_object_err(err, candidate.id.object_id()),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if matches!(
+                        candidate.state,
+                        RecoveryState::NotFound | RecoveryState::Failed(_)
+                    ) {
+                        break;
+                    }
+                    if matches!(candidate.state, RecoveryState::Missing) {
+                        retry.insert(index);
+                    }
+                }
+            }
+            retry.retain(|&index| matches!(candidates[index].state, RecoveryState::Missing));
+            if !retry.is_empty() && retry.len() < still_missing {
+                self.fetch_candidate_pass(&mut candidates, &retry, &mut diagnostics);
+            }
+        }
+        let mut results = ObjectReadResults::default();
+        let diagnostics = candidates
+            .iter()
+            .any(|candidate| matches!(candidate.state, RecoveryState::Missing))
+            .then(|| Arc::new(RecoveryDiagnostics(diagnostics.join("\n"))));
+        for read in reads() {
+            match &candidates[positions[&read.id]].state {
+                RecoveryState::Ready => {}
+                RecoveryState::NotFound => {
+                    results.record(*read, Err(not_found_err(read.id.object_id())));
+                }
+                RecoveryState::Failed(err) => {
+                    results.record_shared(*read, err.clone());
+                }
+                RecoveryState::Missing => {
+                    results.record(
+                        *read,
+                        Err(to_read_object_err(
+                            diagnostics
+                                .as_ref()
+                                .expect("a missing object has diagnostics")
+                                .clone(),
+                            read.id.object_id(),
+                        )),
+                    );
+                }
+            }
+        }
+        results
+    }
+
+    /// Makes the recursive tree metadata used by gix walkers available, without
+    /// fetching any file or symlink contents.
+    pub(crate) fn prepare_tree_metadata(&self, roots: &[TreeId]) -> BackendResult<()> {
+        if self.promisor_remotes.is_empty() {
+            return Ok(());
+        }
+        let mut pending = roots.to_vec();
+        let mut seen = HashSet::new();
+        while !pending.is_empty() {
+            let trees = std::mem::take(&mut pending);
+            let request = ObjectRequest {
+                required: trees
+                    .iter()
+                    .map(|id| ObjectRead {
+                        path: RepoPath::root(),
+                        id: ObjectIdRef::Tree(id),
+                    })
+                    .collect(),
+                markers: Vec::new(),
+            };
+            self.recover_objects(&request).check_required(&request)?;
+            for id in trees {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let tree = self.read_tree(RepoPath::root(), &id).block_on()?;
+                for entry in tree.entries() {
+                    if let TreeValue::Tree(id) = entry.value()
+                        && !seen.contains(id)
+                    {
+                        pending.push(id.clone());
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn new_diff_platform(&self) -> BackendResult<gix::diff::blob::Platform> {
@@ -602,10 +961,7 @@ impl GitBackend {
         let tree = self.read_commit(id).block_on()?.root_tree;
         // TODO(kfm): probably want to do something here if it is a merge
         let tree_id = tree.first();
-        let gix_id = validate_git_object_id(repo, tree_id)?;
-        repo.try_find_object(gix_id)
-            .map_err(|err| to_read_object_err(err, tree_id))?
-            .ok_or_else(|| not_found_err(tree_id))?
+        self.find_object(repo, ObjectIdRef::Tree(tree_id))?
             .try_into_tree()
             .map_err(|err| to_read_object_err(err, tree_id))
     }
@@ -657,6 +1013,132 @@ pub fn canonicalize_git_repo_path(path: &Path) -> io::Result<PathBuf> {
     } else {
         dunce::canonicalize(path)
     }
+}
+
+/// Git registers a remote at the first true promisor or filter declaration;
+/// later false declarations do not unregister it. The extension's remote is
+/// last. Use resolved config so includes and declaration order are retained.
+fn promisor_remotes(repo: &gix::Repository) -> Result<Vec<BString>, gix::Error> {
+    use gix::config::parse::EventRef;
+
+    let snapshot = repo.config_snapshot();
+    let config = snapshot.plumbing();
+    let mut remotes: Vec<BString> = Vec::new();
+    for section in config.sections() {
+        let header = section.header();
+        if !header.name().eq_ignore_ascii_case(b"remote") {
+            continue;
+        }
+        let Some(name) = header.subsection_name() else {
+            continue;
+        };
+        let mut register = section.contains_value_name("partialclonefilter");
+        if section.contains_value_name("promisor") {
+            // Body's key/value iterator loses implicit-vs-empty booleans.
+            // Inspect this section's syntax with the existing config parser.
+            let bytes = section.to_bstring();
+            let events = gix::config::parse::Events::from_bytes(&bytes, None)
+                .map_err(|err| gix::error::validation(err.to_string()).raise_erased())?;
+            let mut promisor = false;
+            let mut separator = false;
+            let mut continued: Vec<u8> = Vec::new();
+            for event in events.iter() {
+                match event {
+                    EventRef::SectionValueName(key) => {
+                        promisor = key.eq_ignore_ascii_case(b"promisor");
+                        separator = false;
+                        continued.clear();
+                    }
+                    EventRef::KeyValueSeparator => separator = true,
+                    EventRef::ValueNotDone(value) if promisor => {
+                        continued.extend_from_slice(value);
+                    }
+                    EventRef::Value(value) | EventRef::ValueDone(value) if promisor => {
+                        continued.extend_from_slice(value);
+                        let value = gix::config::value::normalize(&continued);
+                        register |=
+                            !separator || bool::from(gix::config::Boolean::try_from(&*value)?);
+                        continued.clear();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if register && !remotes.iter().any(|remote| remote.as_bstr() == name) {
+            remotes.push(name.to_owned());
+        }
+    }
+    if let Some(name) = config.string("extensions.partialclone")
+        && !name.is_empty()
+    {
+        remotes.retain(|remote| remote != &name);
+        remotes.push(name);
+    }
+    Ok(remotes)
+}
+
+fn expected_object_kind(id: ObjectIdRef<'_>) -> gix::objs::Kind {
+    match id {
+        ObjectIdRef::Tree(_) => gix::objs::Kind::Tree,
+        ObjectIdRef::File(_) | ObjectIdRef::Symlink(_) => gix::objs::Kind::Blob,
+    }
+}
+
+fn validate_object_kind(kind: gix::objs::Kind, id: ObjectIdRef<'_>) -> BackendResult<()> {
+    let expected = expected_object_kind(id);
+    if kind == expected {
+        Ok(())
+    } else {
+        Err(to_read_object_err(
+            format!("Expected {expected}, found {kind}"),
+            id.object_id(),
+        ))
+    }
+}
+
+/// gix's loose `contains` uses is_file(), which suppresses EACCES. Before
+/// treating a miss as absence, perform fallible checks in every object DB.
+fn verify_loose_object_access(
+    repo: &gix::Repository,
+    id: &(impl ObjectId + ?Sized),
+) -> BackendResult<bool> {
+    let store = repo.objects.store_ref();
+    let alternates = store
+        .alternate_db_paths()
+        .map_err(|err| to_read_object_err(err, id))?;
+    let hex = id.hex();
+    let mut found = false;
+    for directory in std::iter::once(store.path()).chain(alternates.iter().map(PathBuf::as_path)) {
+        let metadata = fs::metadata(directory).map_err(|err| to_read_object_err(err, id))?;
+        if !metadata.is_dir() {
+            return Err(to_read_object_err(
+                format!(
+                    "Object database is not a directory: {}",
+                    directory.display()
+                ),
+                id,
+            ));
+        }
+        let path = directory.join(&hex[..2]).join(&hex[2..]);
+        match fs::File::open(&path) {
+            Ok(file) => {
+                if !file
+                    .metadata()
+                    .map_err(|err| to_read_object_err(err, id))?
+                    .is_file()
+                {
+                    return Err(to_read_object_err(
+                        format!("Loose object is not a file: {}", path.display()),
+                        id,
+                    ));
+                }
+                found = true;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(to_read_object_err(err, id)),
+        }
+    }
+    Ok(found)
 }
 
 fn gix_open_opts_from_settings(settings: &UserSettings) -> gix::open::Options {
@@ -1034,7 +1516,7 @@ fn run_git_gc(program: &OsStr, git_dir: &Path, keep_newer: SystemTime) -> Result
 
 fn validate_git_object_id(
     repo: &gix::Repository,
-    id: &impl ObjectId,
+    id: &(impl ObjectId + ?Sized),
 ) -> BackendResult<gix::ObjectId> {
     let expected_kind = repo.object_hash();
     match gix::ObjectId::try_from(id.as_bytes()) {
@@ -1048,7 +1530,7 @@ fn validate_git_object_id(
     }
 }
 
-fn not_found_err(id: &impl ObjectId) -> BackendError {
+fn not_found_err(id: &(impl ObjectId + ?Sized)) -> BackendError {
     BackendError::ObjectNotFound {
         object_type: id.object_type(),
         hash: id.hex(),
@@ -1058,7 +1540,7 @@ fn not_found_err(id: &impl ObjectId) -> BackendError {
 
 fn to_read_object_err(
     err: impl Into<Box<dyn std::error::Error + Send + Sync>>,
-    id: &impl ObjectId,
+    id: &(impl ObjectId + ?Sized),
 ) -> BackendError {
     BackendError::ReadObject {
         object_type: id.object_type(),
@@ -1157,12 +1639,20 @@ impl Backend for GitBackend {
         1
     }
 
+    fn supports_object_recovery(&self) -> bool {
+        !self.promisor_remotes.is_empty()
+    }
+
+    async fn prefetch_objects(&self, request: &ObjectRequest<'_>) -> ObjectReadResults {
+        self.recover_objects(request)
+    }
+
     async fn read_file(
         &self,
         _path: &RepoPath,
         id: &FileId,
     ) -> BackendResult<Pin<Box<dyn AsyncRead + Send>>> {
-        let data = self.read_blob_sync(id)?;
+        let data = self.read_blob_sync(ObjectIdRef::File(id))?;
         Ok(Box::pin(Cursor::new(data)))
     }
 
@@ -1171,10 +1661,24 @@ impl Backend for GitBackend {
         // first bytes, and a packed delta gives the size of its result.
         let repo = self.read_repo();
         let git_blob_id = validate_git_object_id(repo, id)?;
-        let header = repo
+        let mut header = repo
             .try_find_header(git_blob_id)
-            .map_err(|err| to_read_object_err(err, id))?
-            .ok_or_else(|| not_found_err(id))?;
+            .map_err(|err| to_read_object_err(err, id))?;
+        if header.is_none() {
+            if verify_loose_object_access(repo, id)? {
+                header = repo
+                    .try_find_header(git_blob_id)
+                    .map_err(|err| to_read_object_err(err, id))?;
+            }
+            if header.is_none() {
+                self.recover_single(ObjectIdRef::File(id))?;
+                header = repo
+                    .try_find_header(git_blob_id)
+                    .map_err(|err| to_read_object_err(err, id))?;
+            }
+        }
+        let header = header.ok_or_else(|| not_found_err(id))?;
+        validate_object_kind(header.kind(), ObjectIdRef::File(id))?;
         Ok(Some(header.size()))
     }
 
@@ -1191,7 +1695,7 @@ impl Backend for GitBackend {
     }
 
     async fn read_symlink(&self, _path: &RepoPath, id: &SymlinkId) -> BackendResult<String> {
-        let target = String::from_utf8(self.read_blob_sync(id)?)
+        let target = String::from_utf8(self.read_blob_sync(ObjectIdRef::Symlink(id))?)
             .map_err(|err| to_invalid_utf8_err(err.utf8_error(), id))?;
         Ok(target)
     }
@@ -1224,12 +1728,15 @@ impl Backend for GitBackend {
             return Ok(Tree::default());
         }
 
-        let locked_repo = self.lock_git_repo();
-        let git_tree_id = validate_git_object_id(&locked_repo, id)?;
-        let git_tree = locked_repo
-            .try_find_object(git_tree_id)
-            .map_err(|err| to_read_object_err(err, id))?
-            .ok_or_else(|| not_found_err(id))?
+        // Full clones keep their shared tree handle. Recovering reads use the
+        // existing per-thread handle so Git never waits under the shared mutex.
+        let locked_repo = self
+            .promisor_remotes
+            .is_empty()
+            .then(|| self.lock_git_repo());
+        let repo = locked_repo.as_deref().unwrap_or_else(|| self.read_repo());
+        let git_tree = self
+            .find_object(repo, ObjectIdRef::Tree(id))?
             .try_into_tree()
             .map_err(|err| to_read_object_err(err, id))?;
         let mut entries: Vec<_> = git_tree
@@ -1382,6 +1889,15 @@ impl Backend for GitBackend {
         mut sign_with: Option<&mut SigningFn>,
     ) -> BackendResult<(CommitId, Commit)> {
         assert!(contents.secure_sig.is_none(), "commit.secure_sig was set");
+
+        if !self.promisor_remotes.is_empty() && !contents.root_tree.is_resolved() {
+            // write_tree_conflict reads the first term while holding `repo`.
+            // Prepare that input before taking the shared mutex.
+            self.find_object(
+                self.read_repo(),
+                ObjectIdRef::Tree(contents.root_tree.first()),
+            )?;
+        }
 
         let locked_repo = self.lock_git_repo();
         let tree_ids = &contents.root_tree;
@@ -1543,6 +2059,65 @@ impl Backend for GitBackend {
         let repo = self.git_repo();
         let root_tree = self.read_tree_for_commit(&repo, root_id)?;
         let head_tree = self.read_tree_for_commit(&repo, head_id)?;
+
+        if self.supports_object_recovery() {
+            self.prepare_tree_metadata(&[
+                TreeId::from_bytes(root_tree.id.as_bytes()),
+                TreeId::from_bytes(head_tree.id.as_bytes()),
+            ])?;
+            let mut blob_ids = HashSet::new();
+            root_tree
+                .changes()
+                .map_err(|err| BackendError::Other(err.into()))?
+                .options(|opts| {
+                    opts.track_path().track_rewrites(None);
+                })
+                .for_each_to_obtain_tree_with_cache(
+                    &head_tree,
+                    &mut self.new_diff_platform()?,
+                    |change| {
+                        use gix::object::tree::diff::Change;
+
+                        let mut collect = |mode: gix::objs::tree::EntryMode, id: gix::Id<'_>| {
+                            if mode.is_blob_or_symlink() {
+                                blob_ids.insert(FileId::from_bytes(id.as_bytes()));
+                            }
+                        };
+                        match change {
+                            Change::Addition { entry_mode, id, .. }
+                            | Change::Deletion { entry_mode, id, .. } => collect(entry_mode, id),
+                            Change::Modification {
+                                previous_entry_mode,
+                                previous_id,
+                                entry_mode,
+                                id,
+                                ..
+                            } => {
+                                collect(previous_entry_mode, previous_id);
+                                collect(entry_mode, id);
+                            }
+                            Change::Rewrite { .. } => unreachable!("rewrites are disabled"),
+                        }
+                        Ok(gix::object::tree::diff::Action::Continue(()))
+                    },
+                )
+                .map_err(|err| {
+                    to_read_object_err(err, &TreeId::from_bytes(root_tree.id.as_bytes()))
+                })?;
+            if !blob_ids.is_empty() {
+                let request = ObjectRequest {
+                    required: blob_ids
+                        .iter()
+                        .map(|id| ObjectRead {
+                            path: RepoPath::root(),
+                            id: ObjectIdRef::File(id),
+                        })
+                        .collect(),
+                    markers: Vec::new(),
+                };
+                self.recover_objects(&request).check_required(&request)?;
+            }
+        }
 
         let change_to_copy_record =
             |change: gix::object::tree::diff::Change| -> BackendResult<Option<CopyRecord>> {

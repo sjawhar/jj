@@ -37,6 +37,8 @@ use crate::backend::ChangeId;
 use crate::backend::CommitId;
 use crate::backend::CopyRecord;
 use crate::backend::FileId;
+use crate::backend::ObjectReadResults;
+use crate::backend::ObjectRequest;
 use crate::backend::SigningFn;
 use crate::backend::SymlinkId;
 use crate::backend::TreeId;
@@ -173,6 +175,16 @@ impl Store {
 
     pub fn concurrency(&self) -> usize {
         self.backend.concurrency()
+    }
+
+    /// Whether known reads should be collected before content readers run.
+    pub fn supports_object_recovery(&self) -> bool {
+        self.backend.supports_object_recovery()
+    }
+
+    /// Prepares this request and returns its request-local ordered outcomes.
+    pub async fn prefetch_objects(&self, request: &ObjectRequest<'_>) -> ObjectReadResults {
+        self.backend.prefetch_objects(request).await
     }
 
     pub fn empty_merged_tree(self: &Arc<Self>) -> MergedTree {

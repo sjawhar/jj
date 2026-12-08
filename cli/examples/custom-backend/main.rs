@@ -33,6 +33,8 @@ use jj_lib::backend::CopyHistory;
 use jj_lib::backend::CopyId;
 use jj_lib::backend::CopyRecord;
 use jj_lib::backend::FileId;
+use jj_lib::backend::ObjectReadResults;
+use jj_lib::backend::ObjectRequest;
 use jj_lib::backend::RelatedCopy;
 use jj_lib::backend::SigningFn;
 use jj_lib::backend::SymlinkId;
@@ -140,6 +142,14 @@ impl Backend for JitBackend {
 
     fn concurrency(&self) -> usize {
         1
+    }
+
+    fn supports_object_recovery(&self) -> bool {
+        self.inner.supports_object_recovery()
+    }
+
+    async fn prefetch_objects(&self, request: &ObjectRequest<'_>) -> ObjectReadResults {
+        self.inner.prefetch_objects(request).await
     }
 
     async fn read_file(

@@ -160,6 +160,42 @@ sys.exit(status)
 '''
 
 
+def retrieval_processes(events, records):
+    """Exclude only recorded classifiers' proven transport-blocked children."""
+    names = {e["sid"]: e["name"] for e in events if e["event"] == "cmd_name"}
+    starts = {e["sid"]: e.get("argv", []) for e in events if e["event"] == "start"}
+    exits = {e["sid"]: e["code"] for e in events if e["event"] == "atexit"}
+    exits.update({e["sid"]: e["code"] for e in events if e["event"] == "exit"})
+    classifiers = {}
+    for record in records:
+        if (not record.get("classification") or record.get("allow_protocol") != ""
+                or record.get("no_lazy_fetch") != "0" or "child_pid" not in record
+                or "status" not in record):
+            continue
+        for sid, name in names.items():
+            pid = re.search(r"-P([0-9a-fA-F]+)$", sid)
+            argv = starts.get(sid, [])
+            if (name == "cat-file" and pid and int(pid[1], 16) == record["child_pid"]
+                    and "cat-file" in argv and "--batch-check" in argv):
+                classifiers[sid] = record
+    fetches = {sid for sid, name in names.items() if name == "fetch"}
+    excluded = []
+    for sid in sorted(fetches):
+        ancestors = [parent for parent in classifiers if sid.startswith(parent + "/")]
+        if not ancestors or exits.get(sid, 0) == 0:
+            continue
+        # Requiring no child at all is conservative: it proves no upload-pack,
+        # remote helper, ssh, or other transport was started by this fetch.
+        if any(e["event"] == "child_start"
+               and (e["sid"] == sid or e["sid"].startswith(sid + "/")) for e in events):
+            continue
+        parent = max(ancestors, key=len)
+        excluded.append(dict(fetch_sid=sid, fetch_exit=exits[sid],
+                             classifier_sid=parent,
+                             classifier_exit=classifiers[parent]["status"]))
+    return fetches - {e["fetch_sid"] for e in excluded}, excluded
+
+
 class Run:
     def __init__(self, jj, git, output):
         self.jj, self.git, self.output = jj, git, output
@@ -225,8 +261,14 @@ class Run:
 
     def j(self, cwd, *args, **kwargs):
         # Same logical command in full/partial clones gets the same randomness,
-        # without giving every new commit the same change ID.
-        seed = int.from_bytes(hashlib.sha256("\0".join(map(str, args)).encode()).digest()[:8], "little") >> 1
+        # without giving every new commit the same change ID. Initialization
+        # also takes its repository: jj derives each repository's secure config
+        # ID from it, and two repositories sharing HOME must not share one.
+        seed_parts = list(map(str, args))
+        if tuple(seed_parts[:2]) == ("git", "init"):
+            # Relative to the output root, so runs stay reproducible across roots.
+            seed_parts.append(Path(cwd).resolve().relative_to(self.output.resolve()).as_posix())
+        seed = int.from_bytes(hashlib.sha256("\0".join(seed_parts).encode()).digest()[:8], "little") >> 1
         env = {"JJ_RANDOMNESS_SEED": str(seed)} | kwargs.pop("env", {})
         return self.cmd(cwd, self.jj, "--config", 'ui.color="never"',
                         "--config", 'ui.paginate="never"', "--config",
@@ -280,13 +322,14 @@ class Run:
         events = [json.loads(line) for line in trace.read_text().splitlines()] if trace.exists() else []
         # Each trace SID identifies one real process. child_start is retained
         # separately, not added again to cmd_name; maintenance is not retrieval.
-        fetches = {e["sid"] for e in events if e["event"] == "cmd_name" and e["name"] == "fetch"}
+        fetches, excluded = retrieval_processes(events, records)
         roots = {sid for sid in fetches if "/" not in sid}
         nested = fetches - roots
         direct = [r for r in records if r["retrieval"]]
         require(len(roots) <= len(direct), "an object fetch bypassed the configured Git executable")
         accounting = dict(direct=direct, nested=sorted(nested),
                           retrieval_count=len(direct) + len(nested),
+                          excluded_classifier_fetches=excluded,
                           child_events=[e for e in events if e["event"] in ("child_start", "child_exit")])
         write_json(self.output / (label + ".accounting.json"), accounting)
         return result, accounting, records
@@ -571,6 +614,16 @@ def file_ids(fixture, ref):
     return {oid for mode, kind, oid in fixture.maps[ref].values() if kind == "blob"}
 
 
+def rewritten(description, original):
+    """Revset of the rewritten commit whose whole description is `description`.
+
+    Git's commit-tree -m and jj's -m both end a description with a newline,
+    which an exact match must include. `original` excludes the unrewritten
+    fixture commit that carries the same description.
+    """
+    return "description(exact:" + json.dumps(description + "\n") + ") & ~" + original
+
+
 def snapshot(path):
     result = {}
     for root, dirs, files in os.walk(path):
@@ -675,10 +728,10 @@ def virtual_paths_case(r, case):
         revision = "children(X@origin) & children(Y@origin)"
     elif rule:
         args = ["rebase", "--ignore-immutable", "-r", "N@origin", "-d", "X@origin", "-d", "Y@origin"]
-        revision = 'description("N") & ~N@origin'
+        revision = rewritten("N", "N@origin")
     else:
         args = ["squash", "--ignore-immutable", "--from", "M@origin", "--into", "D@origin", "-u"]
-        revision = 'description("D") & ~D@origin'
+        revision = rewritten("D", "D@origin")
     expected = r.j(full, *args)
     actual, accounting, _ = r.trace(partial, "driven", *args, ok=False)
     require(actual.returncode == expected.returncode, "multi-path virtual merge exit differs")
@@ -722,7 +775,7 @@ def ordinary_case(r, case):
     revision = "@"
     required = file_ids(f, "X")
     if case in ("F-rebase", "B-tree-merger"):
-        revision = f"description({json.dumps('X')}) & ~X@origin"
+        revision = rewritten("X", "X@origin")
     if case == "B-fold":
         revision = "children(X@origin) & children(Y@origin)"
     if case == "F-file-show":
@@ -1075,7 +1128,14 @@ def errors_case(r, case):
         assert_context(result, {oid})
         require(accounting["retrieval_count"] == 0, "non-promisor read attempted retrieval")
     elif case == "E-corrupt":
-        loose.write_bytes(b"not a zlib object\n")
+        # Git writes loose objects read-only. Make this owned scratch object
+        # writable only for the corrupting write, then restore its mode.
+        mode = stat.S_IMODE(loose.stat().st_mode)
+        loose.chmod(mode | stat.S_IWUSR)
+        try:
+            loose.write_bytes(b"not a zlib object\n")
+        finally:
+            loose.chmod(mode)
         for label in ("corrupt-no-promisor", "corrupt-with-promisor"):
             if label == "corrupt-with-promisor":
                 r.g(loose_path, "remote", "add", "origin", f.source.as_uri())
@@ -1168,7 +1228,7 @@ def virtual_case(r, case, mode="forward", isolation=False):
         r.g(partial, "remote", "set-url", "origin", f.source.as_uri())
         result, _, _ = r.trace(partial, "restored", *args, mode=mode, extra_env=inherited)
     require(result.returncode == expected.returncode, "virtual-base exit differs from full clone")
-    revision = 'description("D' + label + '") & ~D' + label + '@origin'
+    revision = rewritten("D" + label, "D" + label + "@origin")
     compare_trees(r, full, partial, revision, "virtual-result")
     if label == "V":
         # Repeat with all readable objects present, no responding transport.

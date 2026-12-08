@@ -22,6 +22,7 @@ use std::fmt::Write as _;
 use std::iter::zip;
 use std::pin::Pin;
 use std::slice;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::TimeZone as _;
@@ -387,6 +388,173 @@ pub enum BackendError {
 
 /// A specialized [`Result`] type for commit backend errors.
 pub type BackendResult<T> = Result<T, BackendError>;
+
+/// A borrowed ID of an object that a reader can prepare before reading it.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ObjectIdRef<'a> {
+    /// Regular file contents.
+    File(&'a FileId),
+    /// A symbolic link's target.
+    Symlink(&'a SymlinkId),
+    /// A directory's direct entries, not its descendants or file contents.
+    Tree(&'a TreeId),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum ObjectKind {
+    File,
+    Symlink,
+    Tree,
+}
+
+impl ObjectIdRef<'_> {
+    /// Returns the underlying ID.
+    pub fn object_id(&self) -> &(dyn crate::object_id::ObjectId + Sync) {
+        match self {
+            Self::File(id) => *id,
+            Self::Symlink(id) => *id,
+            Self::Tree(id) => *id,
+        }
+    }
+
+    fn kind(&self) -> ObjectKind {
+        match self {
+            Self::File(_) => ObjectKind::File,
+            Self::Symlink(_) => ObjectKind::Symlink,
+            Self::Tree(_) => ObjectKind::Tree,
+        }
+    }
+}
+
+/// An object read at a path, including the path needed by access checks.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ObjectRead<'a> {
+    /// The path at which the object is read.
+    pub path: &'a RepoPath,
+    /// The kind and ID that the reader expects.
+    pub id: ObjectIdRef<'a>,
+}
+
+impl<'a> ObjectRead<'a> {
+    /// Returns the read performed for this tree value. Submodules are external
+    /// repositories and do not request an object from this backend.
+    pub fn from_tree_value(path: &'a RepoPath, value: &'a TreeValue) -> Option<Self> {
+        let id = match value {
+            TreeValue::File { id, .. } => ObjectIdRef::File(id),
+            TreeValue::Symlink(id) => ObjectIdRef::Symlink(id),
+            TreeValue::Tree(id) => ObjectIdRef::Tree(id),
+            TreeValue::GitSubmodule(_) => return None,
+        };
+        Some(Self { path, id })
+    }
+}
+
+/// Reads discovered together. Marker terms remain in their original order.
+///
+/// A marker stops needing its exclusive suffix at the first definitely absent
+/// term. Its suffix can still be required independently or by another marker.
+#[derive(Debug, Default)]
+pub struct ObjectRequest<'a> {
+    /// Independent reads, such as IDs obtained from tree entries.
+    pub required: Vec<ObjectRead<'a>>,
+    /// Ordered speculative groups, such as IDs named by virtual-base contents.
+    pub markers: Vec<Vec<ObjectRead<'a>>>,
+}
+
+#[derive(Debug)]
+struct ObjectReadFailure {
+    path: RepoPathBuf,
+    bytes: Vec<u8>,
+    kind: ObjectKind,
+    error: Arc<BackendError>,
+}
+
+/// Outcomes of one preparation, retained only by its immediate readers.
+///
+/// Preparation does not report speculative failures eagerly. Readers call
+/// [`Self::check()`] in their semantic order before their normal object read.
+/// No outcomes or failures are retained by the backend for a later request.
+#[derive(Debug, Default)]
+pub struct ObjectReadResults {
+    failures: Vec<ObjectReadFailure>,
+}
+
+impl ObjectReadResults {
+    /// Records an outcome. Successful preparation needs no retained entry.
+    pub fn record(&mut self, read: ObjectRead<'_>, result: BackendResult<()>) {
+        if let Err(error) = result {
+            self.record_shared(read, Arc::new(error));
+        }
+    }
+
+    /// Records a shared failure outcome without wrapping it again.
+    pub fn record_shared(&mut self, read: ObjectRead<'_>, error: Arc<BackendError>) {
+        let id = read.id.object_id();
+        self.failures.push(ObjectReadFailure {
+            path: read.path.to_owned(),
+            bytes: id.to_bytes(),
+            kind: read.id.kind(),
+            error,
+        });
+    }
+
+    /// Combines outcomes, for example after access-checking a request.
+    pub fn extend(&mut self, other: Self) {
+        self.failures.extend(other.failures);
+    }
+
+    /// Reports this read's outcome without starting recovery again.
+    pub fn check(&self, read: ObjectRead<'_>) -> BackendResult<()> {
+        if self.failures.is_empty() {
+            return Ok(());
+        }
+        let id = read.id.object_id();
+        let kind = read.id.kind();
+        let Some(failure) = self.failures.iter().find(|failure| {
+            failure.kind == kind
+                && failure.path.as_ref() == read.path
+                && failure.bytes == id.as_bytes()
+        }) else {
+            return Ok(());
+        };
+        let error = &failure.error;
+        let object_type = id.object_type();
+        let hash = id.hex();
+        Err(match &**error {
+            BackendError::InvalidHashLength {
+                expected, actual, ..
+            } => BackendError::InvalidHashLength {
+                expected: *expected,
+                actual: *actual,
+                object_type,
+                hash,
+            },
+            BackendError::ObjectNotFound { source, .. } => BackendError::ObjectNotFound {
+                object_type,
+                hash,
+                source: source.as_ref().map(|_| Box::new(error.clone()) as _),
+            },
+            BackendError::ReadAccessDenied { .. } => BackendError::ReadAccessDenied {
+                object_type,
+                hash,
+                source: Box::new(error.clone()),
+            },
+            _ => BackendError::ReadObject {
+                object_type,
+                hash,
+                source: Box::new(error.clone()),
+            },
+        })
+    }
+
+    /// Checks the independent inputs in their original order.
+    pub fn check_required(&self, request: &ObjectRequest<'_>) -> BackendResult<()> {
+        for &read in &request.required {
+            self.check(read)?;
+        }
+        Ok(())
+    }
+}
 
 /// Identifies the content at a given path in a tree.
 #[derive(ContentHash, Debug, PartialEq, Eq, Clone, Hash)]
@@ -765,15 +933,26 @@ pub trait Backend: Any + Send + Sync + Debug {
     fn empty_tree_id(&self) -> &TreeId;
 
     /// An estimate of how many concurrent requests this backend handles well. A
-    /// local backend like the Git backend (at until it supports partial clones)
-    /// may want to set this to 1. A cloud-backed backend may want to set it to
-    /// 100 or so.
+    /// local backend may want to set this to 1. A cloud-backed backend may
+    /// want to set it to 100 or so.
     /// It is guaranteed to return at least 1.
     ///
     /// It is not guaranteed that at most this number of concurrent requests are
     /// sent. It is the backend's responsibility to make sure it doesn't put
     /// too much load on its storage, e.g. by queueing requests if necessary.
     fn concurrency(&self) -> usize;
+
+    /// Whether collecting known reads can avoid separate recovery operations.
+    /// Backends with entirely local objects keep the default cheap path.
+    fn supports_object_recovery(&self) -> bool {
+        false
+    }
+
+    /// Prepares known objects without reading their contents into memory.
+    /// The default does nothing; normal reads retain their existing behavior.
+    async fn prefetch_objects(&self, _request: &ObjectRequest<'_>) -> ObjectReadResults {
+        ObjectReadResults::default()
+    }
 
     /// Returns a reader for reading the contents of a file from the backend.
     async fn read_file(

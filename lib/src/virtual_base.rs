@@ -87,6 +87,9 @@ use crate::backend::CopyId;
 use crate::backend::FileId;
 use crate::backend::MergedTreeValue;
 use crate::backend::MergedTreeValueExt as _;
+use crate::backend::ObjectRead;
+use crate::backend::ObjectReadResults;
+use crate::backend::ObjectRequest;
 use crate::backend::SymlinkId;
 use crate::backend::TreeId;
 use crate::backend::TreeValue;
@@ -268,13 +271,19 @@ pub(crate) async fn stored_virtual_base_terms(
     store: &Store,
     path: &RepoPath,
     value: &TreeValue,
+    prepared: Option<&ObjectReadResults>,
 ) -> BackendResult<Option<NamedTerms>> {
     let TreeValue::File { id, .. } = value else {
         return Ok(None);
     };
+    if let Some(prepared) = prepared
+        && let Some(read) = ObjectRead::from_tree_value(path, value)
+    {
+        prepared.check(read)?;
+    }
     let content = store.read_file_content(path, id).await?;
     match parse_named_terms(&content) {
-        Some(named) if holds_terms(store, path, &named.terms).await? => Ok(Some(named)),
+        Some(named) if holds_terms(store, path, &named.terms, prepared).await? => Ok(Some(named)),
         _ => Ok(None),
     }
 }
@@ -692,12 +701,44 @@ fn decode_label(encoded: &str) -> Option<String> {
 /// this check. A planted chain of files that each name the one before as a
 /// side is thus refused at its first link; one that names the one before as
 /// bases is bounded where a merge replaces the files (see `MergedTree::merge`).
-async fn holds_terms(
+///
+/// A caller that prepared several markers together passes the resulting
+/// outcomes in `prepared`. Otherwise a recovery-enabled store prepares this
+/// complete marker here, including calls made directly by snapshot rewriting.
+pub async fn holds_terms(
     store: &Store,
     path: &RepoPath,
     terms: &MergedTreeValue,
+    prepared: Option<&ObjectReadResults>,
 ) -> BackendResult<bool> {
+    let own_results = if prepared.is_none() && store.supports_object_recovery() {
+        let request = ObjectRequest {
+            required: Vec::new(),
+            markers: vec![
+                terms
+                    .iter()
+                    .flatten()
+                    .filter_map(|term| ObjectRead::from_tree_value(path, term))
+                    .collect(),
+            ],
+        };
+        Some(store.prefetch_objects(&request).await)
+    } else {
+        None
+    };
+    let prepared = prepared.or(own_results.as_ref());
     for (index, term) in terms.iter().enumerate() {
+        if let Some(prepared) = prepared
+            && let Some(read) = term
+                .as_ref()
+                .and_then(|term| ObjectRead::from_tree_value(path, term))
+        {
+            match prepared.check(read) {
+                Ok(()) => {}
+                Err(BackendError::ObjectNotFound { .. }) => return Ok(false),
+                Err(err) => return Err(err),
+            }
+        }
         let read = match term {
             None => continue,
             Some(TreeValue::File { id, .. }) => match store.read_file_content(path, id).await {
