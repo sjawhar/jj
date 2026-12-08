@@ -24,6 +24,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   umask (`0755` or `0644` less the umask's bits) instead of being set to
   exactly `0755` or `0644`.
 
+* Partial clones now recover missing trees, blobs and symlink contents using the
+  configured `git` (`git.executable-path`) and the repository's promisor remotes.
+  Checkout and merge operations fetch known missing inputs in batches. Missing
+  commits are not recovered on demand. `jj git clone` and `jj git fetch` still
+  have no `--filter` option.
+
 ### Fixed bugs
 
 * A merge whose conflicts have many terms, such as the rebase of a merge over
