@@ -15,6 +15,7 @@
 //! Labels for conflicted trees.
 
 use std::fmt;
+use std::hash::Hash;
 
 use crate::merge::Merge;
 
@@ -104,7 +105,7 @@ impl ConflictLabels {
 
     /// Simplify a merge with the same number of sides while preserving the
     /// conflict labels corresponding to each side of the merge.
-    pub fn simplify_with<T: PartialEq + Clone>(&self, merge: &Merge<T>) -> (Self, Merge<T>) {
+    pub fn simplify_with<T: Eq + Hash + Clone>(&self, merge: &Merge<T>) -> (Self, Merge<T>) {
         if self.has_labels() {
             let (labels, simplified) = self
                 .labels

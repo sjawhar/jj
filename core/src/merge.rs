@@ -16,6 +16,7 @@
 //! values.
 
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::hash::Hash;
@@ -32,6 +33,12 @@ use smallvec::smallvec_inline;
 
 use crate::content_hash::ContentHash;
 use crate::content_hash::DigestUpdate;
+
+/// The most removes that [`Merge::simplify`] scans for each add of a merge.
+///
+/// A scan builds no map. The removes of a merge of more terms are looked up by
+/// value, in time linear in the number of terms.
+const MAX_REMOVES_SIMPLIFIED_BY_SCAN: usize = 16;
 
 /// A generic diff/transition from one value to another.
 ///
@@ -349,6 +356,20 @@ impl<T> Merge<T> {
     /// values.
     fn get_simplified_mapping(&self) -> Vec<usize>
     where
+        T: Eq + Hash,
+    {
+        if self.values.len() / 2 <= MAX_REMOVES_SIMPLIFIED_BY_SCAN {
+            self.get_simplified_mapping_by_scan()
+        } else {
+            self.get_simplified_mapping_by_lookup()
+        }
+    }
+
+    /// Returns the mapping of [`Self::get_simplified_mapping`] by a scan.
+    ///
+    /// The scan goes through the removes for each add.
+    fn get_simplified_mapping_by_scan(&self) -> Vec<usize>
+    where
         T: PartialEq,
     {
         let unsimplified_len = self.values.len();
@@ -377,6 +398,55 @@ impl<T> Merge<T> {
         simplified_to_original_indices
     }
 
+    /// Returns the mapping of [`Self::get_simplified_mapping`] by a lookup.
+    ///
+    /// The lookup finds the removes by value, in time linear in the number of
+    /// terms, where the scan of [`Self::get_simplified_mapping_by_scan`] takes
+    /// time quadratic in it. It gives the scan's mapping: the scan takes the
+    /// adds in order, and drops each add with the first remove left that equals
+    /// it, whose diff's add takes the dropped add's place and is matched in
+    /// turn. A remove leaves the merge only when an add takes it, so the removes
+    /// of each value are taken in order. An add from a diff before the dropped
+    /// add's was matched before, and no remove left equals it.
+    fn get_simplified_mapping_by_lookup(&self) -> Vec<usize>
+    where
+        T: Eq + Hash,
+    {
+        // Diff `i`, from 1, is the remove at `2 * i - 1` and the add after it;
+        // 0 stands for the first add.
+        let num_diffs = self.values.len() / 2;
+        let mut removes: HashMap<&T, VecDeque<usize>> = HashMap::new();
+        for diff in 1..=num_diffs {
+            let remove = &self.values[2 * diff - 1];
+            removes.entry(remove).or_default().push_back(diff);
+        }
+        // The original index of the value at each diff's add, and whether the
+        // diff is still in the merge.
+        let mut adds = (0..=num_diffs).map(|diff| 2 * diff).collect_vec();
+        let mut kept = vec![true; num_diffs + 1];
+        let mut remove_of = |add: usize| {
+            removes
+                .get_mut(&self.values[add])
+                .and_then(VecDeque::pop_front)
+        };
+        for diff in 0..=num_diffs {
+            if !kept[diff] {
+                continue;
+            }
+            while let Some(taken) = remove_of(adds[diff]) {
+                kept[taken] = false;
+                if taken == diff {
+                    break;
+                }
+                adds[diff] = adds[taken];
+            }
+        }
+        let kept_diffs = (1..=num_diffs).filter(|&diff| kept[diff]);
+        iter::once(adds[0])
+            .chain(kept_diffs.flat_map(|diff| [2 * diff - 1, adds[diff]]))
+            .collect()
+    }
+
     /// Apply the mapping returned by [`Self::get_simplified_mapping`].
     #[must_use]
     fn apply_simplified_mapping(&self, mapping: &[usize]) -> Self
@@ -396,7 +466,7 @@ impl<T> Merge<T> {
     #[must_use]
     pub fn simplify(&self) -> Self
     where
-        T: PartialEq + Clone,
+        T: Eq + Hash + Clone,
     {
         let mapping = self.get_simplified_mapping();
         self.apply_simplified_mapping(&mapping)
@@ -407,7 +477,7 @@ impl<T> Merge<T> {
     pub fn simplify_by<'a, U>(&'a self, f: impl FnMut(&'a T) -> U) -> Self
     where
         T: Clone,
-        U: PartialEq,
+        U: Eq + Hash,
     {
         let mapping = self.map(f).get_simplified_mapping();
         self.apply_simplified_mapping(&mapping)
@@ -416,7 +486,7 @@ impl<T> Merge<T> {
     /// Updates the merge based on the given simplified merge.
     pub fn update_from_simplified(mut self, simplified: Self) -> Self
     where
-        T: PartialEq,
+        T: Eq + Hash,
     {
         let mapping = self.get_simplified_mapping();
         assert_eq!(mapping.len(), simplified.values.len());
@@ -1016,6 +1086,43 @@ mod tests {
             vec![0, 1, 2, 3, 4]
         );
         assert_eq!(c(&[2, 0, 3, 1, 1]).get_simplified_mapping(), vec![0, 1, 2]);
+    }
+
+    /// The lookup of removes by value gives the scan's mapping.
+    ///
+    /// The test checks every merge of up to 7 terms of 4 values and of 9 terms
+    /// of 3 values, and merges of up to 101 terms of a few values, so that many
+    /// terms match.
+    #[test]
+    fn test_get_simplified_mapping_by_lookup_is_the_scan() {
+        let assert_same = |values: Vec<u32>| {
+            let merge = Merge::from_vec(values);
+            assert_eq!(
+                merge.get_simplified_mapping_by_lookup(),
+                merge.get_simplified_mapping_by_scan(),
+                "{merge:?}"
+            );
+        };
+        for (len, num_values) in [(1_u32, 4_u32), (3, 4), (5, 4), (7, 4), (9, 3)] {
+            for code in 0..num_values.pow(len) {
+                let digit = |place: u32| code / num_values.pow(place) % num_values;
+                assert_same((0..len).map(digit).collect());
+            }
+        }
+        // A linear congruential generator, so that each run checks the same
+        // merges.
+        let mut state: u64 = 1;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        for _ in 0..2000 {
+            let len = 2 * (next() % 51) + 1;
+            let num_values = 1 + next() % 8;
+            assert_same((0..len).map(|_| next() % num_values).collect());
+        }
     }
 
     #[test]

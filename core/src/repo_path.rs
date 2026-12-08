@@ -547,10 +547,23 @@ impl ToOwned for RepoPath {
 
 impl Ord for RepoPath {
     fn cmp(&self, other: &Self) -> Ordering {
-        // If there were leading/trailing slash, components-based Ord would
-        // disagree with str-based Eq.
-        debug_assert!(is_valid_repo_path_str(&self.value));
-        self.components().cmp(other.components())
+        // The order of the components, which is the order of the bytes with
+        // the separator below every other byte: where one component is a
+        // prefix of the other, the path that ends it first sorts first. Unlike
+        // a comparison of the components, this agrees with str-based Eq for
+        // any string, one with a leading or trailing slash included.
+        let key = |byte: &u8| {
+            if *byte == b'/' {
+                0
+            } else {
+                u16::from(*byte) + 1
+            }
+        };
+        let (bytes, other_bytes) = (self.value.as_bytes(), other.value.as_bytes());
+        match iter::zip(bytes, other_bytes).position(|(byte, other_byte)| byte != other_byte) {
+            Some(index) => key(&bytes[index]).cmp(&key(&other_bytes[index])),
+            None => bytes.len().cmp(&other_bytes.len()),
+        }
     }
 }
 

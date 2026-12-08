@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::iter;
 use std::sync::Arc;
 
@@ -742,13 +743,23 @@ fn test_merge_of_many_commits_merges_a_conflict_of_four_sides_once() -> TestResu
 
     // Each of the three commits that find the file already changed merges it
     // against the merge of the commits before it, which is what a merge of
-    // many commits does: 3, then 5, then 7 terms, each read once. No later
-    // commit reads any of them again, where a merge that read them whenever
-    // their order moved read them at most of the commits.
+    // many commits does: 3, then 5, then 7 terms, 15 reads where each merge
+    // reads each of its terms. No later commit reads any of them again.
     let bound = 15;
+    let backend = repo.store().backend_impl::<TestBackend>().unwrap();
+    let reads_before = backend.file_reads_by_file();
     let (merged, reads) = with_file_reads(&repo, || {
         merge_commit_trees(repo.as_ref(), &parents).block_on()
     });
+    let reads_by_file: HashMap<_, usize> = backend
+        .file_reads_by_file()
+        .into_iter()
+        .map(|(file, count)| {
+            let before = reads_before.get(&file).copied().unwrap_or(0);
+            (file, count - before)
+        })
+        .filter(|&(_, count)| count > 0)
+        .collect();
     let merged = merged?;
     assert!(
         reads <= bound,
@@ -761,5 +772,16 @@ fn test_merge_of_many_commits_merges_a_conflict_of_four_sides_once() -> TestResu
         4,
         "expected the conflict of the four sides, got: {value:#?}"
     );
+    // The store keeps the contents that the merge reads, so the merge reads
+    // each file of the conflict, the base's and each side's, once, whatever
+    // the order of the commits' ids, in which the merge takes them.
+    let mut expected = HashMap::new();
+    for commit in iter::once(&base).chain(&parents[..4]) {
+        let Some(TreeValue::File { id, .. }) = resolved_value(commit, path)? else {
+            panic!("expected a file at {path:?} in {commit:?}");
+        };
+        expected.insert((path.to_owned(), id), 1);
+    }
+    assert_eq!(reads_by_file, expected, "the files the merge read, by file");
     Ok(())
 }
