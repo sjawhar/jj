@@ -23,6 +23,9 @@ use futures::executor::block_on_stream;
 use itertools::Itertools as _;
 use jj_lib::backend::CommitId;
 use jj_lib::backend::CopyRecord;
+use jj_lib::backend::Tree;
+use jj_lib::backend::TreeId;
+use jj_lib::backend::TreeValue;
 use jj_lib::commit::Commit;
 use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::git_backend::GitBackend;
@@ -38,6 +41,7 @@ use jj_lib::stacked_table::TableSegment as _;
 use jj_lib::stacked_table::TableStore;
 use jj_lib::store::Store;
 use jj_lib::transaction::Transaction;
+use jj_lib::tree_builder::TreeBuilder;
 use maplit::hashmap;
 use maplit::hashset;
 use pollster::FutureExt as _;
@@ -53,6 +57,7 @@ use testutils::create_tree;
 use testutils::is_external_tool_installed;
 use testutils::repo_path;
 use testutils::repo_path_buf;
+use testutils::repo_path_component;
 use testutils::write_random_commit;
 use testutils::write_random_commit_with_parents;
 
@@ -104,6 +109,38 @@ fn list_dir(dir: &Path) -> Vec<String> {
         .map(|entry| entry.unwrap().file_name().to_str().unwrap().to_owned())
         .sorted()
         .collect()
+}
+
+/// Writes a Git tree that holds each file of `tree` in mode 100664.
+///
+/// jj's Git backend reads such a file as one that is not executable and writes
+/// it in mode 100644, so the tree written again from the entries that it reads
+/// has another id.
+fn write_files_in_mode_100664(git_repo: &gix::Repository, tree: &Tree) -> TestResult<TreeId> {
+    let mode = gix::objs::tree::EntryMode::try_from(0o100664_u32).unwrap();
+    let entries = tree
+        .entries()
+        .map(|entry| {
+            let TreeValue::File { id, .. } = entry.value() else {
+                panic!("expected a file at {:?}", entry.name());
+            };
+            gix::objs::tree::Entry {
+                mode,
+                filename: entry.name().as_internal_str().into(),
+                oid: gix::ObjectId::from_bytes_or_panic(id.as_bytes()),
+            }
+        })
+        .sorted()
+        .collect();
+    let id = git_repo.write_object(gix::objs::Tree { entries })?;
+    Ok(TreeId::from_bytes(id.as_bytes()))
+}
+
+/// Returns the id of the tree written again from the entries of the tree `id`.
+fn write_entries_again(store: &Arc<Store>, dir: &RepoPath, id: &TreeId) -> TestResult<TreeId> {
+    let tree = store.get_tree(dir.to_owned(), id).block_on()?;
+    let written = store.write_tree(dir, tree.data().clone()).block_on()?;
+    Ok(written.id().clone())
 }
 
 #[test]
@@ -498,5 +535,78 @@ fn test_conflict_headers_roundtrip() -> TestResult {
     repo.store().clear_caches();
     // Conflict trees and labels should be preserved on read.
     assert_tree_eq!(repo.store().get_commit(commit.id())?.tree(), merged_tree);
+    Ok(())
+}
+
+/// A no-op override writes again a Git tree above it that is in another form.
+#[test]
+fn test_tree_builder_writes_again_a_noncanonical_tree_under_a_noop_override() -> TestResult {
+    let test_repo = TestRepo::init_with_backend(TestRepoBackend::Git);
+    let repo = &test_repo.repo;
+    let store = repo.store();
+    let git_repo = get_git_backend(repo).git_repo();
+    let dir = repo_path("dir");
+    let path = repo_path("dir/file");
+
+    let file_tree = create_single_tree(repo, &[(repo_path("file"), "contents")]);
+    let raw_dir_id = write_files_in_mode_100664(&git_repo, file_tree.data())?;
+    let dir_id = write_entries_again(store, dir, &raw_dir_id)?;
+    assert_ne!(dir_id, raw_dir_id);
+    let write_root = |dir_tree_id: &TreeId| {
+        let entries = vec![(
+            repo_path_component("dir").to_owned(),
+            TreeValue::Tree(dir_tree_id.clone()),
+        )];
+        store
+            .write_tree(RepoPath::root(), Tree::from_sorted_entries(entries))
+            .block_on()
+    };
+    let raw_root_id = write_root(&raw_dir_id)?.id().clone();
+    let root_id = write_root(&dir_id)?.id().clone();
+
+    let value = store
+        .get_tree(RepoPathBuf::root(), &raw_root_id)
+        .block_on()?
+        .path_value(path)
+        .block_on()?
+        .unwrap();
+    let mut builder = TreeBuilder::new(store.clone(), raw_root_id.clone());
+    builder.set(path.to_owned(), value);
+    let built_id = builder.write_tree().block_on()?;
+    assert_eq!(built_id, root_id);
+    assert_ne!(built_id, raw_root_id);
+    Ok(())
+}
+
+/// A merge writes the tree it resolves to where a term is in another Git form.
+#[test]
+fn test_merge_writes_again_a_noncanonical_tree_it_resolves_to() -> TestResult {
+    let test_repo = TestRepo::init_with_backend(TestRepoBackend::Git);
+    let repo = &test_repo.repo;
+    let store = repo.store();
+    let git_repo = get_git_backend(repo).git_repo();
+    let file = repo_path("file");
+    let other = repo_path("other");
+
+    let base = create_single_tree(repo, &[(file, "file\n"), (other, "base\n")]);
+    let side = create_single_tree(repo, &[(file, "file\n"), (other, "side\n")]);
+    let side_id = side.id().clone();
+    // The first side holds the entries of the second in another Git tree, so
+    // the merge resolves to those entries while no two terms are the same.
+    let raw_side_id = write_files_in_mode_100664(&git_repo, side.data())?;
+    assert_ne!(raw_side_id, side_id);
+    let rewritten_id = write_entries_again(store, RepoPath::root(), &raw_side_id)?;
+    assert_eq!(rewritten_id, side_id);
+
+    let terms = vec![raw_side_id.clone(), base.id().clone(), side_id.clone()];
+    let merged = MergedTree::new(
+        store.clone(),
+        Merge::from_vec(terms),
+        ConflictLabels::unlabeled(),
+    )
+    .resolve()
+    .block_on()?;
+    assert_eq!(*merged.tree_ids(), Merge::resolved(side_id));
+    assert_ne!(*merged.tree_ids(), Merge::resolved(raw_side_id));
     Ok(())
 }
