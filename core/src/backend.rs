@@ -486,6 +486,36 @@ struct ObjectReadFailure {
     error: Arc<BackendError>,
 }
 
+/// The cause of a recorded failure that names the same object as its reader.
+///
+/// It stands for the failure below the reader's error, so that the object
+/// context is not repeated.
+struct SharedCause(Arc<BackendError>);
+
+impl SharedCause {
+    fn cause(&self) -> &(dyn std::error::Error + 'static) {
+        std::error::Error::source(&*self.0).unwrap_or(&*self.0)
+    }
+}
+
+impl Debug for SharedCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Debug::fmt(self.cause(), f)
+    }
+}
+
+impl std::fmt::Display for SharedCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self.cause(), f)
+    }
+}
+
+impl std::error::Error for SharedCause {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(&*self.0)?.source()
+    }
+}
+
 /// Outcomes of one preparation, retained only by its immediate readers.
 ///
 /// Preparation does not report speculative failures eagerly. Readers call
@@ -537,6 +567,33 @@ impl ObjectReadResults {
         let error = &failure.error;
         let object_type = id.object_type();
         let hash = id.hex();
+        // A failure recorded with this object's own context gives its cause,
+        // not itself, to the reader's error, which repeats that context.
+        let names_object = match &**error {
+            BackendError::ObjectNotFound {
+                object_type: failed_type,
+                hash: failed_hash,
+                ..
+            }
+            | BackendError::ReadAccessDenied {
+                object_type: failed_type,
+                hash: failed_hash,
+                ..
+            }
+            | BackendError::ReadObject {
+                object_type: failed_type,
+                hash: failed_hash,
+                ..
+            } => *failed_type == object_type && *failed_hash == hash,
+            _ => false,
+        };
+        let shared_source = || -> Box<dyn std::error::Error + Send + Sync> {
+            if names_object {
+                Box::new(SharedCause(error.clone()))
+            } else {
+                Box::new(error.clone())
+            }
+        };
         Err(match &**error {
             BackendError::InvalidHashLength {
                 expected, actual, ..
@@ -549,17 +606,17 @@ impl ObjectReadResults {
             BackendError::ObjectNotFound { source, .. } => BackendError::ObjectNotFound {
                 object_type,
                 hash,
-                source: source.as_ref().map(|_| Box::new(error.clone()) as _),
+                source: source.as_ref().map(|_| shared_source()),
             },
             BackendError::ReadAccessDenied { .. } => BackendError::ReadAccessDenied {
                 object_type,
                 hash,
-                source: Box::new(error.clone()),
+                source: shared_source(),
             },
             _ => BackendError::ReadObject {
                 object_type,
                 hash,
-                source: Box::new(error.clone()),
+                source: shared_source(),
             },
         })
     }
