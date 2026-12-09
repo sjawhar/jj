@@ -1167,6 +1167,20 @@ fn test_partial_clone_invalid_ids_do_not_fetch() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn test_partial_clone_invalid_promisor_value_keeps_full_clone_readable() -> TestResult {
+    let source = Source::new();
+    let full = source.clone_repo(None, "invalid-promisor-value")?;
+    // Git reads promisor configuration only when it needs a promisor: in this
+    // full clone, `git log` still exits 0, and only a fetch reports the bad
+    // boolean. The released jj opens this repository too.
+    git_ok(&full.root, &["config", "remote.origin.promisor", "maybe"]);
+    git_ok(&full.root, &["log", "-1", "--format=%H", "refs/remotes/origin/X"]);
+    let loaded = GitBackend::load(&full.settings, &full.workspace.repo_path().join("store"))?;
+    assert_eq!(read_bytes(&loaded, &source.f)?, FILE_BYTES);
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn test_partial_clone_permission_errors_do_not_fetch() -> TestResult {
