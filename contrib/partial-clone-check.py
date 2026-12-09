@@ -389,16 +389,16 @@ class Fixture:
             directory = ("a", "b", "excluded")[i % 3]
             path = f"{directory}/file-{i:04}"
             if i == 0:
-                path = "a/space caf\u00e9"
+                path = "a/space caf\u00e9"  # codespell:ignore caf
             data = b"".join(f"file {i:04} line {line:02}\n".encode() for line in range(20))
             b[path] = ("100755" if i == 1 else "100644", data)
-        b["link"] = ("120000", b"a/space caf\xc3\xa9")
+        b["link"] = ("120000", b"a/space caf\xc3\xa9")  # codespell:ignore caf
         self.files = b
         self.commit("B", b, ["E"])
         x = b.copy()
         x["f"] = ("100644", b"X first\nkeep 1\nkeep 2\nbase last\n")
-        old = x.pop("a/space caf\u00e9")
-        x["a/renamed caf\u00e9"] = (old[0], old[1].replace(b"line 10", b"edit 10"))
+        old = x.pop("a/space caf\u00e9")  # codespell:ignore caf
+        x["a/renamed caf\u00e9"] = (old[0], old[1].replace(b"line 10", b"edit 10"))  # codespell:ignore caf
         for i in range(500):
             x[f"{('a', 'b', 'excluded')[i % 3]}/added-{i:04}"] = (
                 "100755" if i == 0 else "100644", f"new distinct file {i:04}\n".encode())
@@ -785,7 +785,7 @@ def ordinary_case(r, case):
     if case == "F-file-show":
         required = {f.maps["B"]["f"][2]}
     if case == "F-similarity":
-        required = {f.maps["B"]["a/space caf\u00e9"][2], f.maps["X"]["a/renamed caf\u00e9"][2]}
+        required = {f.maps["B"]["a/space caf\u00e9"][2], f.maps["X"]["a/renamed caf\u00e9"][2]}  # codespell:ignore caf
     if case in ("F-merge-clean", "F-merge-conflict", "F-rebase"):
         required |= file_ids(f, "B") | file_ids(f, "Y" if case != "F-merge-conflict" else "Z")
     if merge:

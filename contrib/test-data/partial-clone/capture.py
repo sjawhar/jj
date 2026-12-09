@@ -117,8 +117,8 @@ def main():
         run(None, source, "commit", "--allow-empty", "-m", "E")
         run(None, source, "checkout", "-b", "X")
         (source / "space name").write_bytes(b"first\nsecond\nthird\n")
-        (source / "caf\u00e9").mkdir()
-        (source / "caf\u00e9" / "f").write_bytes(b"nested\n")
+        (source / "caf\u00e9").mkdir()  # codespell:ignore caf
+        (source / "caf\u00e9" / "f").write_bytes(b"nested\n")  # codespell:ignore caf
         run(None, source, "add", ".")
         run(None, source, "commit", "-m", "X")
         blob = run(None, source, "rev-parse", "X:space name").decode()
