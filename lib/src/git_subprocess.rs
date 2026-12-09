@@ -15,6 +15,7 @@
 use std::io;
 use std::io::BufReader;
 use std::io::Read;
+use std::io::Write as _;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::path::PathBuf;
@@ -156,6 +157,46 @@ impl GitSubprocessContext {
                 }
             }
         })
+    }
+
+    /// Retrieves objects without updating refs or applying configured refmaps.
+    /// Trees and blobs are sent separately by the caller, trees first.
+    pub(crate) fn fetch_objects(
+        &self,
+        remote: &BStr,
+        ids: &[gix::ObjectId],
+    ) -> Result<Output, GitSubprocessError> {
+        let mut command = self.create_command();
+        let remote = gix::path::try_from_byte_slice(remote).map_err(|err| {
+            GitSubprocessError::External(format!("Non-UTF-8 promisor remote name: {err}"))
+        })?;
+        command
+            .args(["-c", "fetch.negotiationAlgorithm=noop", "fetch"])
+            .arg(remote)
+            .args([
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--recurse-submodules=no",
+                "--filter=blob:none",
+                "--refmap=",
+                "--stdin",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        wait_with_object_ids(self.spawn_cmd(command)?, ids)
+    }
+
+    /// Asks Git's local promisor machinery about one missing content-derived
+    /// ID. Transport refusal prevents Git's lazy fetch from changing refs.
+    pub(crate) fn classify_object(&self, id: gix::ObjectId) -> Result<Output, GitSubprocessError> {
+        let mut command = self.create_command();
+        command
+            .args(["cat-file", "--batch-check"])
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .env("GIT_NO_LAZY_FETCH", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        wait_with_object_ids(self.spawn_cmd(command)?, &[id])
     }
 
     /// Perform a git fetch
@@ -335,6 +376,47 @@ impl GitSubprocessContext {
 
         parse_git_worktree_output(output)
     }
+}
+
+/// The only classifications established by cat-file's stdout and exit status.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CatFileClassification {
+    Missing,
+    Present,
+    Unresolved,
+}
+
+pub(crate) fn parse_cat_file_classification(
+    output: &Output,
+    id: gix::ObjectId,
+    kind: gix::objs::Kind,
+) -> Result<CatFileClassification, GitSubprocessError> {
+    if output.status.code() == Some(128) && output.stdout.is_empty() {
+        return Ok(CatFileClassification::Unresolved);
+    }
+    if output.status.success() {
+        if output.stdout == format!("{id} missing\n").as_bytes() {
+            return Ok(CatFileClassification::Missing);
+        }
+        let prefix = format!("{id} {kind} ");
+        if let Some(size) = output.stdout.strip_prefix(prefix.as_bytes())
+            && let Some(size) = size.strip_suffix(b"\n")
+            && size.iter().all(u8::is_ascii_digit)
+            && size
+                .to_str()
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_some()
+        {
+            return Ok(CatFileClassification::Present);
+        }
+    }
+    Err(GitSubprocessError::External(format!(
+        "Invalid cat-file classification for {id} ({kind}): {}; stdout: {:?}; stderr: {}",
+        output.status,
+        BStr::new(&output.stdout),
+        BStr::new(&output.stderr),
+    )))
 }
 
 /// Generate a GitSubprocessError::ExternalGitError if the stderr output was not
@@ -780,6 +862,38 @@ fn wait_with_output(child: Child) -> Result<Output, GitSubprocessError> {
     child.wait_with_output().map_err(GitSubprocessError::Wait)
 }
 
+/// Writes stdin while `wait_with_output()` collects the child's output.
+///
+/// An early rejection's BrokenPipe never replaces the child's failure status and
+/// stderr.
+fn wait_with_object_ids(
+    mut child: Child,
+    ids: &[gix::ObjectId],
+) -> Result<Output, GitSubprocessError> {
+    thread::scope(|scope| {
+        let mut stdin = io::BufWriter::new(child.stdin.take().expect("stdin should be piped"));
+        let writer = scope.spawn(move || -> io::Result<()> {
+            for id in ids {
+                writeln!(stdin, "{id}")?;
+            }
+            stdin.flush()
+        });
+        let output = wait_with_output(child);
+        let written = writer.join().expect("stdin writer should not panic");
+        let output = output?;
+        if let Err(error) = written
+            && output.status.success()
+        {
+            return Err(GitSubprocessError::External(format!(
+                "Failed to write object IDs: {error}; {}; stderr: {}",
+                output.status,
+                BStr::new(&output.stderr),
+            )));
+        }
+        Ok(output)
+    })
+}
+
 /// Like `wait_with_output()`, but also emits sideband data through callback.
 ///
 /// Git remotes can send custom messages on fetch and push, which the `git`
@@ -1090,7 +1204,83 @@ Done";
         use std::os::unix::process::ExitStatusExt as _; // i32
         #[cfg(windows)]
         use std::os::windows::process::ExitStatusExt as _; // u32
-        ExitStatus::from_raw(code.into())
+        #[cfg(unix)]
+        let raw = i32::from(code) << 8;
+        #[cfg(windows)]
+        let raw = u32::from(code);
+        ExitStatus::from_raw(raw)
+    }
+
+    #[test]
+    fn test_parse_cat_file_classification() {
+        // Captured with Git 2.47.3 by contrib/test-data/partial-clone/capture.py.
+        // Exit statuses are retained alongside the stdout samples in samples.json.
+        let absent = gix::ObjectId::from_hex(b"1234567890123456789012345678901234567890").unwrap();
+        let blob = gix::ObjectId::from_hex(b"ff6e6b1a505523bd4c9af36bd9d70d136872b225").unwrap();
+        let tree = gix::ObjectId::from_hex(b"c59c602e85ad94b5a21ab3f3c4d999891f122af8").unwrap();
+        let output = |code, stdout: &[u8]| Output {
+            status: exit_status_from_code(code),
+            stdout: stdout.to_vec(),
+            stderr: b"diagnostic text is not a classification".to_vec(),
+        };
+        for (id, kind, status, stdout, expected) in [
+            (
+                absent,
+                gix::objs::Kind::Blob,
+                0,
+                b"1234567890123456789012345678901234567890 missing\n".as_slice(),
+                CatFileClassification::Missing,
+            ),
+            (
+                blob,
+                gix::objs::Kind::Blob,
+                0,
+                b"ff6e6b1a505523bd4c9af36bd9d70d136872b225 blob 19\n".as_slice(),
+                CatFileClassification::Present,
+            ),
+            (
+                blob,
+                gix::objs::Kind::Blob,
+                128,
+                b"".as_slice(),
+                CatFileClassification::Unresolved,
+            ),
+            (
+                tree,
+                gix::objs::Kind::Tree,
+                128,
+                b"".as_slice(),
+                CatFileClassification::Unresolved,
+            ),
+        ] {
+            assert_eq!(
+                parse_cat_file_classification(&output(status, stdout), id, kind).unwrap(),
+                expected
+            );
+        }
+        for (status, stdout) in [
+            (1, format!("{absent} missing\n")),
+            (128, format!("{absent} missing\n")),
+            (0, String::new()),
+            (0, format!("{absent} missing\nextra\n")),
+            (0, format!("{blob} missing\n")),
+            (0, format!("{absent} tree 19\n")),
+            (0, format!("{absent} blob invalid\n")),
+            (0, format!("{absent} blob 19 extra\n")),
+            (0, format!("{absent} blob 19\n\n")),
+            (0, format!("{absent} missing")),
+            (0, format!("{absent} missing\r\n")),
+        ] {
+            assert!(
+                parse_cat_file_classification(
+                    &output(status, stdout.as_bytes()),
+                    absent,
+                    gix::objs::Kind::Blob,
+                )
+                .is_err(),
+                "accepted {status}: {stdout:?}"
+            );
+        }
     }
 
     #[test]

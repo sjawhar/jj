@@ -28,13 +28,19 @@ use std::ops::Range;
 use itertools::Itertools as _;
 
 use super::NamedTerms;
+use super::parse_named_terms;
 use super::stored_virtual_base_terms;
 use crate::backend::BackendError;
 use crate::backend::BackendResult;
+use crate::backend::FileId;
 use crate::backend::MergedTreeValue;
 use crate::backend::TreeValue;
 use crate::merge::Merge;
+use crate::object_read::ObjectRead;
+use crate::object_read::ObjectReadResults;
+use crate::object_read::ObjectRequest;
 use crate::repo_path::RepoPath;
+use crate::repo_path::RepoPathBuf;
 use crate::store::Store;
 
 /// The most VB and M terms that a merge replaces at one path. A VB names at
@@ -110,6 +116,97 @@ impl Replacements {
 /// The terms that values name, with their labels, where they are VB or M,
 /// each value looked up once.
 pub(crate) type NamedTermsCache = HashMap<TreeValue, Option<NamedTerms>>;
+
+/// Decoded candidates are not accepted cache entries until their ordered terms
+/// have been checked. File preparation never stands in for marker preparation.
+pub(crate) struct PreparedNamedTerms {
+    pub(super) decoded: HashMap<(RepoPathBuf, TreeValue), Option<NamedTerms>>,
+    pub(super) files: ObjectReadResults,
+    pub(super) markers: ObjectReadResults,
+}
+
+/// Prepares candidate files together, then the complete ordered marker lists
+/// that decoding them reveals, before any caller validates one of the markers.
+pub(crate) fn prepare_named_terms<'store, 'value>(
+    store: &'store Store,
+    values: impl IntoIterator<Item = (&'value RepoPath, &'value TreeValue)>,
+) -> impl Future<Output = PreparedNamedTerms> + Send + 'store {
+    // Materialize metadata before constructing the future: carrying the
+    // frontier's borrowing iterator across await prevents Send inference.
+    let values = values
+        .into_iter()
+        .filter_map(|(path, value)| match value {
+            TreeValue::File { id, .. } => Some((path.to_owned(), id.clone(), value.clone())),
+            _ => None,
+        })
+        .unique()
+        .collect_vec();
+    prepare_named_candidates(store, values)
+}
+
+async fn prepare_named_candidates(
+    store: &Store,
+    values: Vec<(RepoPathBuf, FileId, TreeValue)>,
+) -> PreparedNamedTerms {
+    let mut files = store
+        .prefetch_uncached_files(values.iter().map(|(path, id, _)| (path.as_ref(), id)))
+        .await;
+    let mut decoded = Vec::with_capacity(values.len());
+    for (path, id, _) in &values {
+        let read = ObjectRead::file(path, id);
+        if files.check(read).is_err() {
+            decoded.push(None);
+            continue;
+        }
+        let candidate = match store.read_file_content(path, id).await {
+            Ok(content) => parse_named_terms(&content),
+            Err(error) => {
+                files.record(read, Err(error));
+                None
+            }
+        };
+        decoded.push(candidate);
+    }
+    let request = ObjectRequest {
+        required: vec![],
+        markers: values
+            .iter()
+            .zip(&decoded)
+            .filter_map(|((path, _, _), candidate)| {
+                candidate
+                    .as_ref()
+                    .map(|named| ObjectRead::marker(path, &named.terms))
+            })
+            .collect(),
+    };
+    let markers = store.prefetch_objects(&request).await;
+    let decoded = values
+        .into_iter()
+        .zip(decoded)
+        .map(|((path, _, value), candidate)| ((path, value), candidate))
+        .collect();
+    PreparedNamedTerms {
+        decoded,
+        files,
+        markers,
+    }
+}
+
+/// The metadata and recognized terms of one path that needs expansion.
+pub(crate) struct ExpansionInput {
+    pub(crate) path: RepoPathBuf,
+    pub(crate) terms: MergedTreeValue,
+    pub(crate) substitutes: Vec<Substitute>,
+    pub(crate) named: NamedTermsCache,
+}
+
+struct PendingExpansion {
+    path: RepoPathBuf,
+    expansion: Expansion,
+    pending: VecDeque<Slot>,
+    named: NamedTermsCache,
+    at_path: usize,
+}
 
 /// A tree of a merge that comes with the unresolved merge that it resolves,
 /// at one path: the range of its terms among the merge's terms, its own terms
@@ -201,6 +298,86 @@ impl Expansion {
         mut named: NamedTermsCache,
         replacements: &mut Replacements,
     ) -> BackendResult<Self> {
+        let (mut expansion, mut pending) = Self::start(terms, substitutes);
+        let mut at_path = 0;
+        while let Some(slot) = pending.pop_front() {
+            let Some(value) = expansion.term(slot).cloned() else {
+                continue;
+            };
+            let Some(named_terms) =
+                cached_named_terms(store, path, &mut named, &value, None).await?
+            else {
+                continue;
+            };
+            replacements.count(path, &mut at_path)?;
+            pending.extend(expansion.replace(slot, named_terms));
+        }
+        Ok(expansion)
+    }
+
+    /// Expands one newly exposed frontier at every active path before moving
+    /// to the next frontier. Only recovery-enabled callers use this collection.
+    pub(crate) async fn all(
+        store: &Store,
+        inputs: Vec<ExpansionInput>,
+        replacements: &mut Replacements,
+    ) -> BackendResult<Vec<(RepoPathBuf, Self)>> {
+        let mut active = inputs
+            .into_iter()
+            .map(|input| {
+                let (expansion, pending) = Self::start(input.terms, input.substitutes);
+                PendingExpansion {
+                    path: input.path,
+                    expansion,
+                    pending,
+                    named: input.named,
+                    at_path: 0,
+                }
+            })
+            .collect_vec();
+        while active.iter().any(|state| !state.pending.is_empty()) {
+            let prepared = prepare_named_terms(
+                store,
+                active.iter().flat_map(|state| {
+                    state
+                        .pending
+                        .iter()
+                        .filter_map(move |&slot| state.expansion.term(slot))
+                        .filter(move |value| !state.named.contains_key(*value))
+                        .map(move |value| (state.path.as_ref(), value))
+                }),
+            )
+            .await;
+            for state in &mut active {
+                let frontier_len = state.pending.len();
+                for _ in 0..frontier_len {
+                    let slot = state.pending.pop_front().unwrap();
+                    let Some(value) = state.expansion.term(slot).cloned() else {
+                        continue;
+                    };
+                    let Some(named) = cached_named_terms(
+                        store,
+                        &state.path,
+                        &mut state.named,
+                        &value,
+                        Some(&prepared),
+                    )
+                    .await?
+                    else {
+                        continue;
+                    };
+                    replacements.count(&state.path, &mut state.at_path)?;
+                    state.pending.extend(state.expansion.replace(slot, named));
+                }
+            }
+        }
+        Ok(active
+            .into_iter()
+            .map(|state| (state.path, state.expansion))
+            .collect())
+    }
+
+    fn start(terms: MergedTreeValue, substitutes: Vec<Substitute>) -> (Self, VecDeque<Slot>) {
         let mut expansion = Self {
             terms: vec![None; terms.as_slice().len()],
             pairs: BTreeMap::new(),
@@ -234,19 +411,7 @@ impl Expansion {
             let first = Slot::Own(substitute.slots.start);
             pending.extend(expansion.replace(first, substitute.unresolved));
         }
-        let mut at_path = 0;
-        while let Some(slot) = pending.pop_front() {
-            let Some(value) = expansion.term(slot).cloned() else {
-                continue;
-            };
-            let Some(named_terms) = cached_named_terms(store, path, &mut named, &value).await?
-            else {
-                continue;
-            };
-            replacements.count(path, &mut at_path)?;
-            pending.extend(expansion.replace(slot, named_terms));
-        }
-        Ok(expansion)
+        (expansion, pending)
     }
 
     /// The labels of the pairs of terms that `expansions` bring, by the index
@@ -416,6 +581,19 @@ impl Expansion {
     }
 }
 
+/// The simplified sides that can trigger replacement at this path.
+pub(crate) fn replacement_candidates<'a>(
+    terms: &'a MergedTreeValue,
+    candidates: &'a HashSet<TreeValue>,
+) -> impl Iterator<Item = TreeValue> + 'a {
+    terms
+        .simplify()
+        .into_iter()
+        .step_by(2)
+        .flatten()
+        .filter(move |value| candidates.contains(value))
+}
+
 /// Whether a merge replaces the VB and M at `path`, whose terms are `terms`:
 /// whether a side that is one of `candidates` is VB or M once `terms` are
 /// simplified. The terms it looks up go to `named`.
@@ -425,12 +603,12 @@ pub(crate) async fn replaces_at(
     terms: &MergedTreeValue,
     candidates: &HashSet<TreeValue>,
     named: &mut NamedTermsCache,
+    prepared: Option<&PreparedNamedTerms>,
 ) -> BackendResult<bool> {
-    for side in terms.simplify().adds().flatten() {
-        if candidates.contains(side)
-            && cached_named_terms(store, path, named, side)
-                .await?
-                .is_some()
+    for side in replacement_candidates(terms, candidates) {
+        if cached_named_terms(store, path, named, &side, prepared)
+            .await?
+            .is_some()
         {
             return Ok(true);
         }
@@ -445,6 +623,7 @@ async fn cached_named_terms(
     path: &RepoPath,
     named: &mut NamedTermsCache,
     value: &TreeValue,
+    prepared: Option<&PreparedNamedTerms>,
 ) -> BackendResult<Option<NamedTerms>> {
     if !matches!(value, TreeValue::File { .. }) {
         return Ok(None);
@@ -452,7 +631,7 @@ async fn cached_named_terms(
     if let Some(found) = named.get(value) {
         return Ok(found.clone());
     }
-    let found = stored_virtual_base_terms(store, path, value).await?;
+    let found = stored_virtual_base_terms(store, path, value, prepared).await?;
     named.insert(value.clone(), found.clone());
     Ok(found)
 }

@@ -599,9 +599,9 @@ mod git {
                 GitImportError::MissingHeadTarget { .. }
                 | GitImportError::MissingRefAncestor { .. } => Some(
                     "\
-Is this Git repository a partial clone (cloned with the --filter argument)?
-jj currently does not support partial clones. To use jj with this repository, try re-cloning with \
-                     the full repository contents."
+jj does not fetch missing commit objects on demand. If this Git repository has incomplete commit \
+                     history, fetch the missing commits with Git or re-clone with the required \
+                     commit history."
                         .to_string(),
                 ),
                 GitImportError::Backend(_) => None,

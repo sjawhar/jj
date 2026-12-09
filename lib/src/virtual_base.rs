@@ -99,6 +99,9 @@ use crate::hex_util;
 use crate::merge::Merge;
 use crate::merge::SameChange;
 use crate::object_id::ObjectId as _;
+use crate::object_read::ObjectRead;
+use crate::object_read::ObjectReadResults;
+use crate::object_read::ObjectRequest;
 use crate::repo_path::RepoPath;
 use crate::store::Store;
 use crate::tree_merge::MergeOptions;
@@ -108,10 +111,14 @@ mod expand;
 mod snapshot;
 
 pub(crate) use expand::Expansion;
+pub(crate) use expand::ExpansionInput;
 pub(crate) use expand::NamedTermsCache;
+pub(crate) use expand::PreparedNamedTerms;
 pub(crate) use expand::Replacements;
 pub(crate) use expand::Substitute;
 pub(crate) use expand::append_pairs;
+pub(crate) use expand::prepare_named_terms;
+pub(crate) use expand::replacement_candidates;
 pub(crate) use expand::replaces_at;
 pub(crate) use snapshot::rewrite_virtual_base;
 
@@ -182,6 +189,38 @@ pub async fn virtual_merge_base(
         executable,
         copy_id,
     })
+}
+
+/// Prepares the file contents read by virtual-base construction at known paths.
+pub(crate) async fn prefetch_virtual_bases<'a>(
+    store: &Store,
+    inputs: impl IntoIterator<
+        Item = (
+            &'a RepoPath,
+            &'a MergedTreeValue,
+            &'a MergedTreeValue,
+            &'a MergedTreeValue,
+        ),
+    >,
+) -> BackendResult<()> {
+    let mut files = vec![];
+    for (path, base, parent1, parent2) in inputs {
+        let base = base.simplify();
+        if let Some(ids) = text_file_ids(&base) {
+            files.extend(ids.into_iter().flatten().map(|id| (path, id)));
+        }
+        for parent in [parent1, parent2] {
+            files.extend(
+                file_term_ids(parent)
+                    .into_iter()
+                    .flatten()
+                    .map(|id| (path, id)),
+            );
+        }
+    }
+    store
+        .prefetch_file_contents(files.iter().map(|(path, id)| (*path, id)))
+        .await
 }
 
 /// The terms of V that `content` names, if `content` is VB or M as
@@ -268,12 +307,28 @@ pub(crate) async fn stored_virtual_base_terms(
     store: &Store,
     path: &RepoPath,
     value: &TreeValue,
+    prepared: Option<&PreparedNamedTerms>,
 ) -> BackendResult<Option<NamedTerms>> {
     let TreeValue::File { id, .. } = value else {
         return Ok(None);
     };
+    if let Some(prepared) = prepared
+        && let Some(decoded) = prepared.decoded.get(&(path.to_owned(), value.clone()))
+    {
+        prepared.files.check(ObjectRead::file(path, id))?;
+        return match decoded {
+            Some(named)
+                if holds_prepared_terms(store, path, &named.terms, &prepared.markers).await? =>
+            {
+                Ok(Some(named.clone()))
+            }
+            _ => Ok(None),
+        };
+    }
     let content = store.read_file_content(path, id).await?;
     match parse_named_terms(&content) {
+        // A candidate outside the prepared frontier has just exposed its terms.
+        // It must prepare them, not reuse unrelated candidate-file outcomes.
         Some(named) if holds_terms(store, path, &named.terms).await? => Ok(Some(named)),
         _ => Ok(None),
     }
@@ -692,25 +747,59 @@ fn decode_label(encoded: &str) -> Option<String> {
 /// this check. A planted chain of files that each name the one before as a
 /// side is thus refused at its first link; one that names the one before as
 /// bases is bounded where a merge replaces the files (see `MergedTree::merge`).
-async fn holds_terms(
+///
+/// On a recovery-enabled store, prepares this complete marker before reading
+/// its terms. Callers that already prepared several markers together use
+/// [`holds_prepared_terms`].
+pub async fn holds_terms(
     store: &Store,
     path: &RepoPath,
     terms: &MergedTreeValue,
 ) -> BackendResult<bool> {
+    let prepared = if store.supports_object_recovery() {
+        let request = ObjectRequest {
+            required: Vec::new(),
+            markers: vec![ObjectRead::marker(path, terms)],
+        };
+        store.prefetch_objects(&request).await
+    } else {
+        ObjectReadResults::default()
+    };
+    holds_prepared_terms(store, path, terms, &prepared).await
+}
+
+/// Like [`holds_terms`], using preparation outcomes that the caller already
+/// obtained for `terms`.
+pub async fn holds_prepared_terms(
+    store: &Store,
+    path: &RepoPath,
+    terms: &MergedTreeValue,
+    prepared: &ObjectReadResults,
+) -> BackendResult<bool> {
     for (index, term) in terms.iter().enumerate() {
-        let read = match term {
-            None => continue,
-            Some(TreeValue::File { id, .. }) => match store.read_file_content(path, id).await {
-                Ok(content)
-                    if index.is_multiple_of(2) && virtual_base_terms(&content).is_some() =>
-                {
-                    return Ok(false);
-                }
-                result => result.map(drop),
+        let Some(term) = term else {
+            continue;
+        };
+        let check = if let Some(read) = ObjectRead::from_tree_value(path, term) {
+            prepared.check(read)
+        } else {
+            Ok(())
+        };
+        let read = match check {
+            Err(err) => Err(err),
+            Ok(()) => match term {
+                TreeValue::File { id, .. } => match store.read_file_content(path, id).await {
+                    Ok(content)
+                        if index.is_multiple_of(2) && virtual_base_terms(&content).is_some() =>
+                    {
+                        return Ok(false);
+                    }
+                    result => result.map(drop),
+                },
+                TreeValue::Symlink(id) => store.read_symlink(path, id).await.map(drop),
+                TreeValue::Tree(id) => store.backend().read_tree(path, id).await.map(drop),
+                TreeValue::GitSubmodule(_) => Ok(()),
             },
-            Some(TreeValue::Symlink(id)) => store.read_symlink(path, id).await.map(drop),
-            Some(TreeValue::Tree(id)) => store.backend().read_tree(path, id).await.map(drop),
-            Some(TreeValue::GitSubmodule(_)) => Ok(()),
         };
         match read {
             Ok(()) => {}
@@ -730,15 +819,29 @@ async fn text_file_contents(
     path: &RepoPath,
     base: &MergedTreeValue,
 ) -> BackendResult<Option<Merge<BString>>> {
-    let Some(file_ids) = base.to_file_merge() else {
+    let Some(file_ids) = text_file_ids(base) else {
         return Ok(None);
     };
-    if file_ids.adds().any(Option::is_none) {
-        return Ok(None);
-    }
     let contents = file_contents(store, path, &file_ids).await?;
     let is_text = contents.iter().all(|content| !is_binary_content(content));
     Ok(is_text.then_some(contents))
+}
+
+/// The metadata-only text-file eligibility used by construction and preparation.
+fn text_file_ids(base: &MergedTreeValue) -> Option<Merge<Option<FileId>>> {
+    let ids = base.to_file_merge()?;
+    if ids.adds().any(Option::is_none) {
+        None
+    } else {
+        Some(ids)
+    }
+}
+
+fn file_term_ids(value: &MergedTreeValue) -> Merge<Option<FileId>> {
+    value.map(|term| match term {
+        Some(TreeValue::File { id, .. }) => Some(id.clone()),
+        _ => None,
+    })
 }
 
 /// The contents of the file terms of `value`, and an empty content for each
@@ -748,10 +851,7 @@ async fn file_term_contents(
     path: &RepoPath,
     value: &MergedTreeValue,
 ) -> BackendResult<Merge<BString>> {
-    let file_ids = value.map(|term| match term {
-        Some(TreeValue::File { id, .. }) => Some(id.clone()),
-        _ => None,
-    });
+    let file_ids = file_term_ids(value);
     file_contents(store, path, &file_ids).await
 }
 

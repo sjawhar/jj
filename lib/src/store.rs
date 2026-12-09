@@ -26,6 +26,7 @@ use clru::CLruCache;
 use clru::WeightScale;
 use futures::AsyncRead;
 use futures::AsyncReadExt as _;
+use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use pollster::FutureExt as _;
 
@@ -43,6 +44,9 @@ use crate::backend::TreeId;
 use crate::commit::Commit;
 use crate::merge::Merge;
 use crate::merged_tree::MergedTree;
+use crate::object_read::ObjectRead;
+use crate::object_read::ObjectReadResults;
+use crate::object_read::ObjectRequest;
 use crate::repo_path::RepoPath;
 use crate::repo_path::RepoPathBuf;
 use crate::signing::Signer;
@@ -175,6 +179,53 @@ impl Store {
         self.backend.concurrency()
     }
 
+    /// Whether known reads should be collected before content readers run.
+    pub fn supports_object_recovery(&self) -> bool {
+        self.backend.supports_object_recovery()
+    }
+
+    /// Prepares this request and returns its request-local ordered outcomes.
+    pub async fn prefetch_objects(&self, request: &ObjectRequest<'_>) -> ObjectReadResults {
+        self.backend.prefetch_objects(request).await
+    }
+
+    fn uncached_file_request<'a>(
+        &self,
+        files: impl IntoIterator<Item = (&'a RepoPath, &'a FileId)>,
+    ) -> ObjectRequest<'a> {
+        ObjectRequest {
+            required: files
+                .into_iter()
+                .filter(|&(path, id)| !self.has_file_content(path, id))
+                .map(|(path, id)| ObjectRead::file(path, id))
+                .collect(),
+            markers: vec![],
+        }
+    }
+
+    /// Prepares file contents that are not already in the store's content cache.
+    pub(crate) fn prefetch_uncached_files<'a>(
+        &'a self,
+        files: impl IntoIterator<Item = (&'a RepoPath, &'a FileId)>,
+    ) -> BoxFuture<'a, ObjectReadResults> {
+        let request = self.uncached_file_request(files);
+        Box::pin(async move { self.prefetch_objects(&request).await })
+    }
+
+    /// Prepares file contents that are not already in the store's content cache
+    /// and reports any preparation failure in request order.
+    pub(crate) fn prefetch_file_contents<'a>(
+        &'a self,
+        files: impl IntoIterator<Item = (&'a RepoPath, &'a FileId)>,
+    ) -> BoxFuture<'a, BackendResult<()>> {
+        let request = self.uncached_file_request(files);
+        Box::pin(async move {
+            self.prefetch_objects(&request)
+                .await
+                .check_required(&request)
+        })
+    }
+
     pub fn empty_merged_tree(self: &Arc<Self>) -> MergedTree {
         let empty_tree_id = self.backend.empty_tree_id().clone();
         MergedTree::resolved(self.clone(), empty_tree_id)
@@ -278,6 +329,15 @@ impl Store {
         id: &FileId,
     ) -> BackendResult<Pin<Box<dyn AsyncRead + Send>>> {
         self.backend.read_file(path, id).await
+    }
+
+    /// Whether the existing content cache can satisfy this read without I/O.
+    fn has_file_content(&self, path: &RepoPath, id: &FileId) -> bool {
+        self.file_content_cache
+            .lock()
+            .unwrap()
+            .peek(&(path.to_owned(), id.clone()))
+            .is_some()
     }
 
     /// Reads the content of the file `id` at `path` whole.

@@ -336,22 +336,53 @@ async fn with_virtual_bases(
         Merge::from_removes_adds(absent, value.adds().cloned())
     };
     let mut bases = vec![];
-    for (path, value) in tree.conflicts() {
-        let value = value?;
-        if value.to_file_merge().is_none() {
-            continue;
+    if tree.store().supports_object_recovery() {
+        let mut inputs = vec![];
+        for (path, value) in tree.conflicts() {
+            let value = value?;
+            if value.to_file_merge().is_none() {
+                continue;
+            }
+            let (value1, value2) = try_join!(side1.path_value(&path), side2.path_value(&path))?;
+            inputs.push((path, value, sides(value1), sides(value2)));
         }
-        let (value1, value2) = try_join!(side1.path_value(&path), side2.path_value(&path))?;
-        let base = virtual_base::virtual_merge_base(
+        virtual_base::prefetch_virtual_bases(
             tree.store(),
-            &path,
-            &value,
-            tree.labels(),
-            &sides(value1),
-            &sides(value2),
+            inputs
+                .iter()
+                .map(|(path, base, side1, side2)| (path.as_ref(), base, side1, side2)),
         )
         .await?;
-        bases.push((path, base));
+        for (path, value, side1_value, side2_value) in inputs {
+            let base = virtual_base::virtual_merge_base(
+                tree.store(),
+                &path,
+                &value,
+                tree.labels(),
+                &side1_value,
+                &side2_value,
+            )
+            .await?;
+            bases.push((path, base));
+        }
+    } else {
+        for (path, value) in tree.conflicts() {
+            let value = value?;
+            if value.to_file_merge().is_none() {
+                continue;
+            }
+            let (value1, value2) = try_join!(side1.path_value(&path), side2.path_value(&path))?;
+            let base = virtual_base::virtual_merge_base(
+                tree.store(),
+                &path,
+                &value,
+                tree.labels(),
+                &sides(value1),
+                &sides(value2),
+            )
+            .await?;
+            bases.push((path, base));
+        }
     }
     if bases.is_empty() {
         return Ok((tree, vec![]));

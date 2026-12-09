@@ -255,8 +255,7 @@ fn test_fold_carries_its_steps() -> TestResult<()> {
     }
     let written = steps_writing_trees() - before;
     // Read from a run of these seeds. A step is written where a path of the
-    // merge holds a directory in one commit and a file in another, where a
-    // merge base's conflict is replaced by the terms it stands for, or where
+    // merge holds a directory in one commit and a file in another, or where
     // the merge's own terms would lose a pair.
     let bound = WRITTEN_STEPS;
     assert!(

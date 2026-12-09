@@ -31,6 +31,7 @@ use itertools::Itertools as _;
 
 use crate::backend;
 use crate::backend::BackendResult;
+use crate::backend::CopyId;
 use crate::backend::FileId;
 use crate::backend::MergedTreeVal;
 use crate::backend::MergedTreeValue;
@@ -47,6 +48,7 @@ use crate::repo_path::RepoPath;
 use crate::repo_path::RepoPathBuf;
 use crate::repo_path::RepoPathComponentBuf;
 use crate::settings::UserSettings;
+use crate::store::FileMergeInputs;
 use crate::store::Store;
 use crate::tree::ToTreeMergeExt as _;
 use crate::tree::Tree;
@@ -210,7 +212,7 @@ impl TreeMerger {
             match work_item {
                 TreeMergerWorkOutput::ReadTrees { dir, result } => {
                     let tree = result?;
-                    self.process_tree(dir, tree);
+                    self.process_tree(dir, tree).await?;
                 }
                 TreeMergerWorkOutput::WrittenTrees { dir, result } => {
                     let tree = result?;
@@ -245,7 +247,7 @@ impl TreeMerger {
         unreachable!("There was no work item for writing the root tree");
     }
 
-    fn process_tree(&mut self, dir: RepoPathBuf, tree: Merge<Tree>) {
+    async fn process_tree(&mut self, dir: RepoPathBuf, tree: Merge<Tree>) -> BackendResult<()> {
         // First resolve trivial merges (those that we don't need to load any more data
         // for)
         let same_change = self.store.merge_options().same_change;
@@ -265,7 +267,18 @@ impl TreeMerger {
         if non_trivial.is_empty() {
             let backend_trees = Merge::resolved(backend::Tree::from_sorted_entries(resolved));
             self.enqueue_tree_write(dir, backend_trees);
-            return;
+            return Ok(());
+        }
+        if self.store.supports_object_recovery() {
+            let paths = non_trivial
+                .iter()
+                .map(|(basename, value)| (dir.join(basename), value))
+                .collect_vec();
+            prefetch_file_merges(
+                &self.store,
+                paths.iter().map(|(path, value)| (path.as_ref(), *value)),
+            )
+            .await?;
         }
 
         let mut unmerged_tree = MergedTreeInput::new(resolved.into_iter().collect());
@@ -283,6 +296,7 @@ impl TreeMerger {
         }
 
         self.trees_to_resolve.insert(dir, unmerged_tree);
+        Ok(())
     }
 
     fn enqueue_tree_read(&mut self, dir: RepoPathBuf, value: MergedTreeValue) {
@@ -416,15 +430,50 @@ pub(crate) async fn merge_simplified_file_values(
     try_resolve_file_conflict(store, path, &simplified.map(|value| value.as_ref())).await
 }
 
-/// Resolves file-level conflict by merging content hunks.
-///
-/// The input `conflict` is supposed to be simplified. It shouldn't contain
-/// non-file values that cancel each other.
-async fn try_resolve_file_conflict(
+/// The metadata-only decision used by both preparation and content merging.
+enum FileMerge<'a> {
+    Resolved(Option<TreeValue>),
+    Content {
+        key: FileMergeInputs,
+        executable: bool,
+        copy_id: &'a CopyId,
+    },
+}
+
+/// Prepares only nontrivial, uncached file merges among these known paths.
+pub(crate) async fn prefetch_file_merges<'a>(
+    store: &Store,
+    values: impl IntoIterator<Item = (&'a RepoPath, &'a MergedTreeValue)>,
+) -> BackendResult<()> {
+    let mut inputs = vec![];
+    for (path, values) in values {
+        if values
+            .resolve_trivial(store.merge_options().same_change)
+            .is_some()
+        {
+            continue;
+        }
+        let simplified = values.map(|value| value.as_ref()).simplify();
+        if let FileMerge::Content { key, .. } = file_merge(store, path, &simplified) {
+            inputs.push(key);
+        }
+    }
+    store
+        .prefetch_file_contents(
+            inputs
+                .iter()
+                .flat_map(|(path, ids)| ids.iter().map(move |id| (path.as_ref(), id))),
+        )
+        .await
+}
+
+/// Determines file compatibility, trivial resolution and merge-cache hits
+/// without reading contents. The input terms must already be simplified.
+fn file_merge<'a>(
     store: &Store,
     filename: &RepoPath,
-    conflict: &MergedTreeVal<'_>,
-) -> BackendResult<Option<TreeValue>> {
+    conflict: &MergedTreeVal<'a>,
+) -> FileMerge<'a> {
     let options = store.merge_options();
     // If there are any non-file or any missing parts in the conflict, we can't
     // merge it. We check early so we don't waste time reading file contents if
@@ -438,7 +487,7 @@ async fn try_resolve_file_conflict(
         }) => Ok(id),
         _ => Err(()),
     }) else {
-        return Ok(None);
+        return FileMerge::Resolved(None);
     };
     let Ok(executable_conflict) = conflict.try_map(|term| match term {
         Some(TreeValue::File {
@@ -448,7 +497,7 @@ async fn try_resolve_file_conflict(
         }) => Ok(executable),
         _ => Err(()),
     }) else {
-        return Ok(None);
+        return FileMerge::Resolved(None);
     };
     let Ok(copy_id_conflict) = conflict.try_map(|term| match term {
         Some(TreeValue::File {
@@ -458,22 +507,22 @@ async fn try_resolve_file_conflict(
         }) => Ok(copy_id),
         _ => Err(()),
     }) else {
-        return Ok(None);
+        return FileMerge::Resolved(None);
     };
     // TODO: Whether to respect options.same_change to merge executable and
     // copy_id? Should also update conflicts::resolve_file_executable().
     let Some(&&executable) = executable_conflict.resolve_trivial(SameChange::Accept) else {
         // We're unable to determine whether the result should be executable
-        return Ok(None);
+        return FileMerge::Resolved(None);
     };
     let Some(&copy_id) = copy_id_conflict.resolve_trivial(SameChange::Accept) else {
         // We're unable to determine the file's copy ID
-        return Ok(None);
+        return FileMerge::Resolved(None);
     };
     if let Some(&resolved_file_id) = file_id_conflict.resolve_trivial(options.same_change) {
         // Don't bother reading the file contents if the conflict can be trivially
         // resolved.
-        return Ok(Some(TreeValue::File {
+        return FileMerge::Resolved(Some(TreeValue::File {
             id: resolved_file_id.clone(),
             executable,
             copy_id: copy_id.clone(),
@@ -492,28 +541,53 @@ async fn try_resolve_file_conflict(
     // and a debug build merges each resolved tree again: the store keeps what
     // a merge of the same files at the same path gave.
     let key = (filename.to_owned(), file_id_conflict.cloned());
-    let merged_id = match store.cached_file_merge(&key) {
-        Some(merged_id) => merged_id,
-        None => {
-            let file_ids = file_id_conflict.iter().copied().unique().collect_vec();
-            let reads = file_ids
-                .iter()
-                .map(|&file_id| store.read_file_content(filename, file_id));
-            let read: HashMap<&FileId, Arc<Vec<u8>>> =
-                zip(file_ids.iter().copied(), try_join_all(reads).await?).collect();
-            let contents = file_id_conflict.map(|file_id| read[file_id].as_slice());
-            let merged_id = match files::try_merge(&contents, options) {
-                Some(merged_content) => Some(
-                    store
-                        .write_file(filename, &mut merged_content.as_slice())
-                        .await?,
-                ),
-                None => None,
-            };
-            store.cache_file_merge(key, merged_id.clone());
-            merged_id
+    match store.cached_file_merge(&key) {
+        Some(merged_id) => FileMerge::Resolved(merged_id.map(|id| TreeValue::File {
+            id,
+            executable,
+            copy_id: copy_id.clone(),
+        })),
+        None => FileMerge::Content {
+            key,
+            executable,
+            copy_id,
+        },
+    }
+}
+
+/// Resolves a compatible file conflict by merging its content hunks.
+async fn try_resolve_file_conflict(
+    store: &Store,
+    filename: &RepoPath,
+    conflict: &MergedTreeVal<'_>,
+) -> BackendResult<Option<TreeValue>> {
+    let (key, executable, copy_id) = match file_merge(store, filename, conflict) {
+        FileMerge::Resolved(value) => return Ok(value),
+        FileMerge::Content {
+            key,
+            executable,
+            copy_id,
+        } => (key, executable, copy_id),
+    };
+    let merged_id = {
+        let file_id_conflict = &key.1;
+        let file_ids = file_id_conflict.iter().unique().collect_vec();
+        let reads = file_ids
+            .iter()
+            .map(|&file_id| store.read_file_content(filename, file_id));
+        let read: HashMap<&FileId, Arc<Vec<u8>>> =
+            zip(file_ids.iter().copied(), try_join_all(reads).await?).collect();
+        let contents = file_id_conflict.map(|file_id| read[file_id].as_slice());
+        match files::try_merge(&contents, store.merge_options()) {
+            Some(merged_content) => Some(
+                store
+                    .write_file(filename, &mut merged_content.as_slice())
+                    .await?,
+            ),
+            None => None,
         }
     };
+    store.cache_file_merge(key, merged_id.clone());
     Ok(merged_id.map(|id| TreeValue::File {
         id,
         executable,

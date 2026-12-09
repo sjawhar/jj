@@ -39,6 +39,7 @@ pub mod hex_util;
 pub mod matchers;
 pub mod merge;
 pub mod object_id;
+pub mod object_read;
 pub mod op_store;
 pub mod ref_name;
 pub mod repo_path;
