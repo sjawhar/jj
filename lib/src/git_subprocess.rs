@@ -862,44 +862,25 @@ fn wait_with_output(child: Child) -> Result<Output, GitSubprocessError> {
     child.wait_with_output().map_err(GitSubprocessError::Wait)
 }
 
-/// Writes stdin while draining both output pipes. Wait is attempted even if a
-/// pipe fails. In particular, an early rejection's BrokenPipe never replaces
-/// the child's failure status and stderr.
+/// Writes stdin while `wait_with_output()` collects the child's output.
+///
+/// An early rejection's BrokenPipe never replaces the child's failure status and
+/// stderr.
 fn wait_with_object_ids(
     mut child: Child,
     ids: &[gix::ObjectId],
 ) -> Result<Output, GitSubprocessError> {
     thread::scope(|scope| {
         let mut stdin = io::BufWriter::new(child.stdin.take().expect("stdin should be piped"));
-        let mut stdout = child.stdout.take().expect("stdout should be piped");
-        let mut stderr = child.stderr.take().expect("stderr should be piped");
         let writer = scope.spawn(move || -> io::Result<()> {
             for id in ids {
                 writeln!(stdin, "{id}")?;
             }
             stdin.flush()
         });
-        let stdout_reader = scope.spawn(move || {
-            let mut bytes = Vec::new();
-            stdout.read_to_end(&mut bytes).map(|_| bytes)
-        });
-        let stderr_reader = scope.spawn(move || {
-            let mut bytes = Vec::new();
-            stderr.read_to_end(&mut bytes).map(|_| bytes)
-        });
-        let status = child.wait();
+        let output = wait_with_output(child);
         let written = writer.join().expect("stdin writer should not panic");
-        let stdout = stdout_reader
-            .join()
-            .expect("stdout reader should not panic");
-        let stderr = stderr_reader
-            .join()
-            .expect("stderr reader should not panic");
-        let output = Output {
-            status: status.map_err(GitSubprocessError::Wait)?,
-            stdout: stdout.map_err(GitSubprocessError::Wait)?,
-            stderr: stderr.map_err(GitSubprocessError::Wait)?,
-        };
+        let output = output?;
         if let Err(error) = written
             && output.status.success()
         {
