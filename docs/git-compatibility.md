@@ -75,6 +75,11 @@ a comparison with Git, including how workflows are different, see the
   named object as not found, jj can read the file as ordinary file contents. If
   a required recovery fails, the error retains the object's ID and type plus any
   Git errors.
+
+  Like Git, jj reads the `remote.<name>.promisor` values only when a read needs
+  a recovery. If such a value is not a boolean, commands whose objects are
+  present still work, and a recovery fails with the configuration error and the
+  object's ID and type.
 * **Shallow clones: Kind of.** Shallow commits all have the virtual root commit
   as their parent. However, deepening or fully unshallowing a repository is
   currently not yet supported and will cause issues.

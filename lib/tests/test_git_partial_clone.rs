@@ -31,6 +31,7 @@ use std::sync::Barrier;
 
 use futures::AsyncReadExt as _;
 use futures::executor::block_on_stream;
+use itertools::Itertools as _;
 use jj_lib::backend::Backend;
 use jj_lib::backend::BackendError;
 use jj_lib::backend::CommitId;
@@ -241,6 +242,11 @@ fn read_bytes(backend: &dyn Backend, id: &FileId) -> TestResult<Vec<u8>> {
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes).block_on()?;
     Ok(bytes)
+}
+
+/// Returns the message of `error` and of each of its sources, one per line.
+fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    std::iter::successors(Some(error), |error| error.source()).join("\n")
 }
 
 fn file_value(id: &FileId) -> TreeValue {
@@ -1175,9 +1181,102 @@ fn test_partial_clone_invalid_promisor_value_keeps_full_clone_readable() -> Test
     // full clone, `git log` still exits 0, and only a fetch reports the bad
     // boolean. The released jj opens this repository too.
     git_ok(&full.root, &["config", "remote.origin.promisor", "maybe"]);
-    git_ok(&full.root, &["log", "-1", "--format=%H", "refs/remotes/origin/X"]);
+    git_ok(
+        &full.root,
+        &["log", "-1", "--format=%H", "refs/remotes/origin/X"],
+    );
     let loaded = GitBackend::load(&full.settings, &full.workspace.repo_path().join("store"))?;
     assert_eq!(read_bytes(&loaded, &source.f)?, FILE_BYTES);
+    Ok(())
+}
+
+#[test]
+fn test_partial_clone_invalid_promisor_value_fails_on_recovery_only() -> TestResult {
+    let source = Source::new();
+    let cold = source.cold("blob:none", "invalid-promisor-recovery")?;
+    cold.missing(&source.f);
+    // In a partial clone too, Git reads this value only when it needs a
+    // promisor: `git log` still exits 0, and only a lazy read of a missing
+    // blob reports the bad boolean.
+    git_ok(&cold.root, &["config", "remote.origin.promisor", "maybe"]);
+    git_ok(
+        &cold.root,
+        &["log", "-1", "--format=%H", "refs/remotes/origin/X"],
+    );
+    // A backend reads the configuration when it opens. Open a new one, so
+    // that it reads the invalid value.
+    let loaded = GitBackend::load(&cold.settings, &cold.workspace.repo_path().join("store"))?;
+    assert!(loaded.supports_object_recovery());
+
+    // Reads of present objects, and preparations that are empty or that the
+    // repository already satisfies, need no recovery.
+    let warm = backend(&source.test_repo.repo);
+    assert_eq!(
+        loaded.read_tree(repo_path(""), &source.b_tree).block_on()?,
+        warm.read_tree(repo_path(""), &source.b_tree).block_on()?
+    );
+    let local = loaded
+        .write_file(repo_path("local"), &mut b"local blob\n".as_slice())
+        .block_on()?;
+    assert_eq!(read_bytes(&loaded, &local)?, b"local blob\n");
+    let empty = ObjectRequest::default();
+    loaded
+        .prefetch_objects(&empty)
+        .block_on()
+        .check_required(&empty)?;
+    let present = ObjectRequest {
+        required: vec![
+            ObjectRead {
+                path: repo_path(""),
+                id: ObjectIdRef::Tree(&source.b_tree),
+            },
+            request_file(&local),
+        ],
+        markers: Vec::new(),
+    };
+    loaded
+        .prefetch_objects(&present)
+        .block_on()
+        .check_required(&present)?;
+
+    // A recovery reads the declarations. It fails with the configuration
+    // error and the blob's ID and type, and starts no fetch. The promised blob
+    // never reads as absent.
+    let missing = ObjectRequest {
+        required: vec![request_file(&source.f)],
+        markers: Vec::new(),
+    };
+    let prepared = loaded.prefetch_objects(&missing).block_on();
+    let check_error = prepared.check(request_file(&source.f)).unwrap_err();
+    let Err(read_error) = loaded.read_file(repo_path("f"), &source.f).block_on() else {
+        panic!("a promised blob was read with an invalid promisor value");
+    };
+    let size_error = loaded
+        .file_size(repo_path("f"), &source.f)
+        .block_on()
+        .unwrap_err();
+    for error in [check_error, read_error, size_error] {
+        let chain = error_chain(&error);
+        assert!(
+            matches!(error, BackendError::ReadObject { .. }),
+            "the invalid value became another error: {chain}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains(&source.f.hex()) && message.contains("file"),
+            "lost the object ID or type: {chain}"
+        );
+        assert!(
+            chain.contains("remote.origin.promisor") && chain.contains("maybe"),
+            "lost the configuration error: {chain}"
+        );
+    }
+    assert_eq!(
+        cold.fetches(),
+        0,
+        "an invalid promisor value started a fetch"
+    );
+    cold.missing(&source.f);
     Ok(())
 }
 

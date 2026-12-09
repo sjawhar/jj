@@ -47,8 +47,8 @@ CASES = (
     "F-new", "F-edit", "F-merge-clean", "F-merge-conflict", "F-rebase",
     "F-similarity", "F-file-show", "F-update-stale", "F-tree-cold",
     "B-checkout", "B-fold", "B-tree-merger", "B-fold-virtual-paths",
-    "B-rewrite-virtual-paths", "B-rule-overrides-virtual-paths", "G-declarations", "G-fallback",
-    "G-shared", "G-isolation", "E-no-progress", "E-unreachable",
+    "B-rewrite-virtual-paths", "B-rule-overrides-virtual-paths", "G-declarations",
+    "G-invalid-promisor", "G-fallback", "G-shared", "G-isolation", "E-no-progress", "E-unreachable",
     "E-local-missing", "E-corrupt", "E-permission", "F-vb-unpromised",
     "E-vb-promised", "E-vb-promised-no-lazy-fetch", "E-stderr", "S-sparse",
 )
@@ -919,6 +919,69 @@ def declarations_case(r):
             require(result.returncode == 0 and result.stdout == f.contents[oid], name + " cold read failed")
 
 
+def invalid_promisor_case(r):
+    """An invalid remote.NAME.promisor value fails only a recovery, as in Git.
+
+    Git reads the value as a boolean only when it needs its promisor remotes:
+    git log exits 0 in a full and in a partial clone, and a lazy read of a
+    missing blob fails, naming the key and the value. A jj that reads the
+    declarations when it opens a repository fails the full clone's jj log. A jj
+    that drops the invalid declaration reads the blob through the clone's
+    filter declaration, or fails with a missing-object error.
+    """
+    f = Fixture(r)
+    oid = f.maps["B"]["f"][2]
+    full = clone(r, f, "full", partial=False)
+    partial = clone(r, f, "partial")
+    r.inventory(partial, "before", {oid})
+    for path in (full, partial):
+        r.g(path, "config", "remote.origin.promisor", "maybe")
+        config = parse_config(r.g(path, "config", "--null", "--list").stdout)
+        write_json(r.output / (path.name + ".effective-config.json"), config)
+    # Git's own behavior is the oracle. The lazy read runs in a copy, so that a
+    # Git that recovered the blob anyway could not warm the jj clone.
+    control = r.output / "partial-git-control"
+    shutil.copytree(partial, control, symlinks=True)
+    oracle = r.g(control, "cat-file", "-p", oid, ok=False)
+    require(oracle.returncode != 0 and b"remote.origin.promisor" in oracle.stderr
+            and b"maybe" in oracle.stderr,
+            "Git's lazy read did not fail with the invalid promisor value")
+    log = ("log", "--no-graph", "-r", "::remote_bookmarks()", "-T", 'commit_id ++ " " ++ description')
+    outputs = []
+    for path in (full, partial):
+        commits = r.g(path, "log", "--format=%H", "--remotes=origin").stdout.split()
+        result, accounting, _ = r.trace(path, path.name + "-log", *log, ok=False)
+        require(result.returncode == 0,
+                f"{path.name}: jj log exited {result.returncode} with an invalid promisor value")
+        require(accounting["retrieval_count"] == 0, f"{path.name}: jj log started a recovery")
+        require(commits and all(commit in result.stdout for commit in commits),
+                f"{path.name}: jj log omitted commits that git log printed")
+        outputs.append(result.stdout)
+    require(outputs[0] == outputs[1], "jj log output differs between the full and partial clones")
+    result, accounting, _ = r.trace(full, "full-file-show", "file", "show", "-r", "B@origin", "f",
+                                    ok=False)
+    require(result.returncode == 0 and result.stdout == f.contents[oid],
+            "full clone did not read a present blob with an invalid promisor value")
+    require(accounting["retrieval_count"] == 0, "full-clone read of a present blob started a recovery")
+    before = refs_and_fetch_head(r, partial)
+    result, accounting, records = r.trace(partial, "driven", "file", "show", "-r", "B@origin", "f",
+                                          ok=False)
+    assert_context(result, {oid})
+    require(b"remote.origin.promisor" in result.stderr and b"maybe" in result.stderr,
+            "recovery failure lost the configuration error")
+    require(b"not found" not in result.stderr.lower(),
+            "invalid promisor value became a missing-object error")
+    require(accounting["retrieval_count"] == 0
+            and not any(record["retrieval"] or record["classification"] for record in records),
+            "invalid promisor value started a Git retrieval or classification")
+    require(refs_and_fetch_head(r, partial) == before,
+            "failed recovery changed refs/FETCH_HEAD/submodule config")
+    # Restore the clone's own value for the inventory, which fetches nothing
+    # and so must not depend on how Git reads the invalid value.
+    r.g(partial, "config", "remote.origin.promisor", "true")
+    r.inventory(partial, "after", {oid})
+
+
 def transport_case(r, case):
     f = Fixture(r)
     path = clone(r, f, "partial")
@@ -1274,6 +1337,8 @@ def main():
             r = Run(str(Path(jj).resolve()), str(Path(git).resolve()), output / case)
             if case == "G-declarations":
                 declarations_case(r)
+            elif case == "G-invalid-promisor":
+                invalid_promisor_case(r)
             elif case in ("G-shared", "G-fallback"):
                 transport_case(r, case)
             elif case == "G-isolation":

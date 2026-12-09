@@ -28,7 +28,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   configured `git` (`git.executable-path`) and the repository's promisor remotes.
   Checkout and merge operations fetch known missing inputs in batches. Missing
   commits are not recovered on demand. `jj git clone` and `jj git fetch` still
-  have no `--filter` option.
+  have no `--filter` option. As in Git, a `remote.<name>.promisor` value that is
+  not a boolean fails only the reads that need a recovery.
 
 ### Fixed bugs
 

@@ -46,7 +46,6 @@ use futures::stream::BoxStream;
 use gix::bstr::BStr;
 use gix::bstr::BString;
 use gix::bstr::ByteSlice as _;
-use gix::error::ErrorExt as _;
 use gix::objs::CommitRefIter;
 use gix::objs::Exists as _;
 use gix::objs::Write as _;
@@ -219,7 +218,12 @@ pub struct GitBackend {
     extra_metadata_store: TableStore,
     cached_extra_metadata: Mutex<Option<Arc<ReadonlyTable>>>,
     git_executable: PathBuf,
-    promisor_remotes: Vec<BString>,
+    /// Whether the configuration declares a promisor remote.
+    ///
+    /// Opening the backend reads no declared value as a boolean: as Git does, a
+    /// recovery reads the declarations when it needs them
+    /// (`promisor_remotes()`).
+    declares_promisor: bool,
     // Recovery never takes `repo`. Callers must release `repo` before taking
     // this lock or waiting for Git; conflict writes prepare their input first.
     recovery: Mutex<()>,
@@ -243,6 +247,37 @@ enum RecoveryState {
 #[error("Object recovery did not provide the requested object\n{0}")]
 struct RecoveryDiagnostics(String);
 
+/// A promisor declaration that Git reports once it needs its promisor remotes.
+#[derive(Debug, Error)]
+enum PromisorConfigError {
+    #[error("Bad boolean config value '{value}' for 'remote.{remote}.promisor'")]
+    InvalidBoolean {
+        remote: BString,
+        value: BString,
+        source: gix::Error,
+    },
+    #[error("Failed to parse the configuration of remote {remote}")]
+    Parse {
+        remote: BString,
+        source: gix::config::parse::Error,
+    },
+}
+
+/// Fails each missing candidate with the configuration error.
+///
+/// Each failure keeps its own object context, and none reads as absent.
+fn fail_missing(candidates: &mut [RecoveryCandidate<'_>], err: PromisorConfigError) {
+    let err = Arc::new(err);
+    for candidate in candidates {
+        if matches!(candidate.state, RecoveryState::Missing) {
+            candidate.state = RecoveryState::Failed(Arc::new(to_read_object_err(
+                err.clone(),
+                candidate.id.object_id(),
+            )));
+        }
+    }
+}
+
 impl GitBackend {
     pub const NAME: &str = "git";
 
@@ -252,12 +287,11 @@ impl GitBackend {
         git_settings: GitSettings,
     ) -> Result<Self, gix::Error> {
         let initial = base_repo.to_thread_local();
-        let promisor_remotes = promisor_remotes(&initial)?;
-        // gix fixes this table at open. Only partial clones need room for packs
-        // fetched later. Reopen before publishing any shared/read handles.
-        let base_repo = if promisor_remotes.is_empty() {
-            base_repo
-        } else {
+        let declares_promisor = declares_promisor_remote(&initial);
+        // gix fixes this table at open. Only a repository that declares a
+        // promisor remote needs room for packs fetched later. Reopen before
+        // publishing any shared/read handles.
+        let base_repo = if declares_promisor {
             gix::ThreadSafeRepository::open_opts(
                 initial.path(),
                 initial
@@ -265,6 +299,8 @@ impl GitBackend {
                     .clone()
                     .object_store_slots(gix::odb::store::init::Slots::Given(32767)),
             )?
+        } else {
+            base_repo
         };
         let repo = base_repo.to_thread_local();
         let root_commit_id = CommitId::from_bytes(repo.object_hash().null_ref().as_bytes());
@@ -283,7 +319,7 @@ impl GitBackend {
             extra_metadata_store,
             cached_extra_metadata: Mutex::new(None),
             git_executable: git_settings.executable_path,
-            promisor_remotes,
+            declares_promisor,
             recovery: Mutex::new(()),
             recovery_epoch: AtomicU64::new(0),
             write_change_id_header: git_settings.write_change_id_header,
@@ -639,7 +675,7 @@ impl GitBackend {
     }
 
     fn recover_single(&self, id: ObjectIdRef<'_>) -> BackendResult<()> {
-        if self.promisor_remotes.is_empty() {
+        if !self.declares_promisor {
             return Err(not_found_err(id.object_id()));
         }
         let request = ObjectRequest {
@@ -696,13 +732,14 @@ impl GitBackend {
     /// Git's blob:none filter can omit it from a combined request.
     fn fetch_candidate_pass(
         &self,
+        remotes: &[BString],
         candidates: &mut [RecoveryCandidate<'_>],
         selected: Option<&HashSet<usize>>,
         diagnostics: &mut Vec<String>,
     ) -> bool {
         let context = self.subprocess_context();
         let mut fetched = false;
-        for remote in &self.promisor_remotes {
+        for remote in remotes {
             for trees in [true, false] {
                 let ids: Vec<_> = candidates
                     .iter()
@@ -773,7 +810,7 @@ impl GitBackend {
     }
 
     fn recover_objects(&self, request: &ObjectRequest<'_>) -> ObjectReadResults {
-        if self.promisor_remotes.is_empty() {
+        if !self.declares_promisor {
             return ObjectReadResults::default();
         }
         let reads = || {
@@ -796,15 +833,29 @@ impl GitBackend {
         let epoch = self.recovery_epoch.load(Ordering::Acquire);
         self.recheck_candidates(&mut candidates);
         let mut diagnostics = Vec::new();
+        let mut remotes = Vec::new();
         if candidates
             .iter()
             .any(|c| matches!(c.state, RecoveryState::Missing))
         {
+            // Like Git, read the promisor declarations only for a recovery
+            // that needs them, so that an invalid value fails this recovery
+            // and no read of a present object.
+            match promisor_remotes(self.read_repo()) {
+                // Valid declarations that register no remote recover nothing.
+                // Each reader's own read reports its object absent, as in a
+                // full clone.
+                Ok(declared) if declared.is_empty() => return ObjectReadResults::default(),
+                Ok(declared) => remotes = declared,
+                Err(err) => fail_missing(&mut candidates, err),
+            }
+        }
+        if !remotes.is_empty() {
             let _recovery = self.recovery.lock().unwrap();
             if self.recovery_epoch.load(Ordering::Acquire) != epoch {
                 self.recheck_candidates(&mut candidates);
             }
-            if self.fetch_candidate_pass(&mut candidates, None, &mut diagnostics) {
+            if self.fetch_candidate_pass(&remotes, &mut candidates, None, &mut diagnostics) {
                 self.recovery_epoch.fetch_add(1, Ordering::Release);
             }
             let still_missing = candidates
@@ -843,7 +894,12 @@ impl GitBackend {
             retry.retain(|&index| matches!(candidates[index].state, RecoveryState::Missing));
             if !retry.is_empty()
                 && retry.len() < still_missing
-                && self.fetch_candidate_pass(&mut candidates, Some(&retry), &mut diagnostics)
+                && self.fetch_candidate_pass(
+                    &remotes,
+                    &mut candidates,
+                    Some(&retry),
+                    &mut diagnostics,
+                )
             {
                 self.recovery_epoch.fetch_add(1, Ordering::Release);
             }
@@ -899,7 +955,7 @@ impl GitBackend {
     /// Makes the recursive tree metadata used by gix walkers available, without
     /// fetching any file or symlink contents.
     pub(crate) fn prepare_tree_metadata(&self, roots: &[TreeId]) -> BackendResult<()> {
-        if self.promisor_remotes.is_empty() {
+        if !self.declares_promisor {
             return Ok(());
         }
         let mut seen = HashSet::from([self.empty_tree_id.clone()]);
@@ -1184,10 +1240,40 @@ pub fn canonicalize_git_repo_path(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// Git registers a remote at the first true promisor or filter declaration;
-/// later false declarations do not unregister it. The extension's remote is
-/// last. Use resolved config so includes and declaration order are retained.
-fn promisor_remotes(repo: &gix::Repository) -> Result<Vec<BString>, gix::Error> {
+/// Whether the configuration declares a promisor remote.
+///
+/// It reads no value: Git reads `remote.<name>.promisor` as a boolean only when
+/// it needs its promisor remotes, so an invalid value does not stop a command
+/// that needs no recovery. It is true whenever `promisor_remotes()` can
+/// register a remote, so both must read the same declarations.
+fn declares_promisor_remote(repo: &gix::Repository) -> bool {
+    let snapshot = repo.config_snapshot();
+    let config = snapshot.plumbing();
+    config.sections().any(|section| {
+        let header = section.header();
+        header.name().eq_ignore_ascii_case(b"remote")
+            && header.subsection_name().is_some()
+            && (section.contains_value_name("promisor")
+                || section.contains_value_name("partialclonefilter"))
+    }) || partial_clone_extension_remote(config).is_some()
+}
+
+/// The remote that `extensions.partialclone` names, which Git counts as a
+/// promisor remote.
+fn partial_clone_extension_remote(config: &gix::config::File) -> Option<BString> {
+    config
+        .string("extensions.partialclone")
+        .filter(|name| !name.is_empty())
+}
+
+/// Returns the promisor remotes in Git's order.
+///
+/// It reads their declarations as Git does once it needs them. Git registers a
+/// remote at the first true promisor or filter declaration; later false
+/// declarations do not unregister it. The extension's remote is last. Use
+/// resolved config so includes and declaration order are retained. A promisor
+/// value that is not a boolean is an error, as in Git.
+fn promisor_remotes(repo: &gix::Repository) -> Result<Vec<BString>, PromisorConfigError> {
     use gix::config::parse::EventRef;
 
     let snapshot = repo.config_snapshot();
@@ -1206,8 +1292,13 @@ fn promisor_remotes(repo: &gix::Repository) -> Result<Vec<BString>, gix::Error> 
             // Body's key/value iterator loses implicit-vs-empty booleans.
             // Inspect this section's syntax with the existing config parser.
             let bytes = section.to_bstring();
-            let events = gix::config::parse::Events::from_bytes(&bytes, None)
-                .map_err(|err| gix::error::validation(err.to_string()).raise_erased())?;
+            let events =
+                gix::config::parse::Events::from_bytes(&bytes, None).map_err(|source| {
+                    PromisorConfigError::Parse {
+                        remote: name.to_owned(),
+                        source,
+                    }
+                })?;
             let mut promisor = false;
             let mut separator = false;
             let mut continued: Vec<u8> = Vec::new();
@@ -1224,9 +1315,21 @@ fn promisor_remotes(repo: &gix::Repository) -> Result<Vec<BString>, gix::Error> 
                     }
                     EventRef::Value(value) | EventRef::ValueDone(value) if promisor => {
                         continued.extend_from_slice(value);
-                        let value = gix::config::value::normalize(&continued);
-                        register |=
-                            !separator || bool::from(gix::config::Boolean::try_from(&*value)?);
+                        if separator {
+                            let value = gix::config::value::normalize(&continued);
+                            let flag =
+                                gix::config::Boolean::try_from(&*value).map_err(|source| {
+                                    PromisorConfigError::InvalidBoolean {
+                                        remote: name.to_owned(),
+                                        value: BString::from(&*value),
+                                        source: source.into(),
+                                    }
+                                })?;
+                            register |= bool::from(flag);
+                        } else {
+                            // A value name without `=` is true.
+                            register = true;
+                        }
                         continued.clear();
                     }
                     _ => {}
@@ -1237,9 +1340,7 @@ fn promisor_remotes(repo: &gix::Repository) -> Result<Vec<BString>, gix::Error> 
             remotes.push(name.to_owned());
         }
     }
-    if let Some(name) = config.string("extensions.partialclone")
-        && !name.is_empty()
-    {
+    if let Some(name) = partial_clone_extension_remote(config) {
         remotes.retain(|remote| remote != &name);
         remotes.push(name);
     }
@@ -1873,7 +1974,7 @@ impl Backend for GitBackend {
     }
 
     fn supports_object_recovery(&self) -> bool {
-        !self.promisor_remotes.is_empty()
+        self.declares_promisor
     }
 
     async fn prefetch_objects(&self, request: &ObjectRequest<'_>) -> ObjectReadResults {
@@ -1956,10 +2057,7 @@ impl Backend for GitBackend {
 
         // Full clones keep their shared tree handle. Recovering reads use the
         // existing per-thread handle so Git never waits under the shared mutex.
-        let locked_repo = self
-            .promisor_remotes
-            .is_empty()
-            .then(|| self.lock_git_repo());
+        let locked_repo = (!self.declares_promisor).then(|| self.lock_git_repo());
         let repo = locked_repo.as_deref().unwrap_or_else(|| self.read_repo());
         let git_tree = self
             .find_object(repo, ObjectIdRef::Tree(id))?
@@ -2116,7 +2214,7 @@ impl Backend for GitBackend {
     ) -> BackendResult<(CommitId, Commit)> {
         assert!(contents.secure_sig.is_none(), "commit.secure_sig was set");
 
-        if !self.promisor_remotes.is_empty() && !contents.root_tree.is_resolved() {
+        if self.declares_promisor && !contents.root_tree.is_resolved() {
             // write_tree_conflict reads the first term while holding `repo`.
             // Prepare that input before taking the shared mutex.
             self.find_object(
