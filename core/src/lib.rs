@@ -56,6 +56,7 @@ pub mod merge_rule;
 pub mod merged_tree;
 pub mod merged_tree_builder;
 pub mod object_id;
+pub mod object_read;
 pub mod op_heads_store;
 pub mod op_store;
 pub mod op_walk;

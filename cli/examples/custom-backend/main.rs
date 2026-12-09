@@ -41,6 +41,8 @@ use jj_lib::backend::Tree;
 use jj_lib::backend::TreeId;
 use jj_lib::default_backend_factories::git_backend_settings;
 use jj_lib::git_backend::GitBackend;
+use jj_lib::object_read::ObjectReadResults;
+use jj_lib::object_read::ObjectRequest;
 use jj_lib::ref_name::WorkspaceName;
 use jj_lib::repo_path::RepoPath;
 use jj_lib::repo_path::RepoPathBuf;
@@ -147,6 +149,14 @@ impl Backend for JitBackend {
 
     fn concurrency(&self) -> usize {
         1
+    }
+
+    fn supports_object_recovery(&self) -> bool {
+        self.inner.supports_object_recovery()
+    }
+
+    async fn prefetch_objects(&self, request: &ObjectRequest<'_>) -> ObjectReadResults {
+        self.inner.prefetch_objects(request).await
     }
 
     async fn read_file(

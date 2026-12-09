@@ -120,6 +120,13 @@ Changes that have not been released yet are described in the
   umask (`0755` or `0644` less the umask's bits) instead of being set to
   exactly `0755` or `0644`.
 
+* Partial clones now recover missing trees, blobs and symlink contents using the
+  configured `git` (`git.executable-path`) and the repository's promisor remotes.
+  Checkout and merge operations fetch known missing inputs in batches. Missing
+  commits are not recovered on demand. `jj git clone` and `jj git fetch` still
+  have no `--filter` option. As in Git, a `remote.<name>.promisor` value that is
+  not a boolean fails only the reads that need a recovery.
+
 ### Fixed bugs
 
 * In colocated workspaces, `--ignore-working-copy` and `--at-op` now prevent

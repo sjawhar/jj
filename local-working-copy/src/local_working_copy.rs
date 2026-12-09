@@ -105,6 +105,9 @@ use jj_core::merged_tree::MergedTree;
 use jj_core::merged_tree::TreeDiffEntry;
 use jj_core::merged_tree_builder::MergedTreeBuilder;
 use jj_core::object_id::ObjectId as _;
+use jj_core::object_read::ObjectRead;
+use jj_core::object_read::ObjectReadResults;
+use jj_core::object_read::ObjectRequest;
 use jj_core::op_store::OperationId;
 use jj_core::ref_name::WorkspaceName;
 use jj_core::ref_name::WorkspaceNameBuf;
@@ -2684,12 +2687,32 @@ impl TreeState {
                 HashMap::new()
             };
 
+        let prepared = if self.store.supports_object_recovery() {
+            let mut diff_after = vec![];
+            let mut diff = old_tree.diff_for_file_system(new_tree, matcher);
+            while let Some(TreeDiffEntry { path, values }) = diff.next().block_on() {
+                diff_after.push((path, values?.after));
+            }
+            let request = ObjectRequest {
+                required: conflicts_to_rematerialize
+                    .iter()
+                    .chain(diff_after.iter().map(|(path, value)| (path, value)))
+                    .flat_map(|(path, value)| checkout_reads(path, value))
+                    .collect(),
+                markers: vec![],
+            };
+            Some(self.store.prefetch_objects(&request).block_on())
+        } else {
+            None
+        };
+
         let output = {
             let (result_sender, result_receiver) = channel();
             let context = CheckoutContext {
                 tree_state: &*self,
                 labels: new_tree.labels(),
                 git_attributes: &git_attributes,
+                prepared: prepared.as_ref(),
                 bytes_in_flight: BytesInFlight::new(self.max_bytes_in_flight),
                 aborted: AtomicBool::new(false),
                 first_error: Mutex::new(None),
@@ -3076,6 +3099,7 @@ struct CheckoutContext<'a> {
     /// The conflict labels of the new tree.
     labels: &'a ConflictLabels,
     git_attributes: &'a GitAttributes,
+    prepared: Option<&'a ObjectReadResults>,
     bytes_in_flight: BytesInFlight,
     aborted: AtomicBool,
     first_error: Mutex<Option<CheckoutError>>,
@@ -3181,6 +3205,16 @@ impl CheckoutContext<'_> {
         } = job;
         let tree_state = self.tree_state;
         let store = &tree_state.store;
+        if let Some(prepared) = self.prepared {
+            for read in checkout_reads(&path, &value) {
+                match prepared.check(read) {
+                    // The materializer handles denied contents without failing
+                    // the checkout, including its existing-file skip behavior.
+                    Ok(()) | Err(BackendError::ReadAccessDenied { .. }) => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
         // Reserve the bytes that the read brings into memory before reading. A
         // backend that cannot tell them reserves the whole bound, so that its
         // files are read one at a time.
@@ -4129,6 +4163,21 @@ fn remove_empty_parent_dirs(working_copy_path: &Path, disk_path: &Path) {
         }
         dir_path.pop();
     }
+}
+
+/// The objects that materializing this value actually reads.
+fn checkout_reads<'a>(
+    path: &'a RepoPath,
+    value: &'a MergedTreeValue,
+) -> impl Iterator<Item = ObjectRead<'a>> {
+    let reads_contents = value.is_resolved() || value.to_file_id_merge().is_some();
+    value.iter().flatten().filter_map(move |term| {
+        if reads_contents && matches!(term, TreeValue::File { .. } | TreeValue::Symlink(_)) {
+            ObjectRead::from_tree_value(path, term)
+        } else {
+            None
+        }
+    })
 }
 
 /// The bytes that reading `value`'s contents from the store brings into

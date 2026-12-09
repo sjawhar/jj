@@ -48,6 +48,7 @@ use gix::refspec::Instruction;
 use itertools::Itertools as _;
 use jj_config::config::ConfigGetError;
 use jj_config::settings::UserSettings;
+use jj_core::backend::Backend as _;
 use jj_core::backend::BackendError;
 use jj_core::backend::ChangeId;
 use jj_core::backend::CommitId;
@@ -2449,7 +2450,19 @@ async fn reset_index(
         } else {
             // If the parent tree is resolved, we can use gix's `index_from_tree` method.
             // This is more efficient than iterating over the tree and adding each entry.
-            git_repo.index_from_tree(&gix::ObjectId::from_bytes_or_panic(tree_id.as_bytes()))?
+            let oid = gix::ObjectId::from_bytes_or_panic(tree_id.as_bytes());
+            match git_repo.index_from_tree(&oid) {
+                Ok(index) => index,
+                Err(err) => {
+                    let backend = get_git_backend(repo.store())?;
+                    if backend.supports_object_recovery() {
+                        backend.prepare_tree_metadata(std::slice::from_ref(tree_id))?;
+                        git_repo.index_from_tree(&oid)?
+                    } else {
+                        return Err(err.into());
+                    }
+                }
+            }
         }
     } else {
         build_index_from_merged_tree(git_repo, &parent_tree).await?

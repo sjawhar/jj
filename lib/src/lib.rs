@@ -73,6 +73,7 @@ pub use jj_core::merge_rule;
 pub use jj_core::merged_tree;
 pub use jj_core::merged_tree_builder;
 pub use jj_core::object_id;
+pub use jj_core::object_read;
 pub use jj_core::op_heads_store;
 pub use jj_core::op_store;
 pub use jj_local_util::lock;
