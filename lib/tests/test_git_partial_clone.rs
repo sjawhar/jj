@@ -39,9 +39,6 @@ use jj_lib::backend::CopyId;
 use jj_lib::backend::FileId;
 use jj_lib::backend::MergedTreeValue;
 use jj_lib::backend::MergedTreeValueExt as _;
-use jj_lib::backend::ObjectIdRef;
-use jj_lib::backend::ObjectRead;
-use jj_lib::backend::ObjectRequest;
 use jj_lib::backend::SymlinkId;
 use jj_lib::backend::TreeId;
 use jj_lib::backend::TreeValue;
@@ -64,6 +61,9 @@ use jj_lib::git_backend::GitBackend;
 use jj_lib::merge::Merge;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::object_id::ObjectId as _;
+use jj_lib::object_read::ObjectIdRef;
+use jj_lib::object_read::ObjectRead;
+use jj_lib::object_read::ObjectRequest;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPathBuf;
@@ -1179,7 +1179,7 @@ fn test_partial_clone_invalid_promisor_value_keeps_full_clone_readable() -> Test
     let full = source.clone_repo(None, "invalid-promisor-value")?;
     // Git reads promisor configuration only when it needs a promisor: in this
     // full clone, `git log` still exits 0, and only a fetch reports the bad
-    // boolean. The released jj opens this repository too.
+    // boolean.
     git_ok(&full.root, &["config", "remote.origin.promisor", "maybe"]);
     git_ok(
         &full.root,
