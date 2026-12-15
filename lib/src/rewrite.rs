@@ -45,6 +45,8 @@ use jj_core::matchers::Matcher;
 use jj_core::matchers::Visit;
 use jj_core::merge::Diff;
 use jj_core::merge::Merge;
+use jj_core::merge_contributions::MemberToken;
+use jj_core::merge_contributions::MergeContributions;
 use jj_core::merged_tree::MergedTree;
 use jj_core::merged_tree_builder::MergedTreeBuilder;
 use jj_core::repo_path::RepoPath;
@@ -60,6 +62,38 @@ use crate::revset::RevsetExpression;
 /// Merges `commits` and tries to resolve any conflicts recursively.
 pub async fn merge_commit_trees(repo: &dyn Repo, commits: &[Commit]) -> BackendResult<MergedTree> {
     jj_core::commit::merge_commit_trees(repo.store(), repo.index(), commits).await
+}
+
+/// Merges `commits`, each with the token of the member it belongs to, as
+/// [`merge_commit_trees`] does, and says what the members contribute at each
+/// of `paths`, as [`crate::merge_contributions`] defines it: for each region of
+/// the merge's conflicts there, which members wrote each byte of each side,
+/// and which deleted text of the region's bases there.
+///
+/// `reference` names other commits of the members, with their tokens, such as
+/// their tips in another merge of the same members, and `bases` the history
+/// that no member contributed, such as the trunk the members are built on;
+/// both only decide the history each commit is measured against. The merge
+/// this returns is the one [`merge_commit_trees`] gives. Where the reading of
+/// the merge does not rebuild what jj merged, this fails with a
+/// [`crate::merge_contributions::ContributionError`] rather than give a
+/// partial answer.
+pub async fn merge_commit_trees_with_contributions(
+    repo: &dyn Repo,
+    commits: &[(Commit, MemberToken)],
+    reference: &[(Commit, MemberToken)],
+    bases: &[Commit],
+    paths: &[RepoPathBuf],
+) -> BackendResult<MergeContributions> {
+    jj_core::commit::merge_commit_trees_with_contributions(
+        repo.store(),
+        repo.index(),
+        commits,
+        reference,
+        bases,
+        paths,
+    )
+    .await
 }
 
 /// Merges `commits` without attempting to resolve file conflicts in the

@@ -40,12 +40,14 @@ use jj_lib::commit::Commit;
 use jj_lib::config::ConfigLayer;
 use jj_lib::config::ConfigSource;
 use jj_lib::merge::Merge;
+use jj_lib::merge_contributions::MemberToken;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
 use jj_lib::rewrite::merge_commit_trees;
 use jj_lib::rewrite::merge_commit_trees_no_resolve;
+use jj_lib::rewrite::merge_commit_trees_with_contributions;
 use jj_lib::rewrite::steps_writing_trees;
 use pollster::FutureExt as _;
 use testutils::CommitBuilderExt as _;
@@ -183,6 +185,20 @@ fn line(tree: &MergedTree) -> TestResult<String> {
 /// four merges under `merge.same-change=keep`. Commits take a fixed time, so
 /// that their ids, which order the merge, depend on the seed alone.
 fn lines(seed: u64) -> TestResult<(String, String)> {
+    let (_test_repo, repo, parents) = seed_case(seed)?;
+    let written = |tree: Result<MergedTree, _>| match tree {
+        Ok(tree) => line(&tree),
+        Err(err) => Ok(format!("error: {err}")),
+    };
+    let resolved = written(merge_commit_trees(repo.as_ref(), &parents).block_on())?;
+    let unresolved = written(merge_commit_trees_no_resolve(repo.as_ref(), &parents).block_on())?;
+    Ok((resolved, unresolved))
+}
+
+/// The test repository, the repository and the commits of the case `seed`, as
+/// [`lines`] merges them; the repository lives as long as the test
+/// repository.
+fn seed_case(seed: u64) -> TestResult<(TestRepo, Arc<ReadonlyRepo>, Vec<Commit>)> {
     let same_change = if seed % 4 == 3 { "keep" } else { "accept" };
     let mut config = base_user_config();
     let text = format!(
@@ -192,13 +208,7 @@ fn lines(seed: u64) -> TestResult<(String, String)> {
     config.add_layer(ConfigLayer::parse(ConfigSource::User, &text)?);
     let test_repo = TestRepo::init_with_settings(&user_settings_from_config(config));
     let (repo, parents) = case(&test_repo, seed)?;
-    let written = |tree: Result<MergedTree, _>| match tree {
-        Ok(tree) => line(&tree),
-        Err(err) => Ok(format!("error: {err}")),
-    };
-    let resolved = written(merge_commit_trees(repo.as_ref(), &parents).block_on())?;
-    let unresolved = written(merge_commit_trees_no_resolve(repo.as_ref(), &parents).block_on())?;
-    Ok((resolved, unresolved))
+    Ok((test_repo, repo, parents))
 }
 
 /// Prints what each seed gives, for `GIVEN`, or that it panicked. Ignored: it
@@ -269,3 +279,40 @@ fn test_fold_carries_its_steps() -> TestResult<()> {
 /// The number of steps of the seeds' merges that write the trees of their
 /// terms, read as this file's documentation says the table is read.
 const WRITTEN_STEPS: usize = 2040;
+
+/// The fold that reports contributions, which writes the trees of every step,
+/// gives each seed's merge as the fold that carries steps unwritten does, and
+/// explains it at every file the seeds write and at the directory some
+/// commits make a file, without error.
+#[test]
+fn test_contribution_fold_gives_the_same_merge() -> TestResult<()> {
+    let paths = (0..6)
+        .map(|i| repo_path_buf(format!("dir{}/f{i}", i % 2)))
+        .chain([repo_path_buf("dir1")])
+        .collect_vec();
+    for seed in 0..SEEDS {
+        let (_test_repo, repo, parents) = seed_case(seed)?;
+        let members = parents
+            .iter()
+            .enumerate()
+            .map(|(token, commit)| (commit.clone(), MemberToken(token)))
+            .collect_vec();
+        let merged = merge_commit_trees(repo.as_ref(), &parents).block_on();
+        let explained =
+            merge_commit_trees_with_contributions(repo.as_ref(), &members, &[], &[], &paths)
+                .block_on();
+        match (merged, explained) {
+            (Ok(merged), Ok(explained)) => {
+                assert_eq!(explained.tree.tree_ids(), merged.tree_ids(), "seed {seed}");
+                assert_eq!(explained.tree.labels(), merged.labels(), "seed {seed}");
+            }
+            (Err(_), Err(_)) => {}
+            (merged, explained) => panic!(
+                "seed {seed}: the fold gave {:?}, the contribution fold {:?}",
+                merged.map(|tree| line(&tree)),
+                explained.map(|explained| line(&explained.tree))
+            ),
+        }
+    }
+    Ok(())
+}

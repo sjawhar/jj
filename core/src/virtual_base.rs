@@ -232,6 +232,64 @@ pub fn virtual_base_terms(content: &[u8]) -> Option<MergedTreeValue> {
     parse_named_terms(content).map(|named| named.terms)
 }
 
+/// VB or M, as the crate's block reader reads it (see [`virtual_base_terms`]),
+/// without what its marker lines hold beside V's terms.
+pub(crate) struct VirtualBaseParts<'a> {
+    /// The terms of V that it names, without their labels.
+    pub(crate) terms: MergedTreeValue,
+    /// Whether it is M: one block whose sides each name a term of V, as
+    /// [`virtual_base_file`] writes M.
+    pub(crate) marker_file: bool,
+    /// Its text outside its blocks, and each block's sides, in file order.
+    /// A block of VB holds V's text there for each add of V, in V's order.
+    pub(crate) parts: Vec<VirtualBasePart<'a>>,
+}
+
+/// A part of VB or M (see [`VirtualBaseParts`]).
+pub(crate) enum VirtualBasePart<'a> {
+    /// Text outside the blocks.
+    Text(&'a [u8]),
+    /// The sides of a block.
+    Block(Vec<&'a [u8]>),
+}
+
+/// `content` read as [`VirtualBaseParts`], if it is VB or M (see
+/// [`virtual_base_terms`]): the blocks are those the crate's own reader
+/// finds, never text that only looks like marker lines.
+pub(crate) fn virtual_base_parts(content: &[u8]) -> Option<VirtualBaseParts<'_>> {
+    let blocks = blocks(content)?;
+    let named = named_terms(&blocks)?;
+    let mut parts = vec![];
+    let mut text_start = 0;
+    for block in &blocks {
+        if block.start > text_start {
+            parts.push(VirtualBasePart::Text(&content[text_start..block.start]));
+        }
+        parts.push(VirtualBasePart::Block(block.sides.clone()));
+        text_start = block.end;
+    }
+    if text_start < content.len() {
+        parts.push(VirtualBasePart::Text(&content[text_start..]));
+    }
+    let marker_file = match &blocks[..] {
+        [block] => {
+            block.sides.len() == named.terms.as_slice().len()
+                && zip(&block.sides, zip(named.terms.iter(), named.labels.iter())).all(
+                    |(side, (term, label))| {
+                        let name = term_name(term.as_ref(), label);
+                        side.strip_suffix(b"\n") == Some(name.as_bytes())
+                    },
+                )
+        }
+        _ => false,
+    };
+    Some(VirtualBaseParts {
+        terms: named.terms,
+        marker_file,
+        parts,
+    })
+}
+
 /// The terms of V that VB or M names, each with the label of the commit it
 /// comes from.
 #[derive(Clone, Debug)]

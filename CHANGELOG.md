@@ -127,6 +127,12 @@ Changes that have not been released yet are described in the
   have no `--filter` option. As in Git, a `remote.<name>.promisor` value that is
   not a boolean fails only the reads that need a recovery.
 
+* The library has `rewrite::merge_commit_trees_with_contributions()`, which
+  merges commits as `merge_commit_trees()` does and says, for each conflict
+  region at the paths asked for, which members, as the caller names them,
+  wrote each side's bytes and deleted text of the region's bases, read from
+  each step of the merge.
+
 ### Fixed bugs
 
 * In colocated workspaces, `--ignore-working-copy` and `--at-op` now prevent

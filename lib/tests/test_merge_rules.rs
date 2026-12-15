@@ -67,6 +67,7 @@ use jj_lib::files;
 use jj_lib::files::MergeOptions;
 use jj_lib::merge::Merge;
 use jj_lib::merge::SameChange;
+use jj_lib::merge_contributions::MemberToken;
 use jj_lib::merge_rule::merge_parent_values;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::object_id::ObjectId as _;
@@ -78,6 +79,7 @@ use jj_lib::rewrite::RebaseOptions;
 use jj_lib::rewrite::duplicate_commits;
 use jj_lib::rewrite::merge_commit_trees;
 use jj_lib::rewrite::merge_commit_trees_no_resolve;
+use jj_lib::rewrite::merge_commit_trees_with_contributions;
 use jj_lib::rewrite::rebase_commit;
 use jj_lib::rewrite::squash_commits;
 use jj_lib::settings::UserSettings;
@@ -369,9 +371,27 @@ struct Merged {
 }
 
 impl Merged {
+    /// The merge of `parents`. Every case's merge is also made by the fold
+    /// that reports contributions, which writes the trees of every step: it
+    /// must give the same merge, and explain it at `f` without error.
     fn new(case: Case, parents: &[&Commit]) -> TestResult<Self> {
         let tree = case.merge(parents)?;
-        let parents = parents.iter().map(|&commit| commit.clone()).collect();
+        let parents = parents.iter().map(|&commit| commit.clone()).collect_vec();
+        let members = parents
+            .iter()
+            .enumerate()
+            .map(|(token, commit)| (commit.clone(), MemberToken(token)))
+            .collect_vec();
+        let explained = merge_commit_trees_with_contributions(
+            case.tx.repo(),
+            &members,
+            &[],
+            &[],
+            &[repo_path_buf("f")],
+        )
+        .block_on()?;
+        assert_eq!(explained.tree.tree_ids(), tree.tree_ids());
+        assert_eq!(explained.tree.labels(), tree.labels());
         Ok(Self {
             case,
             parents,

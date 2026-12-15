@@ -68,6 +68,7 @@ pub use jj_core::index_store;
 pub use jj_core::iter_util;
 pub use jj_core::matchers;
 pub use jj_core::merge;
+pub use jj_core::merge_contributions;
 pub use jj_core::merge_fold;
 pub use jj_core::merge_rule;
 pub use jj_core::merged_tree;
