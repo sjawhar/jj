@@ -282,7 +282,10 @@ jobs:
         with:
           path: artifacts
 
+      # A dispatch at a branch other than sami still releases its build, as a prerelease, which GitHub
+      # never marks Latest: whoever installs the latest release gets a build of sami.
       - uses: sjawhar/.github/.github/actions/sami-release@5fdb5896f557e98655dd1d11d16d6bb776e4df74 # v1
         with:
           tag: ${{ needs.version.outputs.tag }}
           files: artifacts/**/*
+          prerelease: ${{ github.ref != 'refs/heads/sami' }}
