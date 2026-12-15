@@ -30,8 +30,10 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       timestamp: ${{ steps.version.outputs.timestamp }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: sjawhar/.github/.github/actions/sami-version@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: sjawhar/.github/.github/actions/sami-version@5fdb5896f557e98655dd1d11d16d6bb776e4df74 # v1
         id: version
         with:
           source: cargo
@@ -57,13 +59,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Patch version
         shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          TIMESTAMP: ${{ needs.version.outputs.timestamp }}
         run: |
-          VERSION="${{ needs.version.outputs.version }}"
-          SAMI="${VERSION}-sami.${{ needs.version.outputs.timestamp }}"
+          SAMI="${VERSION}-sami.${TIMESTAMP}"
           # Patch the workspace package version (start-of-line)
           sed -i "s/^version = \".*\"/version = \"${SAMI}\"/" Cargo.toml
           # Patch the inline path-dep version constraints so cargo accepts them
@@ -79,12 +85,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends musl-tools
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           target: ${{ matrix.target }}
 
       - name: Install Zig
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: "0.14.0"
 
@@ -96,9 +102,10 @@ jobs:
 
       - name: Package binary
         id: package
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
-          tag="${{ needs.version.outputs.tag }}"
-          staging="jj-${tag}-${{ matrix.target }}"
+          staging="jj-${TAG}-${{ matrix.target }}"
           mkdir "$staging"
           cp "target/${{ matrix.target }}/release/jj" "$staging/"
           tar czf "$staging.tar.gz" -C "$staging" .
@@ -110,7 +117,7 @@ jobs:
           subject-path: ${{ steps.package.outputs.asset }}
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: jj-${{ matrix.target }}
           path: ${{ steps.package.outputs.asset }}
@@ -136,23 +143,27 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Patch version
         shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          TIMESTAMP: ${{ needs.version.outputs.timestamp }}
         run: |
-          VERSION="${{ needs.version.outputs.version }}"
-          SAMI="${VERSION}-sami.${{ needs.version.outputs.timestamp }}"
+          SAMI="${VERSION}-sami.${TIMESTAMP}"
           sed -i "s/^version = \".*\"/version = \"${SAMI}\"/" Cargo.toml
           sed -i "s/version = \"${VERSION}\"/version = \"${SAMI}\"/g" Cargo.toml
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           target: ${{ matrix.target }}
 
       - name: Install Zig
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: "0.14.0"
 
@@ -169,9 +180,10 @@ jobs:
 
       - name: Package binary
         id: package
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
-          tag="${{ needs.version.outputs.tag }}"
-          staging="jj-${tag}-${{ matrix.target }}"
+          staging="jj-${TAG}-${{ matrix.target }}"
           mkdir "$staging"
           cp "target/${{ matrix.target }}/release/jj" "$staging/"
           tar czf "$staging.tar.gz" -C "$staging" .
@@ -183,7 +195,7 @@ jobs:
           subject-path: ${{ steps.package.outputs.asset }}
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: jj-${{ matrix.target }}
           path: ${{ steps.package.outputs.asset }}
@@ -210,18 +222,22 @@ jobs:
             os: windows-11-arm
             target: aarch64-pc-windows-msvc
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Patch version
         shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          TIMESTAMP: ${{ needs.version.outputs.timestamp }}
         run: |
-          VERSION="${{ needs.version.outputs.version }}"
-          SAMI="${VERSION}-sami.${{ needs.version.outputs.timestamp }}"
+          SAMI="${VERSION}-sami.${TIMESTAMP}"
           sed -i "s/^version = \".*\"/version = \"${SAMI}\"/" Cargo.toml
           sed -i "s/version = \"${VERSION}\"/version = \"${SAMI}\"/g" Cargo.toml
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           target: ${{ matrix.target }}
 
@@ -231,9 +247,10 @@ jobs:
       - name: Package binary
         id: package
         shell: bash
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
-          tag="${{ needs.version.outputs.tag }}"
-          staging="jj-${tag}-${{ matrix.target }}"
+          staging="jj-${TAG}-${{ matrix.target }}"
           mkdir "$staging"
           cp "target/${{ matrix.target }}/release/jj.exe" "$staging/"
           cd "$staging"
@@ -246,7 +263,7 @@ jobs:
           subject-path: ${{ steps.package.outputs.asset }}
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: jj-${{ matrix.target }}
           path: ${{ steps.package.outputs.asset }}
@@ -261,11 +278,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
 
-      - uses: sjawhar/.github/.github/actions/sami-release@v1
+      - uses: sjawhar/.github/.github/actions/sami-release@5fdb5896f557e98655dd1d11d16d6bb776e4df74 # v1
         with:
           tag: ${{ needs.version.outputs.tag }}
           files: artifacts/**/*
