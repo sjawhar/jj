@@ -31,6 +31,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   have no `--filter` option. As in Git, a `remote.<name>.promisor` value that is
   not a boolean fails only the reads that need a recovery.
 
+* The library has `rewrite::merge_commit_trees_with_contributions()`, which
+  merges commits as `merge_commit_trees()` does and says, for each conflict
+  region at the paths asked for, which members, as the caller names them,
+  wrote each side's bytes and deleted text of the region's bases, read from
+  each step of the merge.
+
 ### Fixed bugs
 
 * A merge whose conflicts have many terms, such as the rebase of a merge over
