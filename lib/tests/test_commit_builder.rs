@@ -416,6 +416,43 @@ fn test_rewrite_to_identical_commit(backend: TestRepoBackend) -> TestResult {
     Ok(())
 }
 
+#[test_case(true ; "index declares exact queries")]
+#[test_case(false ; "index does not declare exact queries")]
+fn test_rewrite_to_identical_commit_with_custom_index(exact: bool) -> TestResult {
+    let timestamp = "2001-02-03T04:05:06+07:00";
+    let settings = testutils::user_settings_from_config(config_with_commit_timestamp(timestamp));
+    let test_repo = TestRepo::init_with_wrapping_index(&settings, exact);
+    let repo = test_repo.repo;
+    let store = repo.store();
+
+    let mut tx = repo.start_transaction();
+    let commit1 = tx
+        .repo_mut()
+        .new_commit(
+            vec![store.root_commit_id().clone()],
+            store.empty_merged_tree(),
+        )
+        .write_unwrap();
+    let repo = tx.commit("test").block_on()?;
+
+    let mut tx = repo.start_transaction();
+    let mut builder = tx.repo_mut().rewrite_commit(&commit1).block_on().detach();
+    builder.set_predecessors(vec![]);
+    let result = builder.write(tx.repo_mut()).block_on();
+    if exact {
+        // The index can say that the commit exists, so writing it as new is
+        // refused, as it is with jj's default index.
+        assert_matches!(
+            result,
+            Err(BackendError::Other(err)) if err.to_string().contains("already exists")
+        );
+    } else {
+        // The index does not declare exact queries, so write() does not check.
+        assert_eq!(result?, commit1);
+    }
+    Ok(())
+}
+
 #[test_case(TestRepoBackend::Simple ; "simple backend")]
 // #[test_case(TestRepoBackend::Git ; "git backend")]
 fn test_commit_builder_descendants(backend: TestRepoBackend) -> TestResult {

@@ -66,10 +66,12 @@ use jj_git_backend::git_backend::GitBackend;
 use jj_git_backend::secret_backend::SecretBackend;
 use jj_lib::commit_builder::CommitBuilder;
 use jj_lib::default_backend_factories::default_backend_factories;
+use jj_lib::default_backend_factories::default_index_store_initializer;
 use jj_lib::default_backend_factories::default_store_initializers;
 use jj_lib::default_backend_factories::default_working_copy_factories;
 use jj_lib::default_backend_factories::default_workspace_loader_factory;
 use jj_lib::default_backend_factories::git_backend_settings;
+use jj_lib::default_index::DefaultIndexStore;
 use jj_lib::merge::SameChange;
 use jj_lib::op_store::RefTarget;
 use jj_lib::repo::MutableRepo;
@@ -80,6 +82,7 @@ use jj_lib::revset::RevsetExpression;
 use jj_lib::rewrite::RebaseOptions;
 use jj_lib::rewrite::RebasedCommit;
 use jj_lib::signing_factory::signer_from_settings;
+use jj_lib::store_factories::IndexStoreInitializer;
 use jj_lib::store_factories::StoreFactories;
 use jj_lib::store_factories::StoreInitializers;
 use jj_lib::transaction::Transaction;
@@ -98,6 +101,7 @@ use crate::test_backend::TestBackendFactory;
 pub mod git;
 pub mod test_backend;
 pub mod working_copy;
+mod wrapping_index;
 
 /// Convenient return type for test functions.
 pub type TestResult<T = ()> = eyre::Result<T>;
@@ -361,6 +365,30 @@ impl TestRepo {
         backend: TestRepoBackend,
         settings: &UserSettings,
     ) -> Self {
+        Self::init_with_index_store(backend, settings, default_index_store_initializer())
+    }
+
+    /// Initializes a repository whose index is of a type other than jj's
+    /// default one. It answers from the default index. It declares exact
+    /// queries (`Index::supports_exact_queries()`) when `exact` is set, and
+    /// otherwise keeps the trait's default answer.
+    pub fn init_with_wrapping_index(settings: &UserSettings, exact: bool) -> Self {
+        use wrapping_index::WrappingIndexStore;
+        Self::init_with_index_store(TestRepoBackend::Test, settings, &|_, store_path| {
+            let inner = DefaultIndexStore::init(store_path)?;
+            if exact {
+                Ok(Box::new(WrappingIndexStore::<true> { inner }))
+            } else {
+                Ok(Box::new(WrappingIndexStore::<false> { inner }))
+            }
+        })
+    }
+
+    fn init_with_index_store(
+        backend: TestRepoBackend,
+        settings: &UserSettings,
+        index_store_initializer: &IndexStoreInitializer<'_>,
+    ) -> Self {
         let env = TestEnvironment::init();
 
         let repo_dir = env.root().join("repo");
@@ -368,6 +396,7 @@ impl TestRepo {
 
         let store_initializers = StoreInitializers {
             backend: &|settings, store_path| backend.init_backend(&env, settings, store_path),
+            index_store: index_store_initializer,
             ..default_store_initializers()
         };
         let repo = store_initializers
