@@ -666,6 +666,10 @@ impl Index for CompositeIndex {
         Ok(self.commits().has_id(commit_id))
     }
 
+    fn supports_exact_queries(&self) -> bool {
+        true
+    }
+
     async fn is_ancestor(
         &self,
         ancestor_id: &CommitId,

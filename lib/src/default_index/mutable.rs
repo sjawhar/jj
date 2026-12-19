@@ -577,6 +577,10 @@ impl Index for DefaultMutableIndex {
         self.0.has_id(commit_id).await
     }
 
+    fn supports_exact_queries(&self) -> bool {
+        true
+    }
+
     async fn is_ancestor(
         &self,
         ancestor_id: &CommitId,

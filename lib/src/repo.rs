@@ -50,7 +50,6 @@ use crate::commit_builder::DetachedCommitBuilder;
 use crate::dag_walk;
 use crate::dag_walk_async;
 use crate::default_index::DefaultIndexStore;
-use crate::default_index::DefaultMutableIndex;
 use crate::default_submodule_store::DefaultSubmoduleStore;
 use crate::file_util::IoResultExt as _;
 use crate::file_util::PathError;
@@ -1067,8 +1066,8 @@ impl MutableRepo {
         self.index.as_ref()
     }
 
-    pub(crate) fn is_backed_by_default_index(&self) -> bool {
-        self.index.downcast_ref::<DefaultMutableIndex>().is_some()
+    pub(crate) fn index_supports_exact_queries(&self) -> bool {
+        self.index.as_index().supports_exact_queries()
     }
 
     pub fn has_changes(&self) -> bool {
@@ -2070,13 +2069,10 @@ impl MutableRepo {
         let own_heads = self.view().heads().iter().cloned().collect_vec();
         let other_heads = other.heads().iter().cloned().collect_vec();
 
-        // HACK: Don't walk long ranges of commits to find rewrites when using other
-        // custom implementations. The only custom index implementation we're currently
-        // aware of is Google's. That repo has too high commit rate for it to be
-        // feasible to walk all added and removed commits.
-        // TODO: Fix this somehow. Maybe a method on `Index` to find rewritten commits
-        // given `base_heads`, `own_heads` and `other_heads`?
-        if self.is_backed_by_default_index() {
+        // Recording rewrites walks every commit that each side added and removed,
+        // which is cheap only with an index that says so
+        // (`Index::supports_exact_queries()`).
+        if self.index_supports_exact_queries() {
             self.record_rewrites(&base_heads, &own_heads).await?;
             self.record_rewrites(&base_heads, &other_heads).await?;
             // No need to remove heads removed by `other` because we already
