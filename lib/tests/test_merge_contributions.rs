@@ -43,6 +43,7 @@ use jj_lib::merge_contributions::MergeContributions;
 use jj_lib::merge_contributions::PathContributions;
 use jj_lib::merge_contributions::RegionContent;
 use jj_lib::merge_contributions::RegionSide;
+use jj_lib::merge_contributions::Split;
 use jj_lib::merge_contributions::VirtualBaseSpan;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
@@ -312,11 +313,42 @@ fn region(bases: &[&str], sides: Vec<RegionSide>) -> ConflictRegion {
     }
 }
 
-fn text(executable: bool, regions: Vec<ConflictRegion>) -> PathContributions {
-    PathContributions::Text {
-        executable,
+/// A text conflict with one base, `base`: one split, with that base first.
+fn text(executable: bool, base: &str, regions: Vec<ConflictRegion>) -> PathContributions {
+    text_on(executable, RegionContent::Text(base.into()), regions)
+}
+
+/// A text conflict with one base, whose content is `base`.
+fn text_on(
+    executable: bool,
+    base: RegionContent,
+    regions: Vec<ConflictRegion>,
+) -> PathContributions {
+    texts(executable, vec![split(base, regions)])
+}
+
+/// A text conflict with several splits.
+fn texts(executable: bool, splits: Vec<Split>) -> PathContributions {
+    PathContributions::Text { executable, splits }
+}
+
+/// A split of a text conflict, with `first_base` first.
+fn split(first_base: RegionContent, regions: Vec<ConflictRegion>) -> Split {
+    Split {
+        first_base: Some(first_base),
         regions,
     }
+}
+
+/// The regions of `found`, a text conflict with one base, in its one split.
+fn only_split(found: &PathContributions) -> &[ConflictRegion] {
+    let PathContributions::Text { splits, .. } = found else {
+        panic!("expected a text conflict, got {found:?}");
+    };
+    let [split] = &splits[..] else {
+        panic!("expected one split, got {splits:?}");
+    };
+    &split.regions
 }
 
 /// The id of `value`, a file. A region sorts the files it names by their ids
@@ -388,6 +420,7 @@ fn mixed_base() -> TestResult<MixedBase> {
 fn mixed_base_region(d: &[usize]) -> PathContributions {
     text(
         false,
+        "y\n",
         vec![region(
             &["y\n"],
             vec![
@@ -493,6 +526,7 @@ fn a_trunk_change_is_credited_to_nobody_whoever_else_is_merged() -> TestResult {
     let region_with_d = |d_runs: &[(Range<usize>, &[usize])]| {
         text(
             false,
+            "4\n5\n",
             vec![region(
                 &["4\n5\n"],
                 vec![
@@ -539,6 +573,7 @@ fn a_reference_commit_keeps_a_trunk_change_off_a_member() -> TestResult {
     let with_a = |a_side: &[usize]| {
         text(
             false,
+            "x\n",
             vec![region(
                 &["x\n"],
                 vec![
@@ -587,6 +622,7 @@ fn an_empty_side_counts_its_deletion_in_both_orders() -> TestResult {
         };
         let expected = text(
             false,
+            "one\nmid\ntwo\n",
             vec![region(
                 &["two\n"],
                 vec![
@@ -621,6 +657,7 @@ fn a_deletion_at_the_edge_of_a_region_counts() -> TestResult {
     let with = |deleters: &[usize]| {
         text(
             false,
+            "one\ntwo\n",
             vec![region(
                 &["one\ntwo\n"],
                 vec![
@@ -663,6 +700,7 @@ fn a_duplicate_deletion_in_a_clean_hunk_is_in_no_region() -> TestResult {
     let found = case.at(&[(&a, A), (&p, P), (&d, D)], &[], &[], "f")?;
     let expected = text(
         false,
+        "one\nsep\nthree\n",
         vec![region(
             &["three\n"],
             vec![
@@ -696,6 +734,7 @@ fn a_deletion_of_a_line_no_base_holds_does_not_count() -> TestResult {
     let found = case.at(&[(&a, A), (&p, P), (&x, X), (&d, D)], &[], &[], "f")?;
     let expected = text(
         false,
+        "c\nlast\n",
         vec![region(
             &["c\n"],
             vec![
@@ -729,6 +768,7 @@ fn a_deletion_counts_only_against_the_text_the_base_deletes() -> TestResult {
     let found = case.at(&[(&a, A), (&p, P), (&x, X), (&d, D)], &[], &[], "f")?;
     let expected = text(
         false,
+        "z\nnext\n",
         vec![region(
             &["z\nnext\n"],
             vec![
@@ -763,6 +803,7 @@ fn a_side_of_the_own_base_without_the_file_keeps_a_deletion_uncredited() -> Test
     let with = |deleters: &[usize]| {
         text(
             false,
+            "one\nkeep\nplus\n",
             vec![region(
                 &["one\n"],
                 vec![
@@ -774,6 +815,7 @@ fn a_side_of_the_own_base_without_the_file_keeps_a_deletion_uncredited() -> Test
     };
     let without_deleters = text(
         false,
+        "one\nkeep\nplus\n",
         vec![region(
             &["one\n"],
             vec![
@@ -795,6 +837,7 @@ fn a_side_of_the_own_base_without_the_file_keeps_a_deletion_uncredited() -> Test
 fn deleted_line_region(base: &str, d_line: &str, deleters: &[usize]) -> PathContributions {
     text(
         false,
+        &format!("{base}last\n"),
         vec![region(
             &[base],
             vec![
@@ -879,6 +922,7 @@ fn a_deleted_line_counts_where_it_shares_a_word_with_the_base() -> TestResult {
     let with = |deleters: &[usize]| {
         text(
             false,
+            "amber\nlast\n",
             vec![region(
                 &["amber\n"],
                 vec![
@@ -913,6 +957,7 @@ fn a_deleted_word_counts_at_its_offset() -> TestResult {
     let with = |deleters: &[usize]| {
         text(
             false,
+            "red yellow blue\n",
             vec![region(
                 &["red yellow blue\n"],
                 vec![
@@ -958,6 +1003,7 @@ fn deleted_words_count_word_by_word() -> TestResult {
     let with = |deleters: &[usize]| {
         text(
             false,
+            "red amber blue\n",
             vec![region(
                 &["red amber blue\n"],
                 vec![
@@ -994,6 +1040,7 @@ fn deleted_spaces_count_against_deleted_spaces() -> TestResult {
     let with = |deleters: &[usize]| {
         text(
             false,
+            "a   b\n",
             vec![region(
                 &["a   b\n"],
                 vec![
@@ -1028,6 +1075,7 @@ fn a_deleted_comma_counts_as_a_token() -> TestResult {
     let with = |deleters: &[usize]| {
         text(
             false,
+            "a, b c\n",
             vec![region(
                 &["a, b c\n"],
                 vec![
@@ -1067,6 +1115,7 @@ fn stack() -> TestResult<Stack> {
 fn stacked_region(a_side: &[usize]) -> PathContributions {
     text(
         false,
+        "y\nm\nz\n",
         vec![region(
             &["y\n"],
             vec![
@@ -1171,6 +1220,7 @@ fn a_landed_member_is_still_credited() -> TestResult {
     let with = |a_side: &[usize]| {
         text(
             false,
+            "x\n",
             vec![region(
                 &["x\n"],
                 vec![
@@ -1203,6 +1253,7 @@ fn the_trunks_change_after_a_landing_is_credited_to_nobody() -> TestResult {
     let d = case.commit_where("D", &[&t1], &[("f", W::Text("d\n"))], after(&[&p, &x, &a]))?;
     let expected = text(
         false,
+        "x\n",
         vec![region(
             &["x\n"],
             vec![
@@ -1264,6 +1315,7 @@ fn tips_that_merge_each_others_old_tips_end() -> TestResult {
     )?;
     let new_f = text(
         false,
+        "a\n",
         vec![region(
             &["a\n"],
             vec![
@@ -1282,8 +1334,9 @@ fn tips_that_merge_each_others_old_tips_end() -> TestResult {
                 .collect(),
         )],
     };
-    let new_h = text(
+    let new_h = text_on(
         false,
+        RegionContent::VirtualBase(virtual_base.clone()),
         vec![ConflictRegion {
             bases: vec![RegionContent::VirtualBase(virtual_base)],
             sides: h_sides(),
@@ -1299,7 +1352,7 @@ fn tips_that_merge_each_others_old_tips_end() -> TestResult {
         &[],
         &["f", "h"],
     )?;
-    let old_h = text(false, vec![region(&["t\n"], h_sides())]);
+    let old_h = text(false, "t\n", vec![region(&["t\n"], h_sides())]);
     assert_eq!(
         old.paths,
         vec![
@@ -1337,6 +1390,7 @@ fn a_region_next_to_a_trunk_change_holds_each_member_once() -> TestResult {
     )?;
     let expected = text(
         false,
+        "c\nl2\nmid\nzA\n",
         vec![region(
             &["c\n"],
             vec![
@@ -1452,6 +1506,7 @@ fn a_file_id_cancellation_passes_origins_before_the_ids_resolve() -> TestResult 
 fn two_region() -> PathContributions {
     text(
         true,
+        "one\ntwo\nthree\n",
         vec![region(
             &["two\n"],
             vec![
@@ -1497,6 +1552,7 @@ fn a_text_conflict_reports_the_resolved_executable_bit() -> TestResult {
     let d = case.commit("D", &[&t], &[("f", W::Text("d\n"))])?;
     let expected = text(
         true,
+        "x\n",
         vec![region(
             &["x\n"],
             vec![
@@ -1521,6 +1577,7 @@ fn the_order_of_two_executable_sides_changes_nothing() -> TestResult {
     let b = case.commit("B", &[&t], &[("f", W::Exec("b\n"))])?;
     let expected = text(
         true,
+        "x\n",
         vec![region(
             &["x\n"],
             vec![
@@ -1627,6 +1684,7 @@ fn two_parents_holding_the_same_conflict_both_count() -> TestResult {
     let found = case.at(&[(&m, PM), (&p2, P2)], &[], &[], "f")?;
     let expected = text(
         false,
+        "o\n",
         vec![region(
             &["o\n"],
             vec![
@@ -1654,6 +1712,7 @@ fn a_conflicted_parent_enters_with_its_adds() -> TestResult {
     let found = case.at(&[(&m, M), (&r, R)], &[], &[], "f")?;
     let expected = text(
         false,
+        "o\n",
         vec![region(
             &["o\n"],
             vec![
@@ -1708,12 +1767,11 @@ fn k4(contents: &K4Contents, a_first: bool, label: &str) -> TestResult<(Case, Pa
     Ok((case, found))
 }
 
-/// The canonical virtual base of a region of `found`, its one base.
+/// The canonical virtual base of a region of `found`, its one base, read in
+/// its one split.
 fn virtual_base_of(found: &PathContributions) -> CanonicalVirtualBase {
-    let PathContributions::Text { regions, .. } = found else {
-        panic!("expected a text conflict, got {found:?}");
-    };
-    let [region] = &regions[..] else {
+    let regions = only_split(found);
+    let [region] = regions else {
         panic!("expected one region, got {regions:?}");
     };
     let [RegionContent::VirtualBase(base)] = &region.bases[..] else {
@@ -1742,16 +1800,12 @@ fn a_virtual_base_reads_without_labels_or_base_order() -> TestResult {
         })
         .collect_vec();
     assert_eq!(payloads, &expected_payloads);
-    let PathContributions::Text {
-        executable,
-        regions,
-    } = &found
-    else {
+    let PathContributions::Text { executable, .. } = &found else {
         unreachable!()
     };
     assert!(!executable);
     assert_eq!(
-        regions[0].sides,
+        only_split(&found)[0].sides,
         vec![
             side("x\n", &[(0..2, &[])], &[]),
             side("y\n", &[(0..2, &[])], &[])
@@ -1830,8 +1884,9 @@ fn a_step_never_expands_a_virtual_base_of_v() -> TestResult {
                 .collect(),
         )],
     };
-    let expected = text(
+    let expected = text_on(
         false,
+        RegionContent::VirtualBase(virtual_base.clone()),
         vec![ConflictRegion {
             bases: vec![RegionContent::VirtualBase(virtual_base)],
             sides: vec![
@@ -1863,6 +1918,7 @@ fn a_word_merged_line_holds_each_member_where_it_wrote() -> TestResult {
     let found = case.at(&[(&a, A), (&b, B), (&d, D)], &[], &[], "f")?;
     let expected = text(
         false,
+        "alpha beta gamma\n",
         vec![region(
             &["alpha beta gamma\n"],
             vec![
@@ -1893,6 +1949,7 @@ fn a_word_merged_block_holds_each_member_where_it_wrote() -> TestResult {
     let found = case.at(&[(&a, A), (&b, B), (&d, D)], &[], &[], "f")?;
     let expected = text(
         false,
+        "one\ntwo\n",
         vec![region(
             &["one\ntwo\n"],
             vec![
@@ -1933,6 +1990,7 @@ fn a_word_merge_keeps_a_deleted_word() -> TestResult {
     let found = case.at(&[(&a, A), (&b, B), (&d, D)], &[], &[], "f")?;
     let expected = text(
         false,
+        "red yellow mid blue\n",
         vec![region(
             &["red yellow mid blue\n"],
             vec![
@@ -1965,6 +2023,7 @@ fn a_matching_word_takes_the_union_of_its_inputs() -> TestResult {
     let found = case.at(&[(&p, P), (&q, Q), (&n, N), (&d, D)], &[], &[], "f")?;
     let expected = text(
         false,
+        "a b c\n",
         vec![region(
             &["a b c\n"],
             vec![
@@ -2007,6 +2066,7 @@ fn repeated_text_outside_the_region_is_in_no_region() -> TestResult {
     let found = case.at(&[(&a, A), (&p, P), (&d, D)], &[], &[], "f")?;
     let expected = text(
         false,
+        "x\nx\nx\nsep\nend\n",
         vec![region(
             &["end\n"],
             vec![
@@ -2081,10 +2141,8 @@ fn a_deletion_at_the_end_carries_through_an_emptied_file() -> TestResult {
     let d = case.commit("D", &[&t], &[("f", W::Text("other\n"))])?;
     // The region's base, and its side `anchor`.
     let anchor_side = |found: PathContributions| {
-        let PathContributions::Text { regions, .. } = found else {
-            panic!("expected a text conflict, got {found:?}");
-        };
-        let [region] = &regions[..] else {
+        let regions = only_split(&found);
+        let [region] = regions else {
             panic!("expected one region, got {regions:?}");
         };
         let anchor = region
@@ -2124,6 +2182,7 @@ fn an_empty_texts_end_deletion_reaches_the_end() -> TestResult {
     let found = case.at(&[(&n, N), (&d, D)], &[(&a, A)], &[], "f")?;
     let expected = text(
         false,
+        "new\nx\n",
         vec![region(
             &["x\n"],
             vec![
@@ -2181,29 +2240,33 @@ fn a_stored_conflict_whose_hunks_all_merge_is_one_region() -> TestResult {
     );
     assert_eq!(
         found.paths,
-        vec![(repo_path_buf("f"), text(false, vec![whole_file]))]
+        vec![(
+            repo_path_buf("f"),
+            text(false, "one\nkeep\nlast\n", vec![whole_file])
+        )]
     );
     Ok(())
 }
 
-/// A stored conflict of five terms whose text jj's own order leaves in
-/// conflict, but whose terms, read in the canonical order, merge as text.
-/// The path is still a conflict, so the whole file is one region over the
+/// A stored conflict of five terms, with two distinct bases. With the base
+/// `a b` first its text merges, so the whole file is one region over the
 /// terms, not an empty answer (the review of
-/// <https://github.com/sjawhar/jj/pull/20> built this case).
+/// <https://github.com/sjawhar/jj/pull/20> built this case). With the base
+/// `a c b` first, as jj's own order of these terms has it, one hunk stays a
+/// conflict, and that split reports it.
 #[test]
-fn a_stored_conflict_that_merges_canonically_is_one_region() -> TestResult {
+fn a_stored_conflict_reads_differently_under_each_first_base() -> TestResult {
     const S: usize = 12;
     let mut case = Case::new();
     let root = case.root();
-    let texts = [
+    let contents = [
         "a\na\nc\nb\nb\nb\n",
         "a\nc\nb\n",
         "c\na\nb\nc\nc\n",
         "a\nb\n",
         "c\na\nc\nb\n",
     ];
-    let trees = texts
+    let trees = contents
         .iter()
         .enumerate()
         .map(|(term, content)| {
@@ -2230,26 +2293,28 @@ fn a_stored_conflict_that_merges_canonically_is_one_region() -> TestResult {
         .write_unwrap();
     let found = case.contributions(&[(&stored, S)], &[], &[], &["f"])?;
     assert_eq!(found.tree.tree_ids(), tree.tree_ids());
-    let [(_, PathContributions::Text { regions, .. })] = &found.paths[..] else {
-        panic!("expected a text conflict, got {:?}", found.paths);
-    };
-    let [region] = &regions[..] else {
-        panic!("expected one region, got {regions:?}");
-    };
-    let content = |text: &str| RegionContent::Text(text.into());
-    assert_eq!(region.bases, vec![content("a\nb\n"), content("a\nc\nb\n")]);
-    assert_eq!(
-        region
-            .sides
-            .iter()
-            .map(|side| side.content.clone())
-            .collect_vec(),
+    let whole = |text: &'static str| side(text, &[(0..text.len(), &[S])], &[]);
+    let expected = texts(
+        false,
         vec![
-            content("a\na\nc\nb\nb\nb\n"),
-            content("c\na\nb\nc\nc\n"),
-            content("c\na\nc\nb\n"),
-        ]
+            split(
+                RegionContent::Text("a\nb\n".into()),
+                vec![region(
+                    &["a\nb\n", "a\nc\nb\n"],
+                    vec![
+                        whole("a\na\nc\nb\nb\nb\n"),
+                        whole("c\na\nb\nc\nc\n"),
+                        whole("c\na\nc\nb\n"),
+                    ],
+                )],
+            ),
+            split(
+                RegionContent::Text("a\nc\nb\n".into()),
+                vec![region(&[""], vec![whole("b\nb\n"), whole("c\nc\n")])],
+            ),
+        ],
     );
+    assert_eq!(found.paths, vec![(repo_path_buf("f"), expected)]);
     Ok(())
 }
 
@@ -2490,5 +2555,429 @@ fn the_same_terms_in_any_fold_order_give_the_same_regions() -> TestResult {
             "orders that differ from {first_label}, whose terms they share: {terms:?}"
         );
     }
+    Ok(())
+}
+
+/// The history of Finding A in the review of knives#229: T
+/// `base2 SEP a m`; R, on T, `base2 SEP m p`; B and C, on R, write
+/// `b2 SEP p m` and `c2 SEP m`; G, on T, writes `base2 SEP a m p`. The ids
+/// sort B, C, G. jj's merge of B, C and G conflicts above `SEP` (H2) and below
+/// it (H1) where R is its first base, and only above it where T is.
+struct FindingA {
+    case: Case,
+    t: Commit,
+    b: Commit,
+    c: Commit,
+    g: Commit,
+}
+
+fn finding_a() -> TestResult<FindingA> {
+    let mut case = Case::new();
+    let root = case.root();
+    let t = case.commit("T", &[&root], &[("f", W::Text("base2\nSEP\na\nm\n"))])?;
+    let r = case.commit("R", &[&t], &[("f", W::Text("base2\nSEP\nm\np\n"))])?;
+    let b = case.commit("B", &[&r], &[("f", W::Text("b2\nSEP\np\nm\n"))])?;
+    let c = case.commit_where("C", &[&r], &[("f", W::Text("c2\nSEP\nm\n"))], after(&[&b]))?;
+    let g = case.commit_where(
+        "G",
+        &[&t],
+        &[("f", W::Text("base2\nSEP\na\nm\np\n"))],
+        after(&[&c]),
+    )?;
+    Ok(FindingA { case, t, b, c, g })
+}
+
+const FB: usize = 21;
+const FC: usize = 22;
+const FG: usize = 23;
+
+/// The conflict above `SEP`, which every first base shows.
+fn finding_a_h2() -> ConflictRegion {
+    region(
+        &["base2\n"],
+        vec![
+            side("b2\n", &[(0..2, &[FB]), (2..3, &[])], &[]),
+            side("c2\n", &[(0..2, &[FC]), (2..3, &[])], &[]),
+        ],
+    )
+}
+
+/// The answer for the merge of B, C and G: with T first only H2, with R first
+/// H2 and H1, where G's `p`, C's deletion of `p` and B's move of `m` show.
+fn finding_a_answer() -> PathContributions {
+    texts(
+        false,
+        vec![
+            split(
+                RegionContent::Text("base2\nSEP\na\nm\n".into()),
+                vec![finding_a_h2()],
+            ),
+            split(
+                RegionContent::Text("base2\nSEP\nm\np\n".into()),
+                vec![
+                    finding_a_h2(),
+                    region(
+                        &["a\nm\n", "m\np\n"],
+                        vec![
+                            side("a\nm\np\n", &[(0..4, &[]), (4..6, &[FG])], &[]),
+                            side("m\n", &[(0..2, &[])], &[(2, &[FC])]),
+                            side("p\nm\n", &[(0..2, &[]), (2..4, &[FB])], &[(0, &[FB])]),
+                        ],
+                    ),
+                ],
+            ),
+        ],
+    )
+}
+
+/// The first split of `found`, a text conflict: the one with the smallest
+/// base first.
+fn first_split(found: &PathContributions) -> &Split {
+    let PathContributions::Text { splits, .. } = found else {
+        panic!("expected a text conflict, got {found:?}");
+    };
+    &splits[0]
+}
+
+/// B advances in place to a commit that changes only H1, the hunk below
+/// `SEP` that jj shows where R is the first base and that the split with T
+/// first resolves. The old and the new merge differ there, so their answers
+/// differ, once where H1 stays a conflict and once where it resolves, though
+/// their splits with T first are equal.
+#[test]
+fn a_change_in_a_hunk_only_one_first_base_shows_changes_the_answer() -> TestResult {
+    let mut equal = vec![];
+    for advanced in ["b2\nSEP\np\nv\nm\n", "b2\nSEP\nq\nm\n"] {
+        let FindingA {
+            mut case,
+            t,
+            b,
+            c,
+            g,
+        } = finding_a()?;
+        let b2 = case.commit_where("B2", &[&b], &[("f", W::Text(advanced))], before(&[&c]))?;
+        let old = case.at(&[(&b, FB), (&c, FC), (&g, FG)], &[(&b2, FB)], &[&t], "f")?;
+        let new = case.at(&[(&b2, FB), (&c, FC), (&g, FG)], &[(&b, FB)], &[&t], "f")?;
+        assert_eq!(old, finding_a_answer());
+        assert_eq!(
+            first_split(&old),
+            first_split(&new),
+            "B advanced to {advanced:?}"
+        );
+        if old == new {
+            equal.push(advanced);
+        }
+    }
+    assert_eq!(
+        equal,
+        Vec::<&str>::new(),
+        "B advanced to these, the answers are equal"
+    );
+    Ok(())
+}
+
+/// C advances in place to a commit that adds `p` back below `SEP`: H1 gains
+/// a side, while the text below `SEP` with T first is `p m` before and after,
+/// so the splits with T first are equal and the answers are not.
+#[test]
+fn a_side_a_hunk_gains_under_one_first_base_changes_the_answer() -> TestResult {
+    let FindingA {
+        mut case,
+        t,
+        b,
+        c,
+        g,
+    } = finding_a()?;
+    let (b_id, g_id) = (b.id().clone(), g.id().clone());
+    let c2 = case.commit_where(
+        "C2",
+        &[&c],
+        &[("f", W::Text("c2\nSEP\np\nm\n"))],
+        move |id| b_id < *id && *id < g_id,
+    )?;
+    let old = case.at(&[(&b, FB), (&c, FC), (&g, FG)], &[(&c2, FC)], &[&t], "f")?;
+    let new = case.at(&[(&b, FB), (&c2, FC), (&g, FG)], &[(&c, FC)], &[&t], "f")?;
+    assert_eq!(old, finding_a_answer());
+    assert_eq!(first_split(&old), first_split(&new));
+    assert_ne!(old, new);
+    Ok(())
+}
+
+/// The control: dropping G leaves the merge of B and C, whose one base is R,
+/// so the answers differ.
+#[test]
+fn dropping_a_member_of_finding_a_changes_the_answer() -> TestResult {
+    let FindingA { case, t, b, c, g } = finding_a()?;
+    let old = case.at(&[(&b, FB), (&c, FC), (&g, FG)], &[], &[&t], "f")?;
+    let new = case.at(&[(&b, FB), (&c, FC)], &[(&g, FG)], &[&t], "f")?;
+    assert_eq!(old, finding_a_answer());
+    let h1 = region(
+        &["m\np\n"],
+        vec![
+            side("m\n", &[(0..2, &[])], &[(2, &[FC])]),
+            side("p\nm\n", &[(0..2, &[]), (2..4, &[FB])], &[(0, &[FB])]),
+        ],
+    );
+    assert_eq!(
+        new,
+        text(false, "base2\nSEP\nm\np\n", vec![finding_a_h2(), h1])
+    );
+    assert_ne!(old, new);
+    Ok(())
+}
+
+/// A virtual base of `base`, written as jj writes one for a merge whose sides
+/// do not resolve, with `label` the label of its first side.
+fn virtual_base_value(
+    case: &Case,
+    base: &Merge<Option<TreeValue>>,
+    label: &str,
+) -> TestResult<(TreeValue, Vec<u8>)> {
+    let labels = ConflictLabels::from_vec(vec![label.into(), "O".into(), "B".into()]);
+    let unlike = Merge::resolved(case.value("f", W::Text("unlike\n")));
+    let value = jj_lib::virtual_base::virtual_merge_base(
+        case.store(),
+        repo_path("f"),
+        base,
+        &labels,
+        &unlike,
+        &unlike,
+    )
+    .block_on()?;
+    let TreeValue::File { id, .. } = &value else {
+        panic!("expected a file, got {value:?}");
+    };
+    let content = testutils::read_file(case.store(), repo_path("f"), id);
+    assert!(virtual_base_terms(&content).is_some(), "a virtual base");
+    Ok((value, content))
+}
+
+/// The answer at `f` for a commit that stores the conflict `terms` there.
+fn stored_answer(
+    case: &mut Case,
+    terms: Merge<Option<TreeValue>>,
+) -> TestResult<PathContributions> {
+    const S: usize = 12;
+    let root = case.root();
+    let mut tree_ids = vec![];
+    for term in terms {
+        let mut builder = MergedTreeBuilder::new(root.tree());
+        builder.set_or_remove(repo_path_buf("f"), Merge::resolved(term));
+        let tree = builder.write_tree().block_on()?;
+        tree_ids.push(tree.tree_ids().as_resolved().expect("one tree").clone());
+    }
+    let tree = MergedTree::new(
+        case.store().clone(),
+        Merge::from_vec(tree_ids),
+        ConflictLabels::unlabeled(),
+    );
+    let stored = case
+        .tx
+        .repo_mut()
+        .new_commit(vec![root.id().clone()], tree)
+        .set_description("S")
+        .write_unwrap();
+    case.at(&[(&stored, S)], &[], &[], "f")
+}
+
+/// Two virtual bases of one merge whose labels differ, one whose bytes sort
+/// before those of `other` and one whose bytes sort after them.
+fn relabelled_pair(
+    case: &Case,
+    base: &Merge<Option<TreeValue>>,
+    other: &[u8],
+) -> TestResult<(TreeValue, TreeValue)> {
+    let (mut below, mut above) = (None, None);
+    for variant in 0..64 {
+        let (value, content) = virtual_base_value(case, base, &format!("X variant {variant}"))?;
+        if content.as_slice() < other {
+            below.get_or_insert(value);
+        } else {
+            above.get_or_insert(value);
+        }
+        if let (Some(below), Some(above)) = (&below, &above) {
+            return Ok((below.clone(), above.clone()));
+        }
+    }
+    panic!("no label of 64 sorts on each side of the other virtual base");
+}
+
+/// A virtual base X of the merge `x − o + y`, under two labels whose bytes
+/// sort before and after those of P, a virtual base of `p − o + q`.
+struct Relabelled {
+    case: Case,
+    below: TreeValue,
+    above: TreeValue,
+    fixed: TreeValue,
+}
+
+fn relabelled() -> TestResult<Relabelled> {
+    let case = Case::new();
+    let [o, x, y, p, q] = [
+        "w\nsep\no\n",
+        "w\nsep\nx\n",
+        "w\nsep\ny\n",
+        "w\nsep\np\n",
+        "w\nsep\nq\n",
+    ]
+    .map(|text| case.value("f", W::Text(text)));
+    let (fixed, fixed_content) =
+        virtual_base_value(&case, &Merge::from_vec(vec![p, o.clone(), q]), "P")?;
+    let (below, above) = relabelled_pair(&case, &Merge::from_vec(vec![x, o, y]), &fixed_content)?;
+    Ok(Relabelled {
+        case,
+        below,
+        above,
+        fixed,
+    })
+}
+
+/// X and P are the two bases. A relabel of X moves its bytes before or after
+/// P's, but not its identity, so the splits keep their order (the review of
+/// <https://github.com/sjawhar/jj/pull/21> found them reversed).
+#[test]
+fn a_relabelled_virtual_base_keeps_the_order_of_the_splits() -> TestResult {
+    let Relabelled {
+        mut case,
+        below,
+        above,
+        fixed,
+    } = relabelled()?;
+    let sides = ["side1\n", "side2\n", "side3\n"].map(|text| case.value("f", W::Text(text)));
+    let two_bases = |x: &TreeValue| {
+        Merge::from_removes_adds([Some(x.clone()), Some(fixed.clone())], sides.clone())
+    };
+    let first = stored_answer(&mut case, two_bases(&below))?;
+    let second = stored_answer(&mut case, two_bases(&above))?;
+    assert_eq!(first, second);
+    Ok(())
+}
+
+/// A plain base and X and P. Read with the plain base first, equal
+/// fragments of X and P cancel in a hunk; the one that survives must not
+/// depend on X's label (the review of
+/// <https://github.com/sjawhar/jj/pull/21> found it swapped).
+#[test]
+fn a_relabelled_virtual_base_keeps_the_base_that_survives_a_hunk() -> TestResult {
+    let Relabelled {
+        mut case,
+        below,
+        above,
+        fixed,
+    } = relabelled()?;
+    let plain = case.value("f", W::Text("k\nsep\nplain\n"));
+    let adds = [
+        "w\nsep\ns1\n",
+        "a\nsep\ns2\n",
+        "b\nsep\ns3\n",
+        "c\nsep\ns4\n",
+    ]
+    .map(|text| case.value("f", W::Text(text)));
+    let three_bases = |x: &TreeValue| {
+        Merge::from_removes_adds(
+            [plain.clone(), Some(x.clone()), Some(fixed.clone())],
+            adds.clone(),
+        )
+    };
+    let first = stored_answer(&mut case, three_bases(&below))?;
+    let second = stored_answer(&mut case, three_bases(&above))?;
+    let plain_split = |found: &PathContributions| {
+        let PathContributions::Text { splits, .. } = found else {
+            panic!("expected a text conflict, got {found:?}");
+        };
+        splits
+            .iter()
+            .find(|split| split.first_base == Some(RegionContent::Text("k\nsep\nplain\n".into())))
+            .cloned()
+            .expect("a split with the plain base first")
+    };
+    assert_eq!(plain_split(&first), plain_split(&second));
+    assert_eq!(first, second);
+    Ok(())
+}
+
+/// Three tips of one criss-cross, P, Q and R, each a merge of A and B: their
+/// merge holds two virtual bases that name the same terms and differ only in
+/// their salt, because each later step of the fold writes the virtual base
+/// again with a new salt. jj splits the conflict alike against both, so the
+/// answer holds that split once.
+#[test]
+fn a_split_read_alike_under_two_salted_virtual_bases_is_one() -> TestResult {
+    const Q: usize = 12;
+    const R: usize = 13;
+    let mut case = Case::new();
+    let root = case.root();
+    let o = case.commit("O", &[&root], &[("f", W::Text("o\n"))])?;
+    let a = case.commit("A", &[&o], &[("f", W::Text("x\n"))])?;
+    let b = case.commit("B", &[&o], &[("f", W::Text("y\n"))])?;
+    let p = case.commit("P", &[&a, &b], &[("f", W::Text("p\n"))])?;
+    let q = case.commit_where("Q", &[&a, &b], &[("f", W::Text("q\n"))], after(&[&p]))?;
+    let r = case.commit_where("R", &[&a, &b], &[("f", W::Text("r\n"))], after(&[&q]))?;
+    let found = case.contributions(&[(&p, P), (&q, Q), (&r, R)], &[], &[&o], &["f"])?;
+    let terms = found.tree.path_value(repo_path("f")).block_on()?.simplify();
+    let bases = terms
+        .removes()
+        .map(|term| {
+            let Some(TreeValue::File { id, .. }) = term else {
+                panic!("expected a file, got {term:?}");
+            };
+            testutils::read_file(case.store(), repo_path("f"), id)
+        })
+        .collect_vec();
+    assert_eq!(bases.len(), 2);
+    assert_ne!(bases[0], bases[1]);
+    assert!(bases.iter().all(|base| virtual_base_terms(base).is_some()));
+    let PathContributions::Text { splits, .. } = &found.paths[0].1 else {
+        panic!("expected a text conflict, got {:?}", found.paths);
+    };
+    let [split] = &splits[..] else {
+        panic!("expected one split, got {splits:?}");
+    };
+    assert!(matches!(
+        split.first_base,
+        Some(RegionContent::VirtualBase(_))
+    ));
+    Ok(())
+}
+
+/// Two virtual bases that name the same terms, `x − o + y` and `y − o + x`,
+/// read alike, but their blocks hold the sides in another order, and jj
+/// splits the conflict of `x`, `x y` and `x p` over them differently: one
+/// region against one first, two against the other (the review of
+/// <https://github.com/sjawhar/jj/pull/21> found the case). Both splits are
+/// kept, under one `first_base`.
+#[test]
+fn two_splits_can_share_a_first_base() -> TestResult {
+    let mut case = Case::new();
+    let [o, x, y] = ["o\n", "x\n", "y\n"].map(|text| case.value("f", W::Text(text)));
+    let (xy, _) = virtual_base_value(
+        &case,
+        &Merge::from_vec(vec![x.clone(), o.clone(), y.clone()]),
+        "X",
+    )?;
+    let (yx, _) = virtual_base_value(&case, &Merge::from_vec(vec![y, o, x]), "Y")?;
+    let sides = ["x\n", "x\ny\n", "x\np\n"].map(|text| case.value("f", W::Text(text)));
+    let found = stored_answer(
+        &mut case,
+        Merge::from_removes_adds([Some(xy), Some(yx)], sides),
+    )?;
+    let PathContributions::Text { splits, .. } = &found else {
+        panic!("expected a text conflict, got {found:?}");
+    };
+    let [one, other] = &splits[..] else {
+        panic!("expected two splits, got {splits:?}");
+    };
+    assert_eq!(one.first_base, other.first_base);
+    assert!(matches!(
+        one.first_base,
+        Some(RegionContent::VirtualBase(_))
+    ));
+    assert_eq!(
+        [one.regions.len(), other.regions.len()]
+            .into_iter()
+            .sorted()
+            .collect_vec(),
+        vec![1, 2]
+    );
     Ok(())
 }

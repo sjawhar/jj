@@ -35,7 +35,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   merges commits as `merge_commit_trees()` does and says, for each conflict
   region at the paths asked for, which members, as the caller names them,
   wrote each side's bytes and deleted text of the region's bases, read from
-  each step of the merge.
+  each step of the merge. A text conflict is read once with each of its
+  distinct bases first, because jj splits a conflict into hunks against its
+  first base.
 
 ### Fixed bugs
 

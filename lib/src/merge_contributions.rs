@@ -51,15 +51,16 @@
 //!   hunk of jj's own merge (and word hunk by word hunk where jj merged a hunk
 //!   by word), the union of what the adds that hold the resolved text there
 //!   hold.
-//! - **Regions.** At the end, the final merge's terms are read in a canonical
-//!   order, its removes and its adds each sorted by their content, because
-//!   jj's own order of them follows the order the fold merged the commits in.
-//!   Each hunk of jj's merge of the terms in that order that does not resolve
-//!   is a region, and the whole file is one region where none is left: its
-//!   bases and sides are the texts that survive the hunk's own
-//!   simplification, each side with the union of what every add with that
-//!   text there holds, and with the deletions that the region's bases have it
-//!   make counted where the deleted units overlap.
+//! - **Regions.** At the end, the final merge's terms are read once with
+//!   each distinct base first, the other bases by their identity and the
+//!   adds by their content: jj splits a conflict into hunks against its first
+//!   base, and its own order of the terms follows the order the fold merged
+//!   the commits in, so the answer holds every split any order can show. In
+//!   each split, each hunk that does not resolve is a region, and the whole
+//!   file is one region where none is left: its bases and sides are the texts
+//!   that survive the hunk's own simplification, each side with the union of
+//!   what every add with that text there holds, and with the deletions that
+//!   the region's bases have it make counted where the deleted units overlap.
 //!
 //! Each resolved step checks jj's value against its terms: a value jj takes
 //! as it is must be the one its terms resolve to; a file jj merges must be
@@ -142,21 +143,17 @@ pub enum PathContributions {
     /// its own at the path, so the conflict at the ancestor is the one to read.
     InsideConflict(RepoPathBuf),
     /// The path is a conflict of regular files whose contents jj merges as
-    /// text: the executable bit that jj resolves for it, and each region of
-    /// the contents that does not merge, in file order.
+    /// text: the executable bit that jj resolves for it, and one reading of
+    /// the conflict for each base it can be split by.
     Text {
         /// The executable bit jj resolves for the file.
         executable: bool,
-        /// The regions that do not merge, in file order; where the terms
-        /// merge as text although jj keeps the path in conflict, the whole
-        /// file is one region. The regions are the hunks of the terms read
-        /// in a canonical order, the removes and then the adds each sorted
-        /// by their content, so that the same terms give the same regions
-        /// whatever order the fold left them in. They can differ from the
-        /// hunks jj materializes for [`MergeContributions::tree`], which
-        /// follow jj's own order of the terms: a reader that writes at jj's
-        /// own hunks must make its own partition.
-        regions: Vec<ConflictRegion>,
+        /// One split for each distinct base of the conflict, sorted by their
+        /// first bases' identities (texts by their bytes, before virtual
+        /// bases by their reading) and then by their regions, so that the
+        /// same terms give the same list (see [`Split`]); one split with no
+        /// base where the conflict's file terms keep none. Never empty.
+        splits: Vec<Split>,
     },
     /// The path is a conflict whose values jj does not merge as text: one
     /// region of whole values.
@@ -1646,59 +1643,167 @@ fn sorted_distinct(contents: Vec<RegionContent>) -> Vec<RegionContent> {
         .collect()
 }
 
-/// The simplified file terms `ids` of the final merge, read in a canonical
-/// order: the removes sorted by their content, then the adds sorted by
-/// theirs. jj's own order of the terms depends on the order the fold merged
-/// the commits (a step whose own change cancels leaves the terms it kept in
-/// another order), and jj's hunks over the same terms in another order are
-/// another partition, so the regions would follow the commit ids. The same
-/// terms now always give the same hunks.
+/// One reading of a text conflict: the hunks of its terms with one base
+/// first.
 ///
-/// Gives the contents in that order, the origins of each add's text beside
-/// its content, and each term's reading as a virtual base where it is a
-/// remove that is one.
-#[expect(clippy::type_complexity)]
-fn canonical_terms<'a>(
-    ids: &'a Merge<FileId>,
-    by_id: &'a HashMap<FileId, Origins>,
-    texts: &'a Texts,
-) -> (
-    Merge<&'a [u8]>,
-    Vec<Option<&'a TextOrigins>>,
-    Vec<Option<CanonicalVirtualBase>>,
-) {
-    let sorted = |terms: Vec<&'a FileId>| -> Vec<&'a FileId> {
-        terms
-            .into_iter()
-            .sorted_by_key(|id| texts.id(id))
-            .collect_vec()
+/// jj splits a conflict into hunks by diffing every other term against the
+/// first base (`files::split_ranged_hunks`, over `ContentDiff`, which
+/// intersects the unchanged ranges by their position in that base), so which
+/// base comes first decides the split, and the order of the other terms does
+/// not. A hunk that one base shows as a conflict can merge under another, so
+/// the answer holds one split for each distinct base, and no hunk any base
+/// shows is left out of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Split {
+    /// The base read first: its whole content, or its reading as a virtual
+    /// base. None only where the conflict's file terms keep no base.
+    ///
+    /// Two splits can read one `first_base`: two virtual bases that name the
+    /// same terms but differ in their labels, salt or the order of their
+    /// blocks' sides read alike, and jj can split the conflict differently
+    /// against each. Compare the splits as a whole, never one per base.
+    pub first_base: Option<RegionContent>,
+    /// The regions of this split that do not merge, in file order; where the
+    /// terms merge as text although jj keeps the path in conflict, the whole
+    /// file is one region. The other terms are read in a canonical order: the
+    /// other bases by their identity (texts by their bytes, before virtual
+    /// bases by their reading), so that a relabelled virtual base never
+    /// changes which of two equal fragments survives a hunk, and the sides by
+    /// their content. The same terms then give the same regions whatever
+    /// order the fold left them in. These regions can differ from the hunks
+    /// jj materializes for [`MergeContributions::tree`], which follow jj's own
+    /// order of the terms: a reader that writes at jj's own hunks must make
+    /// its own partition.
+    pub regions: Vec<ConflictRegion>,
+}
+
+/// A base of a text conflict: its file, and its identity, its content or its
+/// reading as a virtual base.
+struct TextBase<'a> {
+    id: &'a FileId,
+    identity: RegionContent,
+    /// The key the bases sort by: their identities, then their bytes.
+    key: (Vec<u8>, &'a [u8]),
+}
+
+/// The key that splits sort by: their first bases' identities, then their
+/// regions, each base and side in order with what each side holds.
+fn split_key(split: &Split) -> (Vec<u8>, Vec<u8>) {
+    let number = |key: &mut Vec<u8>, number: usize| push_bytes(key, &(number as u64).to_be_bytes());
+    let tokens = |key: &mut Vec<u8>, tokens: &[MemberToken]| {
+        number(key, tokens.len());
+        for token in tokens {
+            number(key, token.0);
+        }
     };
-    let removes = sorted(ids.removes().collect());
-    let adds = sorted(ids.adds().collect());
+    let mut regions = vec![];
+    for region in &split.regions {
+        number(&mut regions, region.bases.len());
+        for base in &region.bases {
+            push_bytes(&mut regions, &base.sort_key());
+        }
+        number(&mut regions, region.sides.len());
+        for side in &region.sides {
+            push_bytes(&mut regions, &side.content.sort_key());
+            tokens(&mut regions, &side.kind);
+            number(&mut regions, side.bytes.len());
+            for (range, held) in &side.bytes {
+                number(&mut regions, range.start);
+                number(&mut regions, range.end);
+                tokens(&mut regions, held);
+            }
+            number(&mut regions, side.deletions.len());
+            for (offset, held) in &side.deletions {
+                number(&mut regions, *offset);
+                tokens(&mut regions, held);
+            }
+        }
+    }
+    let first_base = split
+        .first_base
+        .as_ref()
+        .map_or_else(Vec::new, RegionContent::sort_key);
+    (first_base, regions)
+}
+
+/// The splits of a text conflict whose simplified file terms are `ids`: one
+/// for each distinct base, and one with no base where the terms keep none
+/// (see [`Split`]). They are sorted by [`split_key`], and a split read twice,
+/// under two bases that read alike, is kept once.
+fn text_splits(
+    ids: &Merge<FileId>,
+    by_id: &HashMap<FileId, Origins>,
+    texts: &Texts,
+    options: &MergeOptions,
+) -> Result<Vec<Split>, Mismatch> {
+    // Each base is read once for all the splits.
+    let readings: HashMap<&FileId, Option<CanonicalVirtualBase>> = ids
+        .removes()
+        .map(|id| (id, canonical_virtual_base(texts.id(id))))
+        .collect();
+    let bases = ids
+        .removes()
+        .map(|id| {
+            let identity = match &readings[id] {
+                Some(base) => RegionContent::VirtualBase(base.clone()),
+                None => RegionContent::Text(texts.id(id).into()),
+            };
+            let key = (identity.sort_key(), texts.id(id));
+            TextBase { id, identity, key }
+        })
+        .sorted_by(|one, other| one.key.cmp(&other.key))
+        .collect_vec();
+    let adds = ids.adds().sorted_by_key(|id| texts.id(id)).collect_vec();
     let origins = adds
         .iter()
         .map(|id| by_id.get(*id).and_then(|held| held.text.as_ref()))
         .collect_vec();
-    let contents = Merge::from_removes_adds(
-        removes.iter().map(|id| texts.id(id)),
-        adds.iter().map(|id| texts.id(id)),
-    );
-    let canonical = contents
+    let firsts = bases
         .iter()
         .enumerate()
-        .map(|(term, content)| {
-            // Only a remove, at an odd position, can be a virtual base.
-            (term % 2 == 1)
-                .then(|| canonical_virtual_base(content))
-                .flatten()
-        })
+        .dedup_by(|(_, one), (_, other)| texts.id(one.id) == texts.id(other.id))
+        .map(|(at, _)| Some(at))
         .collect_vec();
-    (contents, origins, canonical)
+    let firsts = if firsts.is_empty() {
+        vec![None]
+    } else {
+        firsts
+    };
+    let mut splits = firsts
+        .into_iter()
+        .map(|first| {
+            // The base read first, then the others in their order.
+            let order = first
+                .into_iter()
+                .chain((0..bases.len()).filter(|at| Some(*at) != first))
+                .map(|at| &bases[at])
+                .collect_vec();
+            let contents = Merge::from_removes_adds(
+                order.iter().map(|base| texts.id(base.id)),
+                adds.iter().map(|id| texts.id(id)),
+            );
+            let mut canonical = vec![None; contents.as_slice().len()];
+            for (at, base) in order.iter().enumerate() {
+                // The removes are at the odd positions.
+                canonical[2 * at + 1] = readings[base.id].clone();
+            }
+            let hunks = files::split_ranged_hunks(&contents, options);
+            let regions = text_regions(&contents, &origins, &canonical, &hunks)?;
+            Ok(Split {
+                first_base: first.map(|at| bases[at].identity.clone()),
+                regions,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    splits.sort_by_cached_key(split_key);
+    splits.dedup();
+    Ok(splits)
 }
 
-/// The regions of a text conflict: `contents`, the file terms in the
-/// canonical order, `adds`, the origins of each add's text, and `canonical`,
-/// each term's reading as a virtual base if it is a remove that is one.
+/// The regions of one split of a text conflict: `contents`, the file terms in
+/// the split's order, `adds`, the origins of each add's text, and
+/// `canonical`, each term's reading as a virtual base if it is a remove that
+/// is one.
 ///
 /// Where no hunk of the partition is left unresolved, the whole file is one
 /// region: jj keeps the path in conflict, so a reader of the regions must
@@ -1807,14 +1912,9 @@ async fn path_contributions(
     if let Some((ids, executable, mut by_id)) = file_merge(&simplified, &origins) {
         transfer_files(&ids, &mut by_id, &texts);
         let ids = ids.simplify();
-        let (contents, adds, canonical) = canonical_terms(&ids, &by_id, &texts);
-        let hunks = files::split_ranged_hunks(&contents, store.merge_options());
-        let regions = text_regions(&contents, &adds, &canonical, &hunks)
+        let splits = text_splits(&ids, &by_id, &texts, store.merge_options())
             .map_err(|mismatch| call.error(path, mismatch))?;
-        return Ok(PathContributions::Text {
-            executable,
-            regions,
-        });
+        return Ok(PathContributions::Text { executable, splits });
     }
     let content_of = |value: &Option<TreeValue>| match texts.of(value.as_ref()) {
         Some(content) => match canonical_virtual_base(content) {
@@ -2277,6 +2377,73 @@ mod tests {
         };
         assert_eq!(resolve(Some(&tree(4))), Err(Mismatch::ResolvedValue));
         assert_eq!(resolve(None), Err(Mismatch::ResolvedValue));
+    }
+
+    /// One split for each distinct base, by the bases' contents, with a
+    /// repeated base read once; and one split with no base where the file
+    /// terms keep none.
+    #[test]
+    fn a_split_for_each_distinct_base_and_one_where_there_is_none() {
+        let file = |byte: u8, text: &str| (FileId::new(vec![byte]), text.as_bytes().to_vec());
+        let [a, b, c, d, zeta, alpha] = [
+            file(1, "a\nm\n"),
+            file(2, "b\nm\n"),
+            file(3, "c\nm\n"),
+            file(4, "d\nm\n"),
+            file(5, "zeta\nm\n"),
+            file(6, "alpha\nm\n"),
+        ];
+        let texts = Texts(
+            [&a, &b, &c, &d, &zeta, &alpha]
+                .into_iter()
+                .map(|(id, text)| (id.clone(), Arc::new(text.clone())))
+                .collect(),
+        );
+        let options = MergeOptions {
+            hunk_level: files::FileMergeHunkLevel::Line,
+            same_change: SameChange::Accept,
+        };
+        let ids = Merge::from_removes_adds(
+            [zeta.0.clone(), alpha.0.clone(), zeta.0.clone()],
+            [a.0.clone(), b.0.clone(), c.0.clone(), d.0.clone()],
+        );
+        let splits = text_splits(&ids, &HashMap::new(), &texts, &options).unwrap();
+        let first_bases = splits
+            .iter()
+            .map(|split| split.first_base.clone())
+            .collect_vec();
+        assert_eq!(
+            first_bases,
+            vec![
+                Some(RegionContent::Text("alpha\nm\n".into())),
+                Some(RegionContent::Text("zeta\nm\n".into())),
+            ]
+        );
+        let no_base = text_splits(
+            &Merge::resolved(a.0.clone()),
+            &HashMap::new(),
+            &texts,
+            &options,
+        )
+        .unwrap();
+        let [
+            Split {
+                first_base: None,
+                regions,
+            },
+        ] = &no_base[..]
+        else {
+            panic!("expected one split with no base, got {no_base:?}");
+        };
+        assert_eq!(regions[0].bases, vec![]);
+        assert_eq!(
+            regions[0]
+                .sides
+                .iter()
+                .map(|side| &side.content)
+                .collect_vec(),
+            vec![&RegionContent::Text("a\nm\n".into())]
+        );
     }
 
     /// A conflict whose one hunk resolves is still a conflict: the whole
