@@ -1328,6 +1328,80 @@ fn test_workspaces_update_stale_snapshot() {
     ");
 }
 
+/// Test "update-stale --no-snapshot": a stale working copy is updated to the fresh commit, writing
+/// the file that differs, and a change made in the working copy since its last snapshot is not
+/// recorded in any commit, as it is by a plain "update-stale".
+#[test]
+fn test_workspaces_update_stale_no_snapshot() {
+    let test_env = TestEnvironment::default();
+    test_env.run_jj_in(".", ["git", "init", "main"]).success();
+    let main_dir = test_env.work_dir("main");
+    let secondary_dir = test_env.work_dir("secondary");
+
+    main_dir.write_file("file", "base\n");
+    main_dir.run_jj(["describe", "-m", "base"]).success();
+    main_dir.run_jj(["new"]).success();
+    main_dir
+        .run_jj(["workspace", "add", "../secondary"])
+        .success();
+    main_dir.write_file("file", "fresh\n");
+    main_dir.run_jj(["describe", "-m", "fresh"]).success();
+
+    // Move the secondary workspace onto the fresh commit without touching its files, which
+    // leaves it stale, then make a change there that no snapshot has seen.
+    secondary_dir
+        .run_jj([
+            "new",
+            "description(substring:\"fresh\")",
+            "--ignore-working-copy",
+        ])
+        .success();
+    secondary_dir.write_file("unseen", "not snapshotted\n");
+
+    secondary_dir
+        .run_jj(["workspace", "update-stale", "--no-snapshot"])
+        .success();
+    assert_eq!(secondary_dir.read_file("file"), "fresh\n");
+    let recorded = |path: &str| {
+        secondary_dir
+            .run_jj([
+                "log",
+                "--no-graph",
+                "--ignore-working-copy",
+                "-r",
+                &format!("files(\"{path}\")"),
+                "-T",
+                "commit_id ++ \"\\n\"",
+            ])
+            .success()
+            .stdout
+            .into_raw()
+    };
+    assert_eq!(
+        recorded("unseen"),
+        "",
+        "the unsnapshotted file was recorded"
+    );
+
+    // Control: a plain "update-stale" in the same shape records the change.
+    secondary_dir
+        .run_jj([
+            "new",
+            "description(substring:\"base\")",
+            "--ignore-working-copy",
+        ])
+        .success();
+    secondary_dir.write_file("seen", "snapshotted\n");
+    secondary_dir
+        .run_jj(["workspace", "update-stale"])
+        .success();
+    assert_ne!(
+        recorded("seen"),
+        "",
+        "a plain update-stale did not record the change"
+    );
+}
+
 /// Test that "workspace update-stale" works in colocated repos.
 ///
 /// This is a regression test for a bug introduced in commit 7a296ca1 where

@@ -31,6 +31,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   have no `--filter` option. As in Git, a `remote.<name>.promisor` value that is
   not a boolean fails only the reads that need a recovery.
 
+* `jj workspace update-stale --no-snapshot` updates a stale working copy without
+  snapshotting it first or after, so it reads and writes only the files that
+  differ between the stale commit and the fresh one. It is for a caller that
+  knows the working copy holds no change since its last snapshot, such as a tool
+  that made it stale itself with `--ignore-working-copy`: in a working copy of
+  452,000 files, the two snapshots took 46 and 28 seconds of a 75-second
+  update. A change made since the last snapshot is not recorded, and the update
+  may overwrite it.
+
 ### Fixed bugs
 
 * A merge whose conflicts have many terms, such as the rebase of a merge over

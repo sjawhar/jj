@@ -26,15 +26,29 @@ use crate::ui::Ui;
 /// [stale working copy documentation]:
 ///     https://docs.jj-vcs.dev/latest/working-copy/#stale-working-copy
 #[derive(clap::Args, Clone, Debug)]
-pub struct WorkspaceUpdateStaleArgs {}
+pub struct WorkspaceUpdateStaleArgs {
+    /// Do not snapshot the working copy before or after the update
+    ///
+    /// For a caller that knows the stale working copy holds no change since
+    /// its last snapshot, such as a tool that made it stale itself with
+    /// `--ignore-working-copy`. A snapshot reads the metadata of every file in
+    /// the working copy; without it, only the files that differ between the
+    /// stale commit and the fresh one are read or written. A change made in
+    /// the working copy since its last snapshot is not recorded, and the
+    /// update may overwrite it.
+    #[arg(long)]
+    no_snapshot: bool,
+}
 
 #[instrument(skip_all)]
 pub async fn cmd_workspace_update_stale(
     ui: &mut Ui,
     command: &CommandHelper,
-    _args: &WorkspaceUpdateStaleArgs,
+    args: &WorkspaceUpdateStaleArgs,
 ) -> Result<(), CommandError> {
-    let (workspace_command, stats) = command.recover_stale_working_copy(ui).await?;
+    let (workspace_command, stats) = command
+        .recover_stale_working_copy(ui, !args.no_snapshot)
+        .await?;
     print_snapshot_stats(ui, &stats, workspace_command.env().path_converter())?;
 
     Ok(())

@@ -533,8 +533,14 @@ impl CommandHelper {
                 // lower level (e.g. inside snapshot_working_copy()) to avoid recursive locking
                 // of the working copy.
                 let WorkspaceCommandHelper { workspace, env, .. } = workspace_command;
-                self.recover_stale_working_copy_impl(ui, workspace, env, &git_import_export_lock)
-                    .await?
+                self.recover_stale_working_copy_impl(
+                    ui,
+                    workspace,
+                    env,
+                    &git_import_export_lock,
+                    true,
+                )
+                .await?
             }
         };
 
@@ -641,20 +647,26 @@ impl CommandHelper {
     pub async fn recover_stale_working_copy(
         &self,
         ui: &Ui,
+        snapshot: bool,
     ) -> Result<(WorkspaceCommandHelper, SnapshotStats), CommandError> {
         let workspace = self.load_workspace()?;
         let env = self.workspace_environment(ui, &workspace)?;
         let git_import_export_lock = env.lock_git_import_export(&workspace)?;
-        self.recover_stale_working_copy_impl(ui, workspace, env, &git_import_export_lock)
+        self.recover_stale_working_copy_impl(ui, workspace, env, &git_import_export_lock, snapshot)
             .await
     }
 
+    /// `snapshot` false skips both snapshots of the working copy, before and after the update: for
+    /// a caller that knows the stale working copy holds no change since its last snapshot (a tool
+    /// that made it stale itself with `--ignore-working-copy`), so a snapshot, which reads the
+    /// metadata of every file, would find nothing.
     async fn recover_stale_working_copy_impl(
         &self,
         ui: &Ui,
         workspace: Workspace,
         env: WorkspaceCommandEnvironment,
         git_import_export_lock: &GitImportExportLock,
+        snapshot: bool,
     ) -> Result<(WorkspaceCommandHelper, SnapshotStats), CommandError> {
         let op_id = workspace.working_copy().operation_id();
         match workspace.repo_loader().load_operation(op_id).await {
@@ -675,10 +687,14 @@ impl CommandHelper {
                 // operation, then merge the divergent operations. The wc_commit_id of the
                 // merged repo wouldn't change because the old one wins, but it's probably
                 // fine if we picked the new wc_commit_id.
-                let stale_stats = workspace_command
-                    .snapshot_working_copy(ui, git_import_export_lock)
-                    .await
-                    .map_err(|err| err.into_command_error())?;
+                let stale_stats = if snapshot {
+                    workspace_command
+                        .snapshot_working_copy(ui, git_import_export_lock)
+                        .await
+                        .map_err(|err| err.into_command_error())?
+                } else {
+                    SnapshotStats::default()
+                };
 
                 let stale_wc_commit = workspace_command.get_wc_commit().await?.unwrap();
                 let path_converter = workspace_command.path_converter().clone();
@@ -760,10 +776,14 @@ impl CommandHelper {
                 // will also be imported if it was updated after the working
                 // copy became stale. The result wouldn't be ideal, but there
                 // should be no data loss at least.
-                let fresh_stats = workspace_command
-                    .snapshot_impl(ui, git_import_export_lock)
-                    .await
-                    .map_err(|err| err.into_command_error())?;
+                let fresh_stats = if snapshot {
+                    workspace_command
+                        .snapshot_impl(ui, git_import_export_lock)
+                        .await
+                        .map_err(|err| err.into_command_error())?
+                } else {
+                    SnapshotStats::default()
+                };
                 let merged_stats = {
                     let SnapshotStats {
                         mut untracked_paths,
