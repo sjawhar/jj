@@ -34,6 +34,7 @@ use jj_lib::backend::TreeValue;
 use jj_lib::commit::Commit;
 use jj_lib::config::ConfigLayer;
 use jj_lib::config::ConfigSource;
+use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::merge::Merge;
 use jj_lib::merge_contributions::CanonicalVirtualBase;
 use jj_lib::merge_contributions::ConflictRegion;
@@ -43,6 +44,7 @@ use jj_lib::merge_contributions::PathContributions;
 use jj_lib::merge_contributions::RegionContent;
 use jj_lib::merge_contributions::RegionSide;
 use jj_lib::merge_contributions::VirtualBaseSpan;
+use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
@@ -2137,9 +2139,10 @@ fn an_empty_texts_end_deletion_reaches_the_end() -> TestResult {
 /// T `one\nkeep\nlast\n`; A changes `one` and B changes `last`, which merge.
 /// S, a merge of A and B, stores their merge unresolved, so its tree holds a
 /// conflict at `f` whose hunks all merge. Asked about S alone, the call keeps
-/// S's tree and reports a text conflict with no region.
+/// S's tree and reports the whole file as one region: jj holds a conflict
+/// there, so the terms it is in conflict over are the answer.
 #[test]
-fn a_stored_conflict_whose_hunks_all_merge_has_no_region() -> TestResult {
+fn a_stored_conflict_whose_hunks_all_merge_is_one_region() -> TestResult {
     const B: usize = 11;
     const S: usize = 12;
     let mut case = Case::new();
@@ -2164,7 +2167,89 @@ fn a_stored_conflict_whose_hunks_all_merge_has_no_region() -> TestResult {
         .write_unwrap();
     let found = case.contributions(&[(&s, S)], &[], &[&t], &["f"])?;
     assert_eq!(found.tree.tree_ids(), tree.tree_ids());
-    assert_eq!(found.paths, vec![(repo_path_buf("f"), text(false, vec![]))]);
+    // S is the only member, so it holds what A and B wrote.
+    let whole_file = region(
+        &["one\nkeep\nlast\n"],
+        vec![
+            side("left\nkeep\nlast\n", &[(0..4, &[S]), (4..15, &[])], &[]),
+            side(
+                "one\nkeep\nright\n",
+                &[(0..9, &[]), (9..14, &[S]), (14..15, &[])],
+                &[],
+            ),
+        ],
+    );
+    assert_eq!(
+        found.paths,
+        vec![(repo_path_buf("f"), text(false, vec![whole_file]))]
+    );
+    Ok(())
+}
+
+/// A stored conflict of five terms whose text jj's own order leaves in
+/// conflict, but whose terms, read in the canonical order, merge as text.
+/// The path is still a conflict, so the whole file is one region over the
+/// terms, not an empty answer (the review of
+/// <https://github.com/sjawhar/jj/pull/20> built this case).
+#[test]
+fn a_stored_conflict_that_merges_canonically_is_one_region() -> TestResult {
+    const S: usize = 12;
+    let mut case = Case::new();
+    let root = case.root();
+    let texts = [
+        "a\na\nc\nb\nb\nb\n",
+        "a\nc\nb\n",
+        "c\na\nb\nc\nc\n",
+        "a\nb\n",
+        "c\na\nc\nb\n",
+    ];
+    let trees = texts
+        .iter()
+        .enumerate()
+        .map(|(term, content)| {
+            let commit =
+                case.commit(&format!("term{term}"), &[&root], &[("f", W::Text(content))])?;
+            Ok(commit
+                .tree()
+                .tree_ids()
+                .as_resolved()
+                .expect("one tree")
+                .clone())
+        })
+        .collect::<TestResult<Vec<_>>>()?;
+    let tree = MergedTree::new(
+        case.store().clone(),
+        Merge::from_vec(trees),
+        ConflictLabels::unlabeled(),
+    );
+    let stored = case
+        .tx
+        .repo_mut()
+        .new_commit(vec![root.id().clone()], tree.clone())
+        .set_description("S")
+        .write_unwrap();
+    let found = case.contributions(&[(&stored, S)], &[], &[], &["f"])?;
+    assert_eq!(found.tree.tree_ids(), tree.tree_ids());
+    let [(_, PathContributions::Text { regions, .. })] = &found.paths[..] else {
+        panic!("expected a text conflict, got {:?}", found.paths);
+    };
+    let [region] = &regions[..] else {
+        panic!("expected one region, got {regions:?}");
+    };
+    let content = |text: &str| RegionContent::Text(text.into());
+    assert_eq!(region.bases, vec![content("a\nb\n"), content("a\nc\nb\n")]);
+    assert_eq!(
+        region
+            .sides
+            .iter()
+            .map(|side| side.content.clone())
+            .collect_vec(),
+        vec![
+            content("a\na\nc\nb\nb\nb\n"),
+            content("c\na\nb\nc\nc\n"),
+            content("c\na\nc\nb\n"),
+        ]
+    );
     Ok(())
 }
 
@@ -2252,6 +2337,158 @@ fn bench_contributions_as_the_file_grows() -> TestResult {
         .block_on()?;
         let contributions = start.elapsed();
         eprintln!("{n} lines: plain merge {plain:?}, contributions {contributions:?}");
+    }
+    Ok(())
+}
+
+/// Lines `lineNN`, one for each of `numbers`, as knives' kept-resolution
+/// fixture writes them.
+fn numbered_lines(numbers: impl IntoIterator<Item = u32>) -> String {
+    use std::fmt::Write as _;
+
+    numbers
+        .into_iter()
+        .fold(String::new(), |mut lines, number| {
+            writeln!(lines, "line{number:02}").expect("write to a string");
+            lines
+        })
+}
+
+/// knives' kept-resolution history: T has `line01 line02`; R, on T, a longer
+/// file; B and C, on R, change it; G, on T, keeps `line01`; Z, on T, holds
+/// the same `f` as T. The merge of G, B, C and Z holds the same terms as the
+/// merge of B, C and G with Z as a reference, so both give the same answer.
+/// Where Z's id sorts last, jj folds Z last, its `+T -T` cancels, and the
+/// terms it keeps are left in another order than the three-commit merge's:
+/// before the regions were read in a canonical order, the two answers
+/// differed in four of the 24 orders of the ids (bgcz, cgbz, gbcz, gcbz).
+///
+/// Each of the 24 orders is tried twice: once where the members write only
+/// `f`, so that Z's tree is T's tree and the pair cancels at the tree, and
+/// once where each member also writes a file of its own, as knives' own
+/// fixture does, so that the pair cancels at `f`.
+///
+/// Two orders are compared only where their merges hold the same terms:
+/// jj's merge of the four commits itself depends on the order, so in some
+/// orders it resolves B's and C's lines into one side and in others it does
+/// not. The orders are grouped by that multiset, and each group gives one
+/// answer.
+#[test]
+fn the_same_terms_in_any_fold_order_give_the_same_regions() -> TestResult {
+    const B: usize = 11;
+    const C: usize = 12;
+    const G: usize = 13;
+    const Z: usize = 14;
+    let names = ['b', 'c', 'g', 'z'];
+    let mut answers = vec![];
+    let orders = names.into_iter().permutations(names.len());
+    for (own_files, order) in [false, true].into_iter().cartesian_product(orders) {
+        let mut case = Case::new();
+        let root = case.root();
+        let t = commit_with_text(&mut case, "T", &[&root], &numbered_lines([1, 2]))?;
+        let r_text = numbered_lines((3..=28).chain([2, 1]).chain(29..=39));
+        let r = commit_with_text(&mut case, "R", &[&t], &r_text)?;
+        let b_text = numbered_lines([3].into_iter().chain(10..=28).chain([2, 1]).chain(29..=32));
+        let c_text = numbered_lines((3..=11).chain([21, 22, 2, 1]).chain(32..=39));
+        // A member whose case gives it a file of its own writes it in a
+        // child commit, so the member's `f` is the text given here.
+        let member = |case: &mut Case, name: &str, parents: &[&Commit], text: &str| {
+            let commit = commit_with_text(case, name, parents, text)?;
+            if !own_files {
+                return Ok(commit);
+            }
+            let path = format!("{}.txt", name.to_lowercase());
+            case.commit(name, &[&commit], &[(path.as_str(), W::Text("own\n"))])
+        };
+        let first = [
+            member(&mut case, "B", &[&r], &b_text)?,
+            member(&mut case, "C", &[&r], &c_text)?,
+            member(&mut case, "G", &[&t], &numbered_lines([1]))?,
+            member(&mut case, "Z", &[&t], &numbered_lines([1, 2]))?,
+        ];
+        // The same commits, written again with other descriptions until
+        // their ids sort in `order`.
+        let mut attempt = 0;
+        let [b, c, g, z] = loop {
+            let commits = first.clone().map(|commit| {
+                case.tx
+                    .repo_mut()
+                    .new_commit(commit.parent_ids().to_vec(), commit.tree())
+                    .set_description(format!("{} {attempt}", commit.description()))
+                    .write_unwrap()
+            });
+            let sorted = names
+                .iter()
+                .zip(&commits)
+                .sorted_by_key(|(_, commit)| commit.id())
+                .map(|(name, _)| *name)
+                .collect_vec();
+            if sorted == order {
+                break commits;
+            }
+            attempt += 1;
+        };
+        let old = case.contributions(&[(&g, G), (&b, B), (&c, C), (&z, Z)], &[], &[&t], &["f"])?;
+        let new = case.contributions(&[(&b, B), (&c, C), (&g, G)], &[(&z, Z)], &[&t], &["f"])?;
+        assert!(
+            matches!(old.paths[..], [(_, PathContributions::Text { .. })]),
+            "expected a text conflict in order {order:?}, got {:?}",
+            old.paths
+        );
+        // The terms of each merge, as a multiset: jj's merge of the four
+        // commits depends on the order, so the answers of two orders are
+        // comparable only where the terms are the same.
+        let terms = |tree: &MergedTree| -> TestResult<(Vec<String>, Vec<String>)> {
+            let value = tree.path_value(repo_path("f")).block_on()?.simplify();
+            let text = |term: &Option<TreeValue>| {
+                let Some(TreeValue::File { id, .. }) = term else {
+                    panic!("expected a file, got {term:?}");
+                };
+                String::from_utf8(testutils::read_file(case.store(), repo_path("f"), id))
+                    .expect("a text file")
+            };
+            let sorted = |terms: Vec<String>| terms.into_iter().sorted().collect_vec();
+            Ok((
+                sorted(value.removes().map(text).collect()),
+                sorted(value.adds().map(text).collect()),
+            ))
+        };
+        let (old_terms, new_terms) = (terms(&old.tree)?, terms(&new.tree)?);
+        let shape = if own_files { "own files" } else { "f only" };
+        let label = format!("{} ({shape})", order.iter().collect::<String>());
+        assert_eq!(
+            old_terms, new_terms,
+            "the two merges hold different terms in {label}"
+        );
+        answers.push((label, old_terms, old.paths, new.paths));
+    }
+    let differing = answers
+        .iter()
+        .filter(|(_, _, old, new)| old != new)
+        .map(|(label, _, _, _)| label.clone())
+        .collect_vec();
+    assert_eq!(
+        differing,
+        Vec::<String>::new(),
+        "orders whose two merges give different answers; the first: {:?}",
+        answers.iter().find(|(_, _, old, new)| old != new)
+    );
+    // Every order whose merge holds the same terms gives the same answer.
+    for (terms, group) in answers
+        .iter()
+        .into_group_map_by(|(_, terms, _, _)| terms.clone())
+    {
+        let (first_label, _, first, _) = group[0];
+        let differing = group
+            .iter()
+            .filter(|(_, _, old, _)| *old != *first)
+            .map(|(label, _, _, _)| label.clone())
+            .collect_vec();
+        assert_eq!(
+            differing,
+            Vec::<String>::new(),
+            "orders that differ from {first_label}, whose terms they share: {terms:?}"
+        );
     }
     Ok(())
 }

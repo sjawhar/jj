@@ -51,11 +51,15 @@
 //!   hunk of jj's own merge (and word hunk by word hunk where jj merged a hunk
 //!   by word), the union of what the adds that hold the resolved text there
 //!   hold.
-//! - **Regions.** At the end, each hunk of jj's final merge of the path that
-//!   does not resolve is a region: its bases and sides are the texts that
-//!   survive the hunk's own simplification, each side with the union of what
-//!   every add with that text there holds, and with the deletions that the
-//!   region's bases have it make counted where the deleted units overlap.
+//! - **Regions.** At the end, the final merge's terms are read in a canonical
+//!   order, its removes and its adds each sorted by their content, because
+//!   jj's own order of them follows the order the fold merged the commits in.
+//!   Each hunk of jj's merge of the terms in that order that does not resolve
+//!   is a region, and the whole file is one region where none is left: its
+//!   bases and sides are the texts that survive the hunk's own
+//!   simplification, each side with the union of what every add with that
+//!   text there holds, and with the deletions that the region's bases have it
+//!   make counted where the deleted units overlap.
 //!
 //! Each resolved step checks jj's value against its terms: a value jj takes
 //! as it is must be the one its terms resolve to; a file jj merges must be
@@ -143,8 +147,15 @@ pub enum PathContributions {
     Text {
         /// The executable bit jj resolves for the file.
         executable: bool,
-        /// The regions that do not merge, in file order: none where every
-        /// hunk merges, as in a commit that stores such a conflict unresolved.
+        /// The regions that do not merge, in file order; where the terms
+        /// merge as text although jj keeps the path in conflict, the whole
+        /// file is one region. The regions are the hunks of the terms read
+        /// in a canonical order, the removes and then the adds each sorted
+        /// by their content, so that the same terms give the same regions
+        /// whatever order the fold left them in. They can differ from the
+        /// hunks jj materializes for [`MergeContributions::tree`], which
+        /// follow jj's own order of the terms: a reader that writes at jj's
+        /// own hunks must make its own partition.
         regions: Vec<ConflictRegion>,
     },
     /// The path is a conflict whose values jj does not merge as text: one
@@ -1635,9 +1646,64 @@ fn sorted_distinct(contents: Vec<RegionContent>) -> Vec<RegionContent> {
         .collect()
 }
 
-/// The regions of a text conflict: `contents`, the simplified file-level
-/// terms, `adds`, the origins of each add's text, and `canonical`, each
-/// term's reading as a virtual base if it is a remove that is one.
+/// The simplified file terms `ids` of the final merge, read in a canonical
+/// order: the removes sorted by their content, then the adds sorted by
+/// theirs. jj's own order of the terms depends on the order the fold merged
+/// the commits (a step whose own change cancels leaves the terms it kept in
+/// another order), and jj's hunks over the same terms in another order are
+/// another partition, so the regions would follow the commit ids. The same
+/// terms now always give the same hunks.
+///
+/// Gives the contents in that order, the origins of each add's text beside
+/// its content, and each term's reading as a virtual base where it is a
+/// remove that is one.
+#[expect(clippy::type_complexity)]
+fn canonical_terms<'a>(
+    ids: &'a Merge<FileId>,
+    by_id: &'a HashMap<FileId, Origins>,
+    texts: &'a Texts,
+) -> (
+    Merge<&'a [u8]>,
+    Vec<Option<&'a TextOrigins>>,
+    Vec<Option<CanonicalVirtualBase>>,
+) {
+    let sorted = |terms: Vec<&'a FileId>| -> Vec<&'a FileId> {
+        terms
+            .into_iter()
+            .sorted_by_key(|id| texts.id(id))
+            .collect_vec()
+    };
+    let removes = sorted(ids.removes().collect());
+    let adds = sorted(ids.adds().collect());
+    let origins = adds
+        .iter()
+        .map(|id| by_id.get(*id).and_then(|held| held.text.as_ref()))
+        .collect_vec();
+    let contents = Merge::from_removes_adds(
+        removes.iter().map(|id| texts.id(id)),
+        adds.iter().map(|id| texts.id(id)),
+    );
+    let canonical = contents
+        .iter()
+        .enumerate()
+        .map(|(term, content)| {
+            // Only a remove, at an odd position, can be a virtual base.
+            (term % 2 == 1)
+                .then(|| canonical_virtual_base(content))
+                .flatten()
+        })
+        .collect_vec();
+    (contents, origins, canonical)
+}
+
+/// The regions of a text conflict: `contents`, the file terms in the
+/// canonical order, `adds`, the origins of each add's text, and `canonical`,
+/// each term's reading as a virtual base if it is a remove that is one.
+///
+/// Where no hunk of the partition is left unresolved, the whole file is one
+/// region: jj keeps the path in conflict, so a reader of the regions must
+/// see the terms it is in conflict over, and two conflicts whose terms merge
+/// must not read as the same empty answer.
 fn text_regions(
     contents: &Merge<&[u8]>,
     adds: &[Option<&TextOrigins>],
@@ -1645,8 +1711,17 @@ fn text_regions(
     hunks: &[RangedMergeHunk],
 ) -> Result<Vec<ConflictRegion>, Mismatch> {
     check_partition(contents, hunks)?;
+    let mut unresolved = hunks
+        .iter()
+        .filter(|hunk| hunk.resolved.is_none())
+        .peekable();
+    let whole_file = unresolved.peek().is_none().then(|| RangedMergeHunk {
+        ranges: contents.map(|content| 0..content.len()),
+        matching: false,
+        resolved: None,
+    });
     let mut regions = vec![];
-    for hunk in hunks.iter().filter(|hunk| hunk.resolved.is_none()) {
+    for hunk in unresolved.chain(whole_file.as_ref()) {
         let texts = Merge::from_vec(
             zip(contents.iter(), hunk.ranges.iter())
                 .enumerate()
@@ -1732,20 +1807,9 @@ async fn path_contributions(
     if let Some((ids, executable, mut by_id)) = file_merge(&simplified, &origins) {
         transfer_files(&ids, &mut by_id, &texts);
         let ids = ids.simplify();
-        let contents = ids.map(|id| texts.id(id));
-        let canonical = contents
-            .iter()
-            .enumerate()
-            .map(|(term, content)| {
-                if term % 2 == 1 {
-                    canonical_virtual_base(content)
-                } else {
-                    None
-                }
-            })
-            .collect_vec();
+        let (contents, adds, canonical) = canonical_terms(&ids, &by_id, &texts);
         let hunks = files::split_ranged_hunks(&contents, store.merge_options());
-        let regions = text_regions(&contents, &add_texts(&ids, &by_id), &canonical, &hunks)
+        let regions = text_regions(&contents, &adds, &canonical, &hunks)
             .map_err(|mismatch| call.error(path, mismatch))?;
         return Ok(PathContributions::Text {
             executable,
@@ -2215,12 +2279,29 @@ mod tests {
         assert_eq!(resolve(None), Err(Mismatch::ResolvedValue));
     }
 
+    /// A conflict whose one hunk resolves is still a conflict: the whole
+    /// file is its region.
     #[test]
-    fn regions_are_none_where_every_hunk_resolves() {
-        let contents = Merge::from_vec(vec![&b"a\n"[..], b"a\n", b"b\n"]);
-        let hunks = [ranged(&[0..2, 0..2, 0..2], Some("b\n"))];
-        let regions = text_regions(&contents, &[None, None], &[None, None, None], &hunks);
-        assert_eq!(regions, Ok(vec![]));
+    fn a_conflict_whose_hunks_all_resolve_is_one_region() {
+        let contents = Merge::from_vec(vec![&b"a\n"[..], b"c\n", b"b\n"]);
+        let hunks = [ranged(&[0..2, 0..2, 0..2], Some("x\n"))];
+        let regions = text_regions(&contents, &[None, None], &[None, None, None], &hunks)
+            .expect("the whole file is one region");
+        let [region] = &regions[..] else {
+            panic!("expected one region, got {regions:?}");
+        };
+        assert_eq!(region.bases, vec![RegionContent::Text("c\n".into())]);
+        assert_eq!(
+            region
+                .sides
+                .iter()
+                .map(|side| side.content.clone())
+                .collect_vec(),
+            vec![
+                RegionContent::Text("a\n".into()),
+                RegionContent::Text("b\n".into())
+            ]
+        );
     }
 
     #[test]
