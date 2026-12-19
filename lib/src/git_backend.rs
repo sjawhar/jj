@@ -43,8 +43,6 @@ use futures::StreamExt as _;
 use futures::io::Cursor;
 use futures::stream::BoxStream;
 use gix::bstr::BStr;
-use gix::bstr::BString;
-use gix::objs::CommitRefIter;
 use gix::objs::Exists as _;
 use gix::objs::Write as _;
 use gix::objs::WriteTo as _;
@@ -78,7 +76,6 @@ use crate::backend::SymlinkId;
 use crate::backend::Timestamp;
 use crate::backend::Tree;
 use crate::backend::TreeId;
-use crate::backend::TreeValue;
 use crate::backend::make_root_commit;
 use crate::config::ConfigGetError;
 use crate::file_util;
@@ -97,7 +94,6 @@ use crate::object_read::ObjectReadResults;
 use crate::object_read::ObjectRequest;
 use crate::repo_path::RepoPath;
 use crate::repo_path::RepoPathBuf;
-use crate::repo_path::RepoPathComponentBuf;
 use crate::settings::UserSettings;
 use crate::stacked_table::MutableTable;
 use crate::stacked_table::ReadonlyTable;
@@ -105,6 +101,7 @@ use crate::stacked_table::TableSegment as _;
 use crate::stacked_table::TableStore;
 use crate::stacked_table::TableStoreError;
 
+pub mod codec;
 mod recovery;
 
 const CHANGE_ID_LENGTH: usize = 16;
@@ -1038,81 +1035,6 @@ fn extract_root_tree_from_commit(commit: &gix::objs::CommitRef) -> Result<Merge<
     Ok(Merge::from_vec(tree_ids))
 }
 
-fn commit_from_git_without_root_parent(
-    id: &CommitId,
-    git_object: &gix::Object,
-    is_shallow: bool,
-) -> BackendResult<Commit> {
-    let decode_err = |err: gix::Exn<gix::error::Message>| to_read_object_err(err, id);
-    let commit = git_object
-        .try_to_commit_ref()
-        .map_err(|err| to_read_object_err(err, id))?;
-
-    // If the git header has a change-id field, we attempt to convert that to a
-    // valid JJ Change Id
-    let change_id = extract_change_id_from_commit(&commit)
-        .unwrap_or_else(|| synthetic_change_id_from_git_commit_id(id));
-
-    // shallow commits don't have parents their parents actually fetched, so we
-    // discard them here
-    // TODO: This causes issues when a shallow repository is deepened/unshallowed
-    let parents = if is_shallow {
-        vec![]
-    } else {
-        commit
-            .parents()
-            .map(|oid| CommitId::from_bytes(oid.as_bytes()))
-            .collect_vec()
-    };
-    // If the commit is a conflict, the conflict labels are stored in a commit
-    // header separately from the trees.
-    let conflict_labels = extract_conflict_labels_from_commit(&commit);
-    // Conflicted commits written before we started using the `jj:trees` header
-    // (~March 2024) may have the root trees stored in the extra metadata table
-    // instead. For such commits, we'll update the root tree later when we read the
-    // extra metadata.
-    let root_tree = extract_root_tree_from_commit(&commit)
-        .map_err(|()| to_read_object_err("Invalid jj:trees header", id))?;
-    // Use lossy conversion as commit message with "mojibake" is still better than
-    // nothing.
-    // TODO: what should we do with commit.encoding?
-    let description = String::from_utf8_lossy(commit.message).into_owned();
-    let author = signature_from_git(commit.author().map_err(decode_err)?);
-    let committer = signature_from_git(commit.committer().map_err(decode_err)?);
-
-    // If the commit is signed, extract both the signature and the signed data
-    // (which is the commit buffer with the gpgsig header omitted).
-    // We have to re-parse the raw commit data because gix CommitRef does not give
-    // us the sogned data, only the signature.
-    // Ideally, we could use try_to_commit_ref_iter at the beginning of this
-    // function and extract everything from that. For now, this works
-    let secure_sig = commit
-        .extra_headers
-        .iter()
-        .any(|(k, _)| *k == signature_field_name(git_object.id.kind()))
-        .then(|| CommitRefIter::signature(&git_object.data, git_object.id.kind()))
-        .transpose()
-        .map_err(decode_err)?
-        .flatten()
-        .map(|(sig, data)| SecureSig {
-            data: data.to_bstring().into(),
-            sig: sig.into_owned().into(),
-        });
-
-    Ok(Commit {
-        parents,
-        predecessors: vec![],
-        // If this commit has associated extra metadata, we may reset this later.
-        root_tree,
-        conflict_labels,
-        change_id,
-        description,
-        author,
-        committer,
-        secure_sig,
-    })
-}
-
 /// Extracts change id from commit headers.
 pub fn extract_change_id_from_commit(commit: &gix::objs::CommitRef) -> Option<ChangeId> {
     commit
@@ -1354,7 +1276,13 @@ fn validate_git_object_id(
     repo: &gix::Repository,
     id: &(impl ObjectId + ?Sized),
 ) -> BackendResult<gix::ObjectId> {
-    let expected_kind = repo.object_hash();
+    to_git_object_id(repo.object_hash(), id)
+}
+
+fn to_git_object_id(
+    expected_kind: gix::hash::Kind,
+    id: &(impl ObjectId + ?Sized),
+) -> BackendResult<gix::ObjectId> {
     match gix::ObjectId::try_from(id.as_bytes()) {
         Ok(id) if id.kind() == expected_kind => Ok(id),
         _ => Err(BackendError::InvalidHashLength {
@@ -1406,15 +1334,17 @@ fn import_extra_metadata_entries_from_heads(
         .map(|&id| id.clone())
         .collect_vec();
     while let Some(id) = work_ids.pop() {
-        let git_object = git_repo
+        let git_commit = git_repo
             .try_find_object(validate_git_object_id(git_repo, &id)?)
             .map_err(|err| to_read_object_err(err, &id))?
-            .ok_or_else(|| not_found_err(&id))?;
+            .ok_or_else(|| not_found_err(&id))?
+            .try_into_commit()
+            .map_err(|err| to_read_object_err(err, &id))?;
         let is_shallow = shallow_roots.contains(&id);
         // TODO(#1624): Should we read the root tree here and check if it has a
         // `.jjconflict-...` entries? That could happen if the user used `git` to e.g.
         // change the description of a commit with tree-level conflicts.
-        let commit = commit_from_git_without_root_parent(&id, &git_object, is_shallow)?;
+        let commit = codec::decode_commit_without_root_parent(&id, &git_commit.data, is_shallow)?;
         mut_table.add_entry(id.to_bytes(), serialize_extras(&commit));
         work_ids.extend(
             commit
@@ -1565,103 +1495,14 @@ impl Backend for GitBackend {
             .find_object(repo, ObjectIdRef::Tree(id))?
             .try_into_tree()
             .map_err(|err| to_read_object_err(err, id))?;
-        let mut entries: Vec<_> = git_tree
-            .iter()
-            .map(|entry| -> BackendResult<_> {
-                let entry = entry.map_err(|err| to_read_object_err(err, id))?;
-                let name = RepoPathComponentBuf::new(
-                    str::from_utf8(entry.filename()).map_err(|err| to_invalid_utf8_err(err, id))?,
-                )
-                .unwrap();
-                let value = match entry.mode().kind() {
-                    gix::object::tree::EntryKind::Tree => {
-                        let id = TreeId::from_bytes(entry.oid().as_bytes());
-                        TreeValue::Tree(id)
-                    }
-                    gix::object::tree::EntryKind::Blob => {
-                        let id = FileId::from_bytes(entry.oid().as_bytes());
-                        TreeValue::File {
-                            id,
-                            executable: false,
-                            copy_id: CopyId::placeholder(),
-                        }
-                    }
-                    gix::object::tree::EntryKind::BlobExecutable => {
-                        let id = FileId::from_bytes(entry.oid().as_bytes());
-                        TreeValue::File {
-                            id,
-                            executable: true,
-                            copy_id: CopyId::placeholder(),
-                        }
-                    }
-                    gix::object::tree::EntryKind::Link => {
-                        let id = SymlinkId::from_bytes(entry.oid().as_bytes());
-                        TreeValue::Symlink(id)
-                    }
-                    gix::object::tree::EntryKind::Commit => {
-                        let id = CommitId::from_bytes(entry.oid().as_bytes());
-                        TreeValue::GitSubmodule(id)
-                    }
-                };
-                Ok((name, value))
-            })
-            .try_collect()?;
-        // While Git tree entries are sorted, the rule is slightly different.
-        // Directory names are sorted as if they had trailing "/".
-        if !entries.is_sorted_by_key(|(name, _)| name) {
-            entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-        }
-        Ok(Tree::from_sorted_entries(entries))
+        codec::decode_tree(id, &git_tree.data)
     }
 
     async fn write_tree(&self, _path: &RepoPath, contents: &Tree) -> BackendResult<TreeId> {
-        // Tree entries to be written must be sorted by Entry::filename(), which
-        // is slightly different from the order of our backend::Tree.
-        let entries = contents
-            .entries()
-            .map(|entry| {
-                let filename = BString::from(entry.name().as_internal_str());
-                match entry.value() {
-                    TreeValue::File {
-                        id,
-                        executable: false,
-                        copy_id: _, // TODO: Use the value
-                    } => gix::objs::tree::Entry {
-                        mode: gix::object::tree::EntryKind::Blob.into(),
-                        filename,
-                        oid: gix::ObjectId::from_bytes_or_panic(id.as_bytes()),
-                    },
-                    TreeValue::File {
-                        id,
-                        executable: true,
-                        copy_id: _, // TODO: Use the value
-                    } => gix::objs::tree::Entry {
-                        mode: gix::object::tree::EntryKind::BlobExecutable.into(),
-                        filename,
-                        oid: gix::ObjectId::from_bytes_or_panic(id.as_bytes()),
-                    },
-                    TreeValue::Symlink(id) => gix::objs::tree::Entry {
-                        mode: gix::object::tree::EntryKind::Link.into(),
-                        filename,
-                        oid: gix::ObjectId::from_bytes_or_panic(id.as_bytes()),
-                    },
-                    TreeValue::Tree(id) => gix::objs::tree::Entry {
-                        mode: gix::object::tree::EntryKind::Tree.into(),
-                        filename,
-                        oid: gix::ObjectId::from_bytes_or_panic(id.as_bytes()),
-                    },
-                    TreeValue::GitSubmodule(id) => gix::objs::tree::Entry {
-                        mode: gix::object::tree::EntryKind::Commit.into(),
-                        filename,
-                        oid: gix::ObjectId::from_bytes_or_panic(id.as_bytes()),
-                    },
-                }
-            })
-            .sorted_unstable()
-            .collect();
+        let tree = codec::encode_tree(contents);
         let locked_repo = self.lock_git_repo();
         let oid = locked_repo
-            .write_object(gix::objs::Tree { entries })
+            .write_object(tree)
             .map_err(|err| BackendError::WriteObject {
                 object_type: "tree",
                 source: Box::new(err),
@@ -1681,16 +1522,15 @@ impl Backend for GitBackend {
         let mut commit = {
             let locked_repo = self.lock_git_repo();
             let git_commit_id = validate_git_object_id(&locked_repo, id)?;
-            let git_object = locked_repo
+            let git_commit = locked_repo
                 .try_find_object(git_commit_id)
                 .map_err(|err| to_read_object_err(err, id))?
-                .ok_or_else(|| not_found_err(id))?;
+                .ok_or_else(|| not_found_err(id))?
+                .try_into_commit()
+                .map_err(|err| to_read_object_err(err, id))?;
             let is_shallow = self.shallow_root_ids(&locked_repo)?.contains(id);
-            commit_from_git_without_root_parent(id, &git_object, is_shallow)?
+            codec::decode_commit(id, &git_commit.data, is_shallow)?
         };
-        if commit.parents.is_empty() {
-            commit.parents.push(self.root_commit_id.clone());
-        }
 
         let table = self.cached_extra_metadata_table()?;
         if let Some(extras) = table.get_value(id.as_bytes()) {
@@ -1727,62 +1567,19 @@ impl Backend for GitBackend {
 
         let locked_repo = self.lock_git_repo();
         let tree_ids = &contents.root_tree;
-        let git_tree_id = match tree_ids.as_resolved() {
-            Some(tree_id) => validate_git_object_id(&locked_repo, tree_id)?,
-            None => write_tree_conflict(&locked_repo, tree_ids)?,
+        let conflict_tree = match tree_ids.as_resolved() {
+            Some(_) => None,
+            None => Some(TreeId::from_bytes(
+                write_tree_conflict(&locked_repo, tree_ids)?.as_bytes(),
+            )),
         };
-        let author = signature_to_git(&contents.author);
-        let mut committer = signature_to_git(&contents.committer);
-        let message = &contents.description;
-        if contents.parents.is_empty() {
-            return Err(BackendError::Other(
-                "Cannot write a commit with no parents".into(),
-            ));
-        }
-        let mut parents = SmallVec::new();
-        for parent_id in &contents.parents {
-            if *parent_id == self.root_commit_id {
-                // Git doesn't have a root commit, so if the parent is the root commit, we don't
-                // add it to the list of parents to write in the Git commit. We also check that
-                // there are no other parents since Git cannot represent a merge between a root
-                // commit and another commit.
-                if contents.parents.len() > 1 {
-                    return Err(BackendError::Unsupported(
-                        "The Git backend does not support creating merge commits with the root \
-                         commit as one of the parents."
-                            .to_owned(),
-                    ));
-                }
-            } else {
-                parents.push(validate_git_object_id(&locked_repo, parent_id)?);
-            }
-        }
-        let mut extra_headers: Vec<(BString, BString)> = vec![];
-        if !contents.conflict_labels.is_resolved() {
-            // Labels cannot contain '\n' since we use it as a separator in the header.
-            assert!(
-                contents
-                    .conflict_labels
-                    .iter()
-                    .all(|label| !label.contains('\n'))
-            );
-            let mut joined_with_newlines = contents.conflict_labels.iter().join("\n");
-            joined_with_newlines.push('\n');
-            extra_headers.push((
-                JJ_CONFLICT_LABELS_COMMIT_HEADER.into(),
-                joined_with_newlines.into(),
-            ));
-        }
-        if !tree_ids.is_resolved() {
-            let value = tree_ids.iter().map(|id| id.hex()).join(" ");
-            extra_headers.push((JJ_TREES_COMMIT_HEADER.into(), value.into()));
-        }
-        if self.write_change_id_header {
-            extra_headers.push((
-                CHANGE_ID_COMMIT_HEADER.into(),
-                contents.change_id.reverse_hex().into(),
-            ));
-        }
+        let template = codec::encode_commit(
+            &contents,
+            locked_repo.object_hash(),
+            self.write_change_id_header,
+            conflict_tree.as_ref(),
+        )?;
+        let mut committer = template.committer.clone();
 
         if tree_ids.iter().any(|id| id == &self.empty_tree_id) {
             let tree = gix::objs::Tree::empty();
@@ -1807,13 +1604,8 @@ impl Backend for GitBackend {
         let (table, table_lock) = self.read_extra_metadata_table_locked()?;
         let id = loop {
             let mut commit = gix::objs::Commit {
-                message: message.to_owned().into(),
-                tree: git_tree_id,
-                author: author.clone(),
                 committer: committer.clone(),
-                encoding: None,
-                parents: parents.clone(),
-                extra_headers: extra_headers.clone(),
+                ..template.clone()
             };
 
             if let Some(sign) = &mut sign_with {
@@ -1825,7 +1617,7 @@ impl Backend for GitBackend {
                     object_type: "commit",
                     source: Box::new(err),
                 })?;
-                let field = signature_field_name(git_tree_id.kind());
+                let field = signature_field_name(commit.tree.kind());
                 commit
                     .extra_headers
                     .push((field.into(), sig.clone().into()));
@@ -2007,62 +1799,16 @@ fn write_tree_conflict(
     repo: &gix::Repository,
     conflict: &Merge<TreeId>,
 ) -> BackendResult<gix::ObjectId> {
-    // Tree entries to be written must be sorted by Entry::filename().
-    let mut entries = itertools::chain(
-        conflict
-            .removes()
-            .enumerate()
-            .map(|(i, tree_id)| (format!(".jjconflict-base-{i}"), tree_id)),
-        conflict
-            .adds()
-            .enumerate()
-            .map(|(i, tree_id)| (format!(".jjconflict-side-{i}"), tree_id)),
-    )
-    .map(|(name, tree_id)| gix::objs::tree::Entry {
-        mode: gix::object::tree::EntryKind::Tree.into(),
-        filename: name.into(),
-        oid: gix::ObjectId::from_bytes_or_panic(tree_id.as_bytes()),
-    })
-    .collect_vec();
-    let readme_id = repo
-        .write_blob(
-            r#"This commit was made by jj, https://jj-vcs.dev/.
-The commit contains file conflicts, and therefore looks wrong when used with
-plain Git or other tools that are unfamiliar with jj.
-
-The .jjconflict-* directories represent the different inputs to the conflict.
-For details, see
-https://docs.jj-vcs.dev/latest/git-compatibility/#format-mapping-details
-
-If you see this file in your working copy, it probably means that you used a
-regular `git` command to check out a conflicted commit. Use `jj abandon` to
-recover.
-"#,
-        )
-        .map_err(|err| {
-            BackendError::Other(format!("Failed to write README for conflict tree: {err}").into())
-        })?
-        .detach();
-    entries.push(gix::objs::tree::Entry {
-        mode: gix::object::tree::EntryKind::Blob.into(),
-        filename: JJ_CONFLICT_README_FILE_NAME.into(),
-        oid: readme_id,
-    });
+    repo.write_blob(codec::CONFLICT_README).map_err(|err| {
+        BackendError::Other(format!("Failed to write README for conflict tree: {err}").into())
+    })?;
     let first_tree_id = conflict.first();
     let first_tree = repo
         .find_tree(gix::ObjectId::from_bytes_or_panic(first_tree_id.as_bytes()))
         .map_err(|err| to_read_object_err(err, first_tree_id))?;
-    for entry in first_tree.iter() {
-        let entry = entry.map_err(|err| to_read_object_err(err, first_tree_id))?;
-        if !entry.filename().starts_with(b".jjconflict")
-            && entry.filename() != JJ_CONFLICT_README_FILE_NAME
-        {
-            entries.push(entry.detach().into());
-        }
-    }
-    entries.sort_unstable();
+    let tree = codec::encode_conflict_tree(conflict, &first_tree.data)?;
     let id = repo
-        .write_object(gix::objs::Tree { entries })
+        .write_object(tree)
         .map_err(|err| BackendError::WriteObject {
             object_type: "tree",
             source: Box::new(err),
@@ -2080,9 +1826,11 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::backend::TreeValue;
     use crate::config::StackedConfig;
     use crate::content_hash::blake2b_hash;
     use crate::hex_util;
+    use crate::repo_path::RepoPathComponentBuf;
     use crate::tests::TestResult;
     use crate::tests::new_temp_dir;
 
@@ -2996,6 +2744,239 @@ mod tests {
         let git_repo = backend.git_repo();
         let obj = git_repo.find_object(gix::ObjectId::from_bytes_or_panic(id.as_bytes()))?;
         Ok((String::from_utf8(obj.data.clone())?, sig))
+    }
+
+    /// Writes, through `backend`, trees and commits that cover git's entry
+    /// order, every kind of tree entry, and the corners of commit encoding.
+    #[expect(clippy::type_complexity)]
+    fn write_codec_fixture(
+        backend: &GitBackend,
+    ) -> TestResult<(Vec<(TreeId, Tree)>, Vec<(CommitId, Commit)>)> {
+        let root = backend.root_commit_id().clone();
+        let empty_tree = backend.empty_tree_id().clone();
+        let file = |content: &str, executable: bool| -> TestResult<TreeValue> {
+            let id = backend
+                .write_file(RepoPath::root(), &mut Cursor::new(content.as_bytes()))
+                .block_on()?;
+            Ok(TreeValue::File {
+                id,
+                executable,
+                copy_id: CopyId::placeholder(),
+            })
+        };
+        let mut trees = vec![];
+        let mut write_tree = |entries: Vec<(&str, TreeValue)>| -> TestResult<TreeId> {
+            let entries = entries
+                .into_iter()
+                .map(|(name, value)| Ok((RepoPathComponentBuf::new(name)?, value)))
+                .collect::<TestResult<Vec<_>>>()?;
+            let tree = Tree::from_sorted_entries(entries);
+            let id = backend.write_tree(RepoPath::root(), &tree).block_on()?;
+            trees.push((id.clone(), tree));
+            Ok(id)
+        };
+        let tree_a = write_tree(vec![("a", file("a\n", false)?)])?;
+        let sub = write_tree(vec![("x", file("x\n", false)?)])?;
+        // git sorts a directory as if its name ended in "/", so "a.txt" comes
+        // before the directory "a" in git's order and after it in jj's.
+        let link = backend
+            .write_symlink(RepoPath::root(), "a.txt")
+            .block_on()?;
+        let tree_b = write_tree(vec![
+            ("a", TreeValue::Tree(sub)),
+            ("a.txt", file("b\n", false)?),
+            ("link", TreeValue::Symlink(link)),
+            ("run", file("#!/bin/sh\n", true)?),
+            (
+                "sub",
+                TreeValue::GitSubmodule(CommitId::from_bytes(tree_a.as_bytes())),
+            ),
+        ])?;
+        let tree_c = write_tree(vec![("a", file("c\n", false)?), ("c", file("c\n", false)?)])?;
+
+        let signature = |name: &str, email: &str, millis: i64, tz_offset: i32| Signature {
+            name: name.to_owned(),
+            email: email.to_owned(),
+            timestamp: Timestamp {
+                timestamp: MillisSinceEpoch(millis),
+                tz_offset,
+            },
+        };
+        let commit = |parents: Vec<CommitId>, root_tree: Merge<TreeId>, description: &str| Commit {
+            parents,
+            predecessors: vec![],
+            root_tree,
+            conflict_labels: Merge::resolved(String::new()),
+            change_id: ChangeId::from_hex("0123456789abcdef0123456789abcdef"),
+            description: description.to_owned(),
+            author: signature(GIT_USER, GIT_EMAIL, 1_000_000_000_000, 60),
+            committer: signature(GIT_USER, GIT_EMAIL, 1_000_000_001_000, -300),
+            secure_sig: None,
+        };
+        let write_commit = |contents: Commit| backend.write_commit(contents, None).block_on();
+
+        let mut commits = vec![];
+        // A root commit with an empty tree, empty names and no description.
+        let mut first = commit(vec![root.clone()], Merge::resolved(empty_tree.clone()), "");
+        first.author = signature("", "", 0, 0);
+        commits.push(write_commit(first)?);
+        let first = commits[0].0.clone();
+        // A child with a multi-line description and a negative timestamp.
+        let mut second = commit(
+            vec![first.clone()],
+            Merge::resolved(tree_a.clone()),
+            "two\n\nlines\n",
+        );
+        second.committer = signature("Other", "other@example.com", -1_000, 330);
+        commits.push(write_commit(second)?);
+        let second = commits[1].0.clone();
+        // A merge commit whose tree holds every kind of entry.
+        commits.push(write_commit(commit(
+            vec![first.clone(), second],
+            Merge::resolved(tree_b.clone()),
+            "merge\n",
+        ))?);
+        let merge = commits[2].0.clone();
+        // A conflicted commit with three sides, labels and the empty tree as a term.
+        let mut conflicted = commit(
+            vec![merge.clone()],
+            Merge::from_vec(vec![
+                tree_b.clone(),
+                tree_a.clone(),
+                tree_c,
+                empty_tree,
+                tree_a,
+            ]),
+            "conflict\n",
+        );
+        conflicted.conflict_labels = Merge::from_vec(
+            ["side 1", "base 1", "side 2", "base 2", "side 3"]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+        commits.push(write_commit(conflicted.clone())?);
+        // The same commit again with other extra metadata: the backend moves its
+        // committer time until the id is new.
+        let mut duplicate = conflicted;
+        duplicate.predecessors = vec![first];
+        commits.push(write_commit(duplicate)?);
+        assert_ne!(commits[4].0, commits[3].0);
+        assert_ne!(commits[4].1.committer, commits[3].1.committer);
+        // A signed commit.
+        let mut signer = |data: &_| {
+            let hash: String = hex_util::encode_hex(&blake2b_hash(data));
+            Ok(format!("test sig\nhash={hash}\n").into_bytes())
+        };
+        commits.push(
+            backend
+                .write_commit(
+                    commit(vec![merge], Merge::resolved(tree_b), "signed\n"),
+                    Some(&mut signer as &mut SigningFn),
+                )
+                .block_on()?,
+        );
+        Ok((trees, commits))
+    }
+
+    // The ids GitBackend gave this fixture before it called the codec, at
+    // sjawhar/jj 5d4c897cca778870b50419480b57b5b40eb6ef52: trees, then commits.
+    #[test_case(gix::hash::Kind::Sha1, &[
+        "aaff74984cccd156a469afa7d9ab10e4777beb24",
+        "ab69b4abf3bb84d4e268bd42d84e4a9a5e242bd3",
+        "aef7130cd4a2ec53dd96ad1aec2ec03b41653489",
+        "d6c29ef7f86fbb0345809698a91388a73ec102d3",
+        "fe1e5463eaeb31197ad991a386d71f29c34f4571",
+        "bb653d3ce38fd0e6630bbd599b0e44e9a09b615d",
+        "76a078e9f5b54e6ca1fb590367d4cd69d973f53a",
+        "87d842b17188a2ae24ae0bde7258dbfe3393a128",
+        "77b7db28cfae7d435e00776b016f29efdbcd2a21",
+        "d1d23d2ec3ce84202ceaec5fa26d8954a85b9011",
+    ] ; "sha1")]
+    #[test_case(gix::hash::Kind::Sha256, &[
+        "1871f0024ff8077011b24612c22e73ae7e1319a6a685ad9395c4d92540c89f7c",
+        "16797f8b62a702de7598a513dd1a924de9fa2d46c4ebdee445833c91a1ab1cb8",
+        "e3cb56e6fc4eccb8d0e6bb80f34a93918345e78bad62dc62735a3f70fa96f376",
+        "431013df3e2f728cfaa1c562489e4c06411f331fb433c1b3e73fb84056ac0720",
+        "5e4830827f7d1c27342b82631bd7e1a2ee0ab0876bf39cf2ce3e8b8159dfe99e",
+        "4bcb437ab45c5cdcc38d1f7023ec70fd62846219a5810f3b479f204046886914",
+        "a8de0083b284abe3c132e4639d1333826539b5a2192e7075dcde3a9cf0ca9ce2",
+        "47c5ebf846158d8bc709e6cd303c2a988143ad528f3dacf8d067712fb2328c95",
+        "d21a9e7a86bbfa5cd4756433aac9f3fbf0b025e3ff5172429f74ac8b73ebe33b",
+        "288548d062551e77ba5711f4d431e83dac84794435b40eb942f1d9307a94a578",
+    ] ; "sha256")]
+    fn test_git_backend_object_ids_are_stable(
+        object_hash: gix::hash::Kind,
+        expected: &[&str],
+    ) -> TestResult {
+        let settings = user_settings();
+        let temp_dir = new_temp_dir();
+        let backend = GitBackend::init_internal(&settings, temp_dir.path(), object_hash)?;
+        let (trees, commits) = write_codec_fixture(&backend)?;
+        let ids = trees
+            .iter()
+            .map(|(id, _)| id.hex())
+            .chain(commits.iter().map(|(id, _)| id.hex()))
+            .collect_vec();
+        assert_eq!(ids, expected);
+        Ok(())
+    }
+
+    #[test_case(gix::hash::Kind::Sha1 ; "sha1")]
+    #[test_case(gix::hash::Kind::Sha256; "sha256")]
+    fn test_codec_roundtrip_matches_backend(object_hash: gix::hash::Kind) -> TestResult {
+        let settings = user_settings();
+        let temp_dir = new_temp_dir();
+        let backend = GitBackend::init_internal(&settings, temp_dir.path(), object_hash)?;
+        let git_repo = backend.git_repo();
+        let (trees, commits) = write_codec_fixture(&backend)?;
+
+        let hash = |kind, body: &[u8]| gix::objs::compute_hash(object_hash, kind, body).unwrap();
+        for (id, contents) in &commits {
+            let git_object = git_repo.find_object(git_id(id))?;
+            let conflict_tree = if contents.root_tree.is_resolved() {
+                None
+            } else {
+                let first_term = git_repo.find_object(gix::ObjectId::from_bytes_or_panic(
+                    contents.root_tree.first().as_bytes(),
+                ))?;
+                let tree = codec::encode_conflict_tree(&contents.root_tree, &first_term.data)?;
+                let mut body = vec![];
+                tree.write_to(&mut body)?;
+                let tree_id = hash(gix::objs::Kind::Tree, &body);
+                assert_eq!(tree_id, git_object.try_to_commit_ref().unwrap().tree());
+                Some(TreeId::from_bytes(tree_id.as_bytes()))
+            };
+            let encoded = codec::encode_commit(
+                contents,
+                object_hash,
+                backend.write_change_id_header,
+                conflict_tree.as_ref(),
+            )?;
+            let mut body = vec![];
+            encoded.write_to(&mut body)?;
+            assert_eq!(body, git_object.data, "commit {id}");
+            assert_eq!(
+                hash(gix::objs::Kind::Commit, &body).as_bytes(),
+                id.as_bytes()
+            );
+
+            let read = backend.read_commit(id).block_on()?;
+            let mut written = contents.clone();
+            written.predecessors = read.predecessors.clone();
+            assert_eq!(read, written, "commit {id}");
+            let mut decoded = codec::decode_commit(id, &git_object.data, false)?;
+            decoded.predecessors = read.predecessors.clone();
+            assert_eq!(decoded, read, "commit {id}");
+        }
+        for (id, tree) in &trees {
+            let mut body = vec![];
+            codec::encode_tree(tree).write_to(&mut body)?;
+            assert_eq!(hash(gix::objs::Kind::Tree, &body).as_bytes(), id.as_bytes());
+            let read = backend.read_tree(RepoPath::root(), id).block_on()?;
+            assert_eq!(&read, tree);
+            assert_eq!(codec::decode_tree(id, &body)?, read);
+        }
+        Ok(())
     }
 
     fn git_id(commit_id: &CommitId) -> gix::ObjectId {
