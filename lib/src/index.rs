@@ -118,8 +118,23 @@ pub trait Index: Send + Sync {
         prefix: &HexPrefix,
     ) -> IndexResult<PrefixResolution<CommitId>>;
 
-    /// Returns true if `commit_id` is present in the index.
+    /// Returns true if `commit_id` is present in the index. An index whose
+    /// [`Index::supports_exact_queries()`] is false may also return true for
+    /// a commit that it does not have.
     async fn has_id(&self, commit_id: &CommitId) -> IndexResult<bool>;
+
+    /// Returns true if [`Index::has_id()`] is exact, and walking the commits
+    /// between two sets of heads costs in proportion to what is walked.
+    ///
+    /// When this is true, merging concurrent operations walks the commits
+    /// that each operation added and removed to record rewrites, so the
+    /// children of a rewritten commit are rebased, and a newly written commit
+    /// that the index already has is refused. An index that lacks either
+    /// property, such as one whose `has_id()` returns true for every id or
+    /// whose history is too long to walk, returns false.
+    fn supports_exact_queries(&self) -> bool {
+        false
+    }
 
     /// Returns true if `ancestor_id` commit is an ancestor of the
     /// `descendant_id` commit, or if `ancestor_id` equals `descendant_id`.

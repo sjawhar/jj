@@ -35,6 +35,7 @@ use testutils::TestRepo;
 use testutils::TestResult;
 use testutils::commit_transactions;
 use testutils::create_random_commit;
+use testutils::user_settings;
 use testutils::write_random_commit;
 use testutils::write_random_commit_with_parents;
 use testutils::write_random_commit_with_parents_and_description;
@@ -1096,5 +1097,50 @@ fn test_merge_operations_back_to_back_criss_cross() -> TestResult {
         .block_on()?;
     assert_eq!(repo_h.view().heads().len(), 2);
 
+    Ok(())
+}
+
+#[test_case(true ; "index declares exact queries")]
+#[test_case(false ; "index does not declare exact queries")]
+fn test_merge_view_rebases_with_custom_index(exact: bool) -> TestResult {
+    // We start with just commit A. Operation 1 rewrites A as A2. Operation 2,
+    // concurrent with it, adds commit B on A. The repository's index is not
+    // jj's default index.
+    let test_repo = TestRepo::init_with_wrapping_index(&user_settings(), exact);
+    assert_eq!(test_repo.repo.index_store().name(), "wrapping");
+
+    let mut tx = test_repo.repo.start_transaction();
+    let commit_a = write_random_commit(tx.repo_mut());
+    let repo = tx.commit("test").block_on()?;
+
+    let mut tx1 = repo.start_transaction();
+    let commit_a2 = tx1
+        .repo_mut()
+        .rewrite_commit(&commit_a)
+        .set_description("A2")
+        .write_unwrap();
+    tx1.repo_mut().rebase_descendants().block_on()?;
+
+    let mut tx2 = repo.start_transaction();
+    let commit_b = write_random_commit_with_parents(tx2.repo_mut(), &[&commit_a]);
+
+    let repo = commit_transactions(vec![tx1, tx2]);
+
+    let heads = repo.view().heads();
+    if exact {
+        // B was rebased onto A2, as it is with jj's default index.
+        assert_eq!(heads.len(), 1);
+        let head = repo.store().get_commit(heads.iter().next().unwrap())?;
+        assert_eq!(head.change_id(), commit_b.change_id());
+        assert_ne!(head.id(), commit_b.id());
+        assert_eq!(head.parent_ids(), vec![commit_a2.id().clone()]);
+    } else {
+        // Without exact queries, the merge records no rewrite: B stays on A,
+        // beside A2.
+        assert_eq!(
+            *heads,
+            hashset! {commit_a2.id().clone(), commit_b.id().clone()}
+        );
+    }
     Ok(())
 }

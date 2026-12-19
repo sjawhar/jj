@@ -409,8 +409,8 @@ impl DetachedCommitBuilder {
             &self.sign_settings,
         )
         .await?;
-        // FIXME: Google's index.has_id() always returns true.
-        if mut_repo.is_backed_by_default_index()
+        // Only an index with exact queries can say that the commit is new.
+        if mut_repo.index_supports_exact_queries()
             && mut_repo
                 .index()
                 .has_id(commit.id())

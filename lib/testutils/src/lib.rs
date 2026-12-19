@@ -46,6 +46,7 @@ use jj_lib::config::ConfigSource;
 use jj_lib::config::StackedConfig;
 use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::default_backend_factories::default_backend_factories;
+use jj_lib::default_index::DefaultIndexStore;
 use jj_lib::git_backend::GitBackend;
 use jj_lib::gitignore::GitIgnoreFile;
 use jj_lib::matchers::EverythingMatcher;
@@ -55,6 +56,7 @@ use jj_lib::merge::SameChange;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::RefTarget;
+use jj_lib::repo::IndexStoreInitializer;
 use jj_lib::repo::MutableRepo;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo;
@@ -87,6 +89,7 @@ use crate::test_backend::TestBackendFactory;
 pub mod git;
 pub mod proptest;
 pub mod test_backend;
+mod wrapping_index;
 
 /// Convenient return type for test functions.
 pub type TestResult<T = ()> = eyre::Result<T>;
@@ -300,6 +303,34 @@ impl TestRepo {
         backend: TestRepoBackend,
         settings: &UserSettings,
     ) -> Self {
+        Self::init_with_index_store(
+            backend,
+            settings,
+            ReadonlyRepo::default_index_store_initializer(),
+        )
+    }
+
+    /// Initializes a repository whose index is of a type other than jj's
+    /// default one. It answers from the default index. It declares exact
+    /// queries (`Index::supports_exact_queries()`) when `exact` is set, and
+    /// otherwise keeps the trait's default answer.
+    pub fn init_with_wrapping_index(settings: &UserSettings, exact: bool) -> Self {
+        use wrapping_index::WrappingIndexStore;
+        Self::init_with_index_store(TestRepoBackend::Test, settings, &|_, store_path| {
+            let inner = DefaultIndexStore::init(store_path)?;
+            if exact {
+                Ok(Box::new(WrappingIndexStore::<true> { inner }))
+            } else {
+                Ok(Box::new(WrappingIndexStore::<false> { inner }))
+            }
+        })
+    }
+
+    fn init_with_index_store(
+        backend: TestRepoBackend,
+        settings: &UserSettings,
+        index_store_initializer: &IndexStoreInitializer<'_>,
+    ) -> Self {
         let env = TestEnvironment::init();
 
         let repo_dir = env.root().join("repo");
@@ -313,7 +344,7 @@ impl TestRepo {
             ReadonlyRepo::default_workspace_store_initializer(),
             ReadonlyRepo::default_op_store_initializer(),
             ReadonlyRepo::default_op_heads_store_initializer(),
-            ReadonlyRepo::default_index_store_initializer(),
+            index_store_initializer,
             ReadonlyRepo::default_submodule_store_initializer(),
         )
         .block_on()
