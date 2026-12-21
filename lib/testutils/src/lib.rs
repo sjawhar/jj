@@ -64,10 +64,12 @@ use jj_git_backend::git_backend::GitBackend;
 use jj_git_backend::secret_backend::SecretBackend;
 use jj_lib::commit_builder::CommitBuilder;
 use jj_lib::default_backend_factories::default_backend_factories;
+use jj_lib::default_backend_factories::default_index_store_initializer;
 use jj_lib::default_backend_factories::default_store_initializers;
 use jj_lib::default_backend_factories::default_working_copy_factories;
 use jj_lib::default_backend_factories::default_workspace_loader_factory;
 use jj_lib::default_backend_factories::git_backend_settings;
+use jj_lib::default_index::DefaultIndexStore;
 use jj_lib::repo::MutableRepo;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo;
@@ -76,6 +78,7 @@ use jj_lib::revset::RevsetExpression;
 use jj_lib::rewrite::RebaseOptions;
 use jj_lib::rewrite::RebasedCommit;
 use jj_lib::signing_factory::signer_from_settings;
+use jj_lib::store_factories::IndexStoreInitializer;
 use jj_lib::store_factories::StoreFactories;
 use jj_lib::store_factories::StoreInitializers;
 use jj_lib::transaction::Transaction;
@@ -89,9 +92,12 @@ use jj_working_copy::working_copy::SnapshotStats;
 use pollster::FutureExt as _;
 use tempfile::TempDir;
 
+use crate::recording_index::FreshChangeIds;
+use crate::recording_index::RecordingIndexStore;
 use crate::test_backend::TestBackendFactory;
 
 pub mod git;
+pub mod recording_index;
 pub mod test_backend;
 pub mod working_copy;
 
@@ -341,6 +347,27 @@ impl TestRepo {
         backend: TestRepoBackend,
         settings: &UserSettings,
     ) -> Self {
+        Self::init_with_index_store(backend, settings, default_index_store_initializer())
+    }
+
+    /// Initializes a repository whose index answers from jj's default index
+    /// and records the change ids passed to
+    /// [`Index::note_fresh_change_id()`](jj_core::index::Index::note_fresh_change_id).
+    pub fn init_recording_fresh_change_ids(settings: &UserSettings) -> (Self, FreshChangeIds) {
+        let noted = FreshChangeIds::default();
+        let test_repo =
+            Self::init_with_index_store(TestRepoBackend::Test, settings, &|_, store_path| {
+                let inner = DefaultIndexStore::init(store_path)?;
+                Ok(Box::new(RecordingIndexStore::new(inner, noted.clone())))
+            });
+        (test_repo, noted)
+    }
+
+    fn init_with_index_store(
+        backend: TestRepoBackend,
+        settings: &UserSettings,
+        index_store_initializer: &IndexStoreInitializer<'_>,
+    ) -> Self {
         let env = TestEnvironment::init();
 
         let repo_dir = env.root().join("repo");
@@ -348,6 +375,7 @@ impl TestRepo {
 
         let store_initializers = StoreInitializers {
             backend: &|settings, store_path| backend.init_backend(&env, settings, store_path),
+            index_store: index_store_initializer,
             ..default_store_initializers()
         };
         let repo = store_initializers

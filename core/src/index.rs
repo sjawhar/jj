@@ -74,6 +74,14 @@ pub trait Index: Send + Sync {
     /// Returns true if `commit_id` is present in the index.
     async fn has_id(&self, commit_id: &CommitId) -> IndexResult<bool>;
 
+    /// Called before jj writes a new commit whose change id it drew at random
+    /// for that commit, rather than taking it from another commit. Unless the
+    /// random source was seeded, no commit outside this process carries that
+    /// change id, so an index whose lookups are remote can answer questions
+    /// about the new commit and its change without asking. The default does
+    /// nothing.
+    fn note_fresh_change_id(&self, _change_id: &ChangeId) {}
+
     /// Returns true if `ancestor_id` commit is an ancestor of the
     /// `descendant_id` commit, or if `ancestor_id` equals `descendant_id`.
     async fn is_ancestor(

@@ -466,3 +466,85 @@ fn test_commit_builder_descendants(backend: TestRepoBackend) -> TestResult {
     assert!(rebase_map.is_empty());
     Ok(())
 }
+
+#[test]
+fn test_write_notes_fresh_change_id() -> TestResult {
+    // The test settings seed the random source (`debug.randomness-seed`); jj
+    // notes a drawn change id all the same, and the index decides what a
+    // seeded draw is worth.
+    let (test_repo, noted) = TestRepo::init_recording_fresh_change_ids(&testutils::user_settings());
+    let repo = &test_repo.repo;
+    let root_commit_id = repo.store().root_commit_id().clone();
+    let take_noted = || std::mem::take(&mut *noted.lock().unwrap());
+
+    // A new commit's change id is drawn for it.
+    let mut tx = repo.start_transaction();
+    let commit1 = tx
+        .repo_mut()
+        .new_commit(
+            vec![root_commit_id.clone()],
+            repo.store().empty_merged_tree(),
+        )
+        .write_unwrap();
+    assert_eq!(take_noted(), vec![commit1.change_id().clone()]);
+
+    // A rewrite keeps the change id it was given.
+    let commit2 = tx
+        .repo_mut()
+        .rewrite_commit(&commit1)
+        .block_on()
+        .set_description("rewritten")
+        .write_unwrap();
+    assert_eq!(commit2.change_id(), commit1.change_id());
+    assert_eq!(take_noted(), vec![]);
+
+    // A rewrite that draws a new change id, attached and detached.
+    let commit3 = tx
+        .repo_mut()
+        .rewrite_commit(&commit2)
+        .block_on()
+        .clear_rewrite_source()
+        .generate_new_change_id()
+        .write_unwrap();
+    assert_ne!(commit3.change_id(), commit2.change_id());
+    assert_eq!(take_noted(), vec![commit3.change_id().clone()]);
+    let mut detached = tx.repo_mut().rewrite_commit(&commit3).block_on().detach();
+    detached.clear_rewrite_source();
+    detached.generate_new_change_id();
+    let commit4 = detached.write(tx.repo_mut()).block_on()?;
+    assert_ne!(commit4.change_id(), commit3.change_id());
+    assert_eq!(take_noted(), vec![commit4.change_id().clone()]);
+
+    // A change id set by the caller was not drawn, nor is a drawn one the
+    // caller replaced, but one drawn after it is.
+    let given = ChangeId::new(vec![7; 16]);
+    let commit5 = tx
+        .repo_mut()
+        .new_commit(
+            vec![root_commit_id.clone()],
+            repo.store().empty_merged_tree(),
+        )
+        .set_change_id(given.clone())
+        .write_unwrap();
+    assert_eq!(commit5.change_id(), &given);
+    assert_eq!(take_noted(), vec![]);
+    let commit6 = tx
+        .repo_mut()
+        .new_commit(vec![root_commit_id], repo.store().empty_merged_tree())
+        .set_change_id(given.clone())
+        .generate_new_change_id()
+        .write_unwrap();
+    assert_ne!(commit6.change_id(), &given);
+    assert_eq!(take_noted(), vec![commit6.change_id().clone()]);
+
+    // A commit written without being made visible is not noted.
+    tx.repo_mut()
+        .new_commit(vec![commit6.id().clone()], repo.store().empty_merged_tree())
+        .detach()
+        .write_hidden()
+        .block_on()?;
+    assert_eq!(take_noted(), vec![]);
+    tx.repo_mut().rebase_descendants().block_on()?;
+    tx.commit("test").block_on()?;
+    Ok(())
+}
