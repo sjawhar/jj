@@ -39,6 +39,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed bugs
 
+* `jj git clone` and `jj git init` now set `trunk()` to the remote's default
+  branch even when a tag has the same name.
+
 * A merge whose conflicts have many terms, such as the rebase of a merge over
   a deep history of criss-cross merges, no longer takes time quadratic in the
   number of terms. A merge now keeps the contents of the files that it reads

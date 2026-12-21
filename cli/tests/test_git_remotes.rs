@@ -603,7 +603,7 @@ fn test_git_remote_rename_updates_trunk() {
     let output = local_dir.run_jj(["git", "remote", "rename", "origin", "upstream"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
-    Updating the revset alias `trunk()` to `main@upstream`.
+    Updating the revset alias `trunk()` to `remote_bookmark(main@upstream)`.
     [EOF]
     ");
 
@@ -674,7 +674,7 @@ fn test_git_remote_with_preset_config() {
     [EOF]
     "#);
     insta::assert_snapshot!(list_trunk_config(), @r#"
-    revset-aliases.'trunk()' = "main@origin"
+    revset-aliases.'trunk()' = "remote_bookmark(main@origin)"
     [EOF]
     "#);
 
@@ -682,7 +682,7 @@ fn test_git_remote_with_preset_config() {
     let output = local_dir.run_jj(["git", "remote", "rename", "origin", "foo"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
-    Updating the revset alias `trunk()` to `main@foo`.
+    Updating the revset alias `trunk()` to `remote_bookmark(main@foo)`.
     [EOF]
     ");
     insta::assert_snapshot!(list_remotes_config(), @r#"
@@ -695,7 +695,7 @@ fn test_git_remote_with_preset_config() {
     [EOF]
     "#);
     insta::assert_snapshot!(list_trunk_config(), @r#"
-    revset-aliases.'trunk()' = "main@foo"
+    revset-aliases.'trunk()' = "remote_bookmark(main@foo)"
     [EOF]
     "#);
 

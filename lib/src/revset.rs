@@ -155,6 +155,7 @@ pub enum RevsetCommitRef {
     WorkingCopies,
     Symbol(String),
     RemoteSymbol(RemoteRefSymbolBuf),
+    RemoteBookmark(RemoteRefSymbolBuf),
     ChangeId(HexPrefix),
     CommitId(HexPrefix),
     Bookmarks(StringExpression),
@@ -1371,6 +1372,7 @@ pub fn expect_string_expression(
                 Ok(StringExpression::pattern(pattern))
             }
             ExpressionKind::RemoteSymbol(_)
+            | ExpressionKind::RemoteBookmark(_)
             | ExpressionKind::AtWorkspace(_)
             | ExpressionKind::AtCurrentWorkspace
             | ExpressionKind::DagRangeAll
@@ -1485,6 +1487,9 @@ pub fn lower_expression(
             node.span,
         )),
         ExpressionKind::RemoteSymbol(symbol) => Ok(RevsetExpression::remote_symbol(symbol.clone())),
+        ExpressionKind::RemoteBookmark(symbol) => Ok(Arc::new(RevsetExpression::CommitRef(
+            RevsetCommitRef::RemoteBookmark(symbol.clone()),
+        ))),
         ExpressionKind::AtWorkspace(name) => Ok(RevsetExpression::working_copy(name.into())),
         ExpressionKind::AtCurrentWorkspace => {
             let ctx = context.workspace.as_ref().ok_or_else(|| {
@@ -2742,11 +2747,16 @@ fn resolve_remote_symbol(
     if let Some(id) = to_resolved_ref("remote_tag", symbol, &remote_ref.target)? {
         return Ok(id);
     }
+    try_resolve_remote_bookmark(repo, symbol)?
+        .ok_or_else(|| make_no_such_symbol_error(repo, symbol.to_string()))
+}
+
+fn try_resolve_remote_bookmark(
+    repo: &dyn Repo,
+    symbol: RemoteRefSymbol<'_>,
+) -> Result<Option<CommitId>, RevsetResolutionError> {
     let remote_ref = repo.view().get_remote_bookmark(symbol);
-    if let Some(id) = to_resolved_ref("remote_bookmark", symbol, &remote_ref.target)? {
-        return Ok(id);
-    }
-    Err(make_no_such_symbol_error(repo, symbol.to_string()))
+    to_resolved_ref("remote_bookmark", symbol, &remote_ref.target)
 }
 
 fn to_resolved_ref(
@@ -3050,6 +3060,16 @@ fn resolve_commit_ref(
             let commit_id = resolve_remote_symbol(repo, symbol.as_ref())?;
             Ok(vec![commit_id])
         }
+        RevsetCommitRef::RemoteBookmark(symbol) => {
+            let commit_id =
+                try_resolve_remote_bookmark(repo, symbol.as_ref())?.ok_or_else(|| {
+                    RevsetResolutionError::NoSuchRevision {
+                        name: symbol.to_string(),
+                        candidates: vec![],
+                    }
+                })?;
+            Ok(vec![commit_id])
+        }
         RevsetCommitRef::WorkingCopy(name) => {
             if let Some(commit_id) = repo.view().get_wc_commit_id(name) {
                 Ok(vec![commit_id.clone()])
@@ -3134,6 +3154,7 @@ fn commit_id_prefix(commit_ref: &RevsetCommitRef) -> Option<HexPrefix> {
         RevsetCommitRef::Symbol(symbol) => HexPrefix::try_from_hex(symbol),
         RevsetCommitRef::CommitId(prefix) => Some(prefix.clone()),
         RevsetCommitRef::RemoteSymbol(_)
+        | RevsetCommitRef::RemoteBookmark(_)
         | RevsetCommitRef::WorkingCopy(_)
         | RevsetCommitRef::WorkingCopies
         | RevsetCommitRef::ChangeId(_)
@@ -3151,6 +3172,7 @@ fn change_id_prefix(commit_ref: &RevsetCommitRef) -> Option<HexPrefix> {
         RevsetCommitRef::Symbol(symbol) => parse_change_symbol(symbol).map(|(_, prefix, _)| prefix),
         RevsetCommitRef::ChangeId(prefix) => Some(prefix.clone()),
         RevsetCommitRef::RemoteSymbol(_)
+        | RevsetCommitRef::RemoteBookmark(_)
         | RevsetCommitRef::WorkingCopy(_)
         | RevsetCommitRef::WorkingCopies
         | RevsetCommitRef::CommitId(_)

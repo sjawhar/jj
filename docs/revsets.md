@@ -293,6 +293,11 @@ revsets (expressions) as arguments.
   bookmarks `push-123` and `repushed` but not the bookmark `main`. If a bookmark
   is in a conflicted state, all its possible targets are included.
 
+* `remote_bookmark(name@remote)`: The target of a single remote bookmark.
+  Unlike `name@remote`, this never matches a tag. It is an error if the
+  bookmark does not exist or is conflicted. The literal `name@remote` form
+  inside `remote_bookmark()` is not subject to alias expansion.
+
 * `remote_bookmarks([name_pattern], [[remote=]remote_pattern])`: All remote
   bookmarks targets across all remotes. If just the `name_pattern` is specified,
   the bookmarks whose names match the given [string pattern](#string-patterns)
