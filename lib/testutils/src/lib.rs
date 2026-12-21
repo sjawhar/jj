@@ -87,6 +87,7 @@ use tempfile::TempDir;
 use crate::test_backend::TestBackendFactory;
 
 pub mod git;
+pub mod prefetch_recording;
 pub mod proptest;
 pub mod test_backend;
 mod wrapping_index;

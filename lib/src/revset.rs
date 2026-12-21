@@ -691,10 +691,11 @@ impl UserRevsetExpression {
     /// Resolve a user-provided expression. Symbols will be resolved using the
     /// provided [`SymbolResolver`].
     pub fn resolve_user_expression<'a>(
-        &self,
+        self: &Arc<Self>,
         repo: &'a dyn Repo,
         symbol_resolver: &SymbolResolver,
     ) -> Result<ResolvedRevset<'a>, RevsetResolutionError> {
+        prefetch_expression_prefixes(repo, self)?;
         let mut resolver = ExpressionSymbolResolver::new(repo, symbol_resolver);
         let expression = resolver.fold_expression(self)?;
         Ok(ResolvedRevset {
@@ -1843,7 +1844,7 @@ trait ExpressionStateFolder<InSt: ExpressionState, OutSt: ExpressionState> {
     fn fold_at_operation(
         &mut self,
         operation: &InSt::Operation,
-        candidates: &RevsetExpression<InSt>,
+        candidates: &Arc<RevsetExpression<InSt>>,
     ) -> Result<Arc<RevsetExpression<OutSt>>, Self::Error>;
 }
 
@@ -2915,18 +2916,7 @@ impl PartialSymbolResolver for ChangePrefixResolver<'_> {
         repo: &dyn Repo,
         symbol: &str,
     ) -> Result<Option<CommitId>, RevsetResolutionError> {
-        let (change_id, offset) = if let Some((prefix, suffix)) = symbol.split_once('/') {
-            if prefix.is_empty() || suffix.is_empty() {
-                return Ok(None);
-            }
-            let Ok(offset) = suffix.parse() else {
-                return Ok(None);
-            };
-            (prefix, Some(offset))
-        } else {
-            (symbol, None)
-        };
-        let Some(prefix) = HexPrefix::try_from_reverse_hex(change_id) else {
+        let Some((change_id, prefix, offset)) = parse_change_symbol(symbol) else {
             return Ok(None);
         };
         let Some(targets) = self.try_resolve(repo, &prefix)? else {
@@ -2945,6 +2935,21 @@ impl PartialSymbolResolver for ChangePrefixResolver<'_> {
             }),
         }
     }
+}
+
+/// Splits a change symbol such as `xyz` or `xyz/1` into its change ID part,
+/// the prefix that part decodes to, and the offset.
+fn parse_change_symbol(symbol: &str) -> Option<(&str, HexPrefix, Option<usize>)> {
+    let (change_id, offset) = if let Some((prefix, suffix)) = symbol.split_once('/') {
+        if prefix.is_empty() || suffix.is_empty() {
+            return None;
+        }
+        (prefix, Some(suffix.parse().ok()?))
+    } else {
+        (symbol, None)
+    };
+    let prefix = HexPrefix::try_from_reverse_hex(change_id)?;
+    Some((change_id, prefix, offset))
 }
 
 /// An extension of the [`SymbolResolver`].
@@ -3122,6 +3127,81 @@ fn resolve_commit_ref(
     }
 }
 
+/// Returns the commit ID prefix that resolving `commit_ref` looks up, if any.
+fn commit_id_prefix(commit_ref: &RevsetCommitRef) -> Option<HexPrefix> {
+    match commit_ref {
+        RevsetCommitRef::Symbol(symbol) if symbol.is_empty() => None,
+        RevsetCommitRef::Symbol(symbol) => HexPrefix::try_from_hex(symbol),
+        RevsetCommitRef::CommitId(prefix) => Some(prefix.clone()),
+        RevsetCommitRef::RemoteSymbol(_)
+        | RevsetCommitRef::WorkingCopy(_)
+        | RevsetCommitRef::WorkingCopies
+        | RevsetCommitRef::ChangeId(_)
+        | RevsetCommitRef::Bookmarks(_)
+        | RevsetCommitRef::RemoteBookmarks { .. }
+        | RevsetCommitRef::Tags(_)
+        | RevsetCommitRef::RemoteTags { .. } => None,
+    }
+}
+
+/// Returns the change ID prefix that resolving `commit_ref` looks up, if any.
+fn change_id_prefix(commit_ref: &RevsetCommitRef) -> Option<HexPrefix> {
+    match commit_ref {
+        RevsetCommitRef::Symbol(symbol) if symbol.is_empty() => None,
+        RevsetCommitRef::Symbol(symbol) => parse_change_symbol(symbol).map(|(_, prefix, _)| prefix),
+        RevsetCommitRef::ChangeId(prefix) => Some(prefix.clone()),
+        RevsetCommitRef::RemoteSymbol(_)
+        | RevsetCommitRef::WorkingCopy(_)
+        | RevsetCommitRef::WorkingCopies
+        | RevsetCommitRef::CommitId(_)
+        | RevsetCommitRef::Bookmarks(_)
+        | RevsetCommitRef::RemoteBookmarks { .. }
+        | RevsetCommitRef::Tags(_)
+        | RevsetCommitRef::RemoteTags { .. } => None,
+    }
+}
+
+/// Passes the commit and change ID prefixes that `expression` names outside
+/// `at_operation()` to the index of `repo` before any of them is resolved, so
+/// an index whose lookups are remote can fetch them in one request.
+fn prefetch_expression_prefixes(
+    repo: &dyn Repo,
+    expression: &Arc<UserRevsetExpression>,
+) -> Result<(), RevsetResolutionError> {
+    // `HexPrefix` isn't `Hash` here, and an expression names few prefixes.
+    fn add_new(prefixes: &mut Vec<HexPrefix>, prefix: Option<HexPrefix>) {
+        if let Some(prefix) = prefix
+            && !prefixes.contains(&prefix)
+        {
+            prefixes.push(prefix);
+        }
+    }
+
+    let mut commit_prefixes = vec![];
+    let mut change_prefixes = vec![];
+    transform_expression(
+        expression,
+        |expression| match expression.as_ref() {
+            RevsetExpression::CommitRef(commit_ref) => {
+                add_new(&mut commit_prefixes, commit_id_prefix(commit_ref));
+                add_new(&mut change_prefixes, change_id_prefix(commit_ref));
+                ControlFlow::Continue(())
+            }
+            // Resolved in the repo at that operation, which prefetches them.
+            RevsetExpression::AtOperation { .. } => ControlFlow::Break(None),
+            _ => ControlFlow::Continue(()),
+        },
+        |_| None,
+    );
+    if commit_prefixes.is_empty() && change_prefixes.is_empty() {
+        return Ok(());
+    }
+    repo.index()
+        .prefetch_prefixes(&commit_prefixes, &change_prefixes)
+        .block_on()
+        .map_err(|err| RevsetResolutionError::Other(err.into()))
+}
+
 /// Resolves symbols and commit refs recursively.
 struct ExpressionSymbolResolver<'a, 'b> {
     // The repo the expression will be evaluated against.
@@ -3194,9 +3274,10 @@ impl ExpressionStateFolder<UserExpressionState, ResolvedExpressionState>
     fn fold_at_operation(
         &mut self,
         operation: &String,
-        candidates: &UserRevsetExpression,
+        candidates: &Arc<UserRevsetExpression>,
     ) -> Result<Arc<ResolvedRevsetExpression>, Self::Error> {
         let at_op_repo = reload_repo_at_operation(self.repo(), operation)?;
+        prefetch_expression_prefixes(at_op_repo.as_ref(), candidates)?;
         let at_op_operation = at_op_repo.op_id().clone();
         if self.other_operations.insert(at_op_operation) {
             // TODO: if we can test if at_op_operation is an ancestor of self.repo().op_id(), we can
