@@ -118,6 +118,21 @@ pub trait Index: Send + Sync {
         prefix: &HexPrefix,
     ) -> IndexResult<PrefixResolution<CommitId>>;
 
+    /// Called by revset symbol resolution with every commit-id and change-id
+    /// prefix an expression names, before any of them is resolved, so an index
+    /// whose lookups are remote can fetch them together. The default does
+    /// nothing.
+    ///
+    /// A later lookup of any of these prefixes must return what it would have
+    /// returned without this call.
+    async fn prefetch_prefixes(
+        &self,
+        _commit_prefixes: &[HexPrefix],
+        _change_prefixes: &[HexPrefix],
+    ) -> IndexResult<()> {
+        Ok(())
+    }
+
     /// Returns true if `commit_id` is present in the index.
     async fn has_id(&self, commit_id: &CommitId) -> IndexResult<bool>;
 

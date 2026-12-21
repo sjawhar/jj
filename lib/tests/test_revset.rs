@@ -77,6 +77,8 @@ use testutils::TestWorkspace;
 use testutils::create_random_commit;
 use testutils::create_tree;
 use testutils::create_tree_with;
+use testutils::prefetch_recording::Prefetch;
+use testutils::prefetch_recording::PrefetchRecordingRepo;
 use testutils::repo_path;
 use testutils::write_random_commit;
 use testutils::write_random_commit_with_parents;
@@ -559,6 +561,126 @@ fn test_resolve_symbol_in_different_disambiguation_context() -> TestResult {
     assert_matches!(
         symbol_resolver.resolve_symbol(repo1.as_ref(), &commit2.id().hex()[0..1]),
         Err(RevsetResolutionError::NoSuchRevision { .. })
+    );
+    Ok(())
+}
+
+#[test]
+fn test_resolve_prefetches_prefixes_in_one_call() -> TestResult {
+    let test_repo = TestRepo::init();
+    let repo = &test_repo.repo;
+
+    let mut tx = repo.start_transaction();
+    let commit1 = write_random_commit(tx.repo_mut());
+    let commit2 = write_random_commit(tx.repo_mut());
+    let commit3 = write_random_commit(tx.repo_mut());
+    let commit4 = write_random_commit(tx.repo_mut());
+    let repo = tx.commit("test").block_on()?;
+    let recording_repo = PrefetchRecordingRepo::new(repo.as_ref());
+
+    let commit_prefix = |commit: &Commit| commit.id().hex()[..12].to_owned();
+    let change_prefix = |commit: &Commit| commit.change_id().reverse_hex()[..12].to_owned();
+    let sorted_ids = |commits: &[&Commit]| {
+        commits
+            .iter()
+            .map(|c| c.id().clone())
+            .sorted()
+            .collect_vec()
+    };
+    let resolve = |aliases_map: &RevsetAliasesMap, revset_str: &str| -> TestResult<Vec<CommitId>> {
+        let ids = try_resolve_commit_ids_with_aliases(&recording_repo, aliases_map, revset_str)?;
+        Ok(ids.into_iter().sorted().collect())
+    };
+
+    // Symbols and commit_id()/change_id() arguments, each prefix once.
+    let revset_str = format!(
+        "{c1} | {ch2} | commit_id({c3}) | change_id({ch4}) | commit_id({c1})",
+        c1 = commit_prefix(&commit1),
+        ch2 = change_prefix(&commit2),
+        c3 = commit_prefix(&commit3),
+        ch4 = change_prefix(&commit4),
+    );
+    assert_eq!(
+        resolve(&RevsetAliasesMap::new(), &revset_str)?,
+        sorted_ids(&[&commit1, &commit2, &commit3, &commit4])
+    );
+    assert_eq!(
+        recording_repo.take_prefetches(),
+        vec![Prefetch {
+            commit_prefixes: [commit_prefix(&commit1), commit_prefix(&commit3)]
+                .into_iter()
+                .sorted()
+                .collect(),
+            change_prefixes: [change_prefix(&commit2), change_prefix(&commit4)]
+                .into_iter()
+                .sorted()
+                .collect(),
+        }]
+    );
+
+    // An alias's prefixes are passed after the alias is expanded.
+    let mut aliases_map = RevsetAliasesMap::new();
+    aliases_map.insert(
+        "several",
+        format!("{} | {}", commit_prefix(&commit2), change_prefix(&commit3)),
+        None,
+    )?;
+    let revset_str = format!("several | {}", change_prefix(&commit4));
+    assert_eq!(
+        resolve(&aliases_map, &revset_str)?,
+        sorted_ids(&[&commit2, &commit3, &commit4])
+    );
+    assert_eq!(
+        recording_repo.take_prefetches(),
+        vec![Prefetch {
+            commit_prefixes: vec![commit_prefix(&commit2)],
+            change_prefixes: [change_prefix(&commit3), change_prefix(&commit4)]
+                .into_iter()
+                .sorted()
+                .collect(),
+        }]
+    );
+
+    // Prefixes inside at_operation() are resolved in, and passed to, the
+    // index of that operation's repo.
+    let revset_str = format!(
+        "{} | at_operation(@, {})",
+        commit_prefix(&commit1),
+        commit_prefix(&commit2)
+    );
+    assert_eq!(
+        resolve(&RevsetAliasesMap::new(), &revset_str)?,
+        sorted_ids(&[&commit1, &commit2])
+    );
+    assert_eq!(
+        recording_repo.take_prefetches(),
+        vec![Prefetch {
+            commit_prefixes: vec![commit_prefix(&commit1)],
+            change_prefixes: vec![],
+        }]
+    );
+
+    // An expression that names no prefix makes no call.
+    resolve(&RevsetAliasesMap::new(), "root() | visible_heads()")?;
+    assert_eq!(recording_repo.take_prefetches(), vec![]);
+    Ok(())
+}
+
+#[test]
+fn test_resolve_fails_when_prefetch_fails() -> TestResult {
+    let test_repo = TestRepo::init();
+    let repo = &test_repo.repo;
+
+    let mut tx = repo.start_transaction();
+    let commit1 = write_random_commit(tx.repo_mut());
+    let repo = tx.commit("test").block_on()?;
+    let failing_repo = PrefetchRecordingRepo::failing(repo.as_ref(), "index unavailable");
+
+    // present() doesn't suppress an index error.
+    let revset_str = format!("present({})", commit1.id().hex());
+    assert_matches!(
+        try_resolve_expression(&failing_repo, &revset_str),
+        Err(RevsetResolutionError::Other(err)) if err.to_string() == "index unavailable"
     );
     Ok(())
 }
@@ -1056,9 +1178,17 @@ fn try_resolve_expression<'a>(
     repo: &'a dyn Repo,
     revset_str: &str,
 ) -> Result<ResolvedRevset<'a>, RevsetResolutionError> {
+    try_resolve_expression_with_aliases(repo, &RevsetAliasesMap::default(), revset_str)
+}
+
+fn try_resolve_expression_with_aliases<'a>(
+    repo: &'a dyn Repo,
+    aliases_map: &RevsetAliasesMap,
+    revset_str: &str,
+) -> Result<ResolvedRevset<'a>, RevsetResolutionError> {
     let settings = testutils::user_settings();
     let context = RevsetParseContext {
-        aliases_map: &RevsetAliasesMap::default(),
+        aliases_map,
         local_variables: HashMap::new(),
         user_email: settings.user_email(),
         date_pattern_context: chrono::Utc::now().fixed_offset().into(),
@@ -1076,13 +1206,23 @@ fn try_resolve_commit_ids(
     repo: &dyn Repo,
     revset_str: &str,
 ) -> Result<Vec<CommitId>, RevsetResolutionError> {
-    Ok(try_resolve_expression(repo, revset_str)?
-        .evaluate()
-        .unwrap()
-        .stream()
-        .map(Result::unwrap)
-        .collect()
-        .block_on())
+    try_resolve_commit_ids_with_aliases(repo, &RevsetAliasesMap::default(), revset_str)
+}
+
+fn try_resolve_commit_ids_with_aliases(
+    repo: &dyn Repo,
+    aliases_map: &RevsetAliasesMap,
+    revset_str: &str,
+) -> Result<Vec<CommitId>, RevsetResolutionError> {
+    Ok(
+        try_resolve_expression_with_aliases(repo, aliases_map, revset_str)?
+            .evaluate()
+            .unwrap()
+            .stream()
+            .map(Result::unwrap)
+            .collect()
+            .block_on(),
+    )
 }
 
 fn try_evaluate_expression(
