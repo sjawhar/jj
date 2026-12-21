@@ -92,6 +92,7 @@ use tempfile::TempDir;
 use crate::test_backend::TestBackendFactory;
 
 pub mod git;
+pub mod prefetch_recording;
 pub mod test_backend;
 pub mod working_copy;
 

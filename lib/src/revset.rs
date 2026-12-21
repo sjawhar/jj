@@ -726,7 +726,7 @@ impl UserRevsetExpression {
     ) -> Result<ResolvedRevset<'a>, RevsetResolutionError> {
         let symbols = ReferencedSymbols::collect(self)
             .resolve(repo, symbol_resolver)
-            .await;
+            .await?;
         let mut resolver = ExpressionSymbolResolver::new(repo, symbols);
         let expression = resolver.fold_expression(self)?;
         Ok(ResolvedRevset {
@@ -2876,18 +2876,7 @@ impl PartialSymbolResolver for ChangePrefixResolver<'_> {
         repo: &dyn Repo,
         symbol: &str,
     ) -> Result<Option<CommitId>, RevsetResolutionError> {
-        let (change_id, offset) = if let Some((prefix, suffix)) = symbol.split_once('/') {
-            if prefix.is_empty() || suffix.is_empty() {
-                return Ok(None);
-            }
-            let Ok(offset) = suffix.parse() else {
-                return Ok(None);
-            };
-            (prefix, Some(offset))
-        } else {
-            (symbol, None)
-        };
-        let Some(prefix) = HexPrefix::try_from_reverse_hex(change_id) else {
+        let Some((change_id, prefix, offset)) = parse_change_symbol(symbol) else {
             return Ok(None);
         };
         let Some(targets) = self.try_resolve(repo, &prefix).await? else {
@@ -2906,6 +2895,21 @@ impl PartialSymbolResolver for ChangePrefixResolver<'_> {
             }),
         }
     }
+}
+
+/// Splits a change symbol such as `xyz` or `xyz/1` into its change ID part,
+/// the prefix that part decodes to, and the offset.
+fn parse_change_symbol(symbol: &str) -> Option<(&str, HexPrefix, Option<usize>)> {
+    let (change_id, offset) = if let Some((prefix, suffix)) = symbol.split_once('/') {
+        if prefix.is_empty() || suffix.is_empty() {
+            return None;
+        }
+        (prefix, Some(suffix.parse().ok()?))
+    } else {
+        (symbol, None)
+    };
+    let prefix = HexPrefix::try_from_reverse_hex(change_id)?;
+    Some((change_id, prefix, offset))
 }
 
 /// An extension of the [`SymbolResolver`].
@@ -3015,6 +3019,26 @@ impl SymbolKey {
             | RevsetCommitRef::RemoteBookmarks { .. }
             | RevsetCommitRef::Tags(_)
             | RevsetCommitRef::RemoteTags { .. } => None,
+        }
+    }
+
+    /// Returns the commit ID prefix that resolving this key looks up, if any.
+    fn commit_id_prefix(&self) -> Option<HexPrefix> {
+        match self {
+            Self::Symbol(symbol) if symbol.is_empty() => None,
+            Self::Symbol(symbol) => HexPrefix::try_from_hex(symbol),
+            Self::ChangeId(_) => None,
+            Self::CommitId(prefix) => Some(prefix.clone()),
+        }
+    }
+
+    /// Returns the change ID prefix that resolving this key looks up, if any.
+    fn change_id_prefix(&self) -> Option<HexPrefix> {
+        match self {
+            Self::Symbol(symbol) if symbol.is_empty() => None,
+            Self::Symbol(symbol) => parse_change_symbol(symbol).map(|(_, prefix, _)| prefix),
+            Self::ChangeId(prefix) => Some(prefix.clone()),
+            Self::CommitId(_) => None,
         }
     }
 
@@ -3242,7 +3266,7 @@ impl ReferencedSymbols {
         self,
         base_repo: &dyn Repo,
         symbol_resolver: &SymbolResolver<'_>,
-    ) -> ResolvedSymbols {
+    ) -> Result<ResolvedSymbols, RevsetResolutionError> {
         let mut nested_repos: Vec<Option<Arc<ReadonlyRepo>>> = vec![None; self.scopes.len()];
         let mut scopes = Vec::with_capacity(self.scopes.len());
         for (index, scope) in self.scopes.into_iter().enumerate() {
@@ -3255,6 +3279,26 @@ impl ReferencedSymbols {
                 scopes.push(ResolvedScope::default());
                 continue;
             };
+            let commit_prefixes = scope
+                .symbols
+                .iter()
+                .filter_map(SymbolKey::commit_id_prefix)
+                .unique()
+                .collect_vec();
+            let change_prefixes = scope
+                .symbols
+                .iter()
+                .filter_map(SymbolKey::change_id_prefix)
+                .unique()
+                .collect_vec();
+            // Lets an index whose lookups are remote fetch them in one request.
+            if !commit_prefixes.is_empty() || !change_prefixes.is_empty() {
+                scope_repo
+                    .index()
+                    .prefetch_prefixes(&commit_prefixes, &change_prefixes)
+                    .await
+                    .map_err(|err| RevsetResolutionError::Other(err.into()))?;
+            }
             let symbol_resolutions = scope.symbols.into_iter().map(async |key| {
                 let resolution = key.resolve(scope_repo, symbol_resolver).await.map_err(Some);
                 (key, resolution)
@@ -3286,7 +3330,7 @@ impl ReferencedSymbols {
                 symbols: symbols.into_iter().collect(),
             });
         }
-        ResolvedSymbols { scopes }
+        Ok(ResolvedSymbols { scopes })
     }
 }
 
