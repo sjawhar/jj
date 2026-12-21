@@ -138,6 +138,14 @@ pub trait Index: Send + Sync {
     /// a commit that it does not have.
     async fn has_id(&self, commit_id: &CommitId) -> IndexResult<bool>;
 
+    /// Called before jj writes a new commit whose change id it drew at random
+    /// for that commit, rather than taking it from another commit. Unless the
+    /// random source was seeded, no commit outside this process carries that
+    /// change id, so an index whose lookups are remote can answer questions
+    /// about the new commit and its change without asking. The default does
+    /// nothing.
+    fn note_fresh_change_id(&self, _change_id: &ChangeId) {}
+
     /// Returns true if [`Index::has_id()`] is exact, and walking the commits
     /// between two sets of heads costs in proportion to what is walked.
     ///

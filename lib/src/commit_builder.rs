@@ -182,6 +182,8 @@ pub struct DetachedCommitBuilder {
     sign_key_override: Option<String>,
     sign_settings: SignSettings,
     record_predecessors_in_commit: bool,
+    /// Whether `commit.change_id` was drawn at random for this commit.
+    drawn_change_id: bool,
 }
 
 impl DetachedCommitBuilder {
@@ -221,6 +223,7 @@ impl DetachedCommitBuilder {
             sign_key_override: None,
             sign_settings: settings.sign_settings(),
             record_predecessors_in_commit,
+            drawn_change_id: true,
         }
     }
 
@@ -269,6 +272,7 @@ impl DetachedCommitBuilder {
             sign_key_override: None,
             sign_settings: settings.sign_settings(),
             record_predecessors_in_commit,
+            drawn_change_id: false,
         }
     }
 
@@ -338,11 +342,13 @@ impl DetachedCommitBuilder {
 
     pub fn set_change_id(&mut self, change_id: ChangeId) -> &mut Self {
         self.commit.change_id = change_id;
+        self.drawn_change_id = false;
         self
     }
 
     pub fn generate_new_change_id(&mut self) -> &mut Self {
         self.commit.change_id = self.rng.new_change_id(self.store.change_id_length());
+        self.drawn_change_id = true;
         self
     }
 
@@ -401,6 +407,14 @@ impl DetachedCommitBuilder {
     pub async fn write(mut self, mut_repo: &mut MutableRepo) -> BackendResult<Commit> {
         if self.record_predecessors_in_commit {
             self.commit.predecessors = self.predecessors.clone();
+        }
+        // Before the backend writes the commit, so that an index whose lookups
+        // are remote knows nobody else holds it when the backend or the
+        // checks below ask.
+        if self.drawn_change_id {
+            mut_repo
+                .index()
+                .note_fresh_change_id(&self.commit.change_id);
         }
         let commit = write_to_store(
             &self.store,
