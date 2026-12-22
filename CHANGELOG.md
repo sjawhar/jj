@@ -112,6 +112,28 @@ Changes that have not been released yet are described in the
 
 * New `revsets.workspace-add` config to set the default parents of the new
   working-copy commit created by `jj workspace add`.
+* Checking out files to the local working copy now reads blobs and writes files
+  in parallel across multiple threads (configurable with
+  `working-copy.checkout-threads`, defaulting to the number of CPUs available to
+  the process), creating each new file once with its mode and writing its
+  contents in fewer system calls. A new file's mode now follows the process's
+  umask (`0755` or `0644` less the umask's bits) instead of being set to
+  exactly `0755` or `0644`.
+
+* Partial clones now recover missing trees, blobs and symlink contents using the
+  configured `git` (`git.executable-path`) and the repository's promisor remotes.
+  Checkout and merge operations fetch known missing inputs in batches. Missing
+  commits are not recovered on demand. `jj git clone` and `jj git fetch` still
+  have no `--filter` option. As in Git, a `remote.<name>.promisor` value that is
+  not a boolean fails only the reads that need a recovery.
+
+* The library has `rewrite::merge_commit_trees_with_contributions()`, which
+  merges commits as `merge_commit_trees()` does and says, for each conflict
+  region at the paths asked for, which members, as the caller names them,
+  wrote each side's bytes and deleted text of the region's bases, read from
+  each step of the merge. A text conflict is read once with each of its
+  distinct bases first, because jj splits a conflict into hunks against its
+  first base. Serialized virtual-base annotations are not used to align text.
 
 ### Fixed bugs
 
@@ -306,6 +328,11 @@ Thanks to the people who made this release happen!
 
 * `jj workspace add -r` with an invalid revision no longer leaves a
   half-created workspace behind.
+* A merge whose conflicts have many terms, such as the rebase of a merge over
+  a deep history of criss-cross merges, no longer takes time quadratic in the
+  number of terms. A merge now keeps the contents of the files that it reads
+  in memory, up to 64 MiB, and its file merge reads each distinct file of a
+  conflict once.
 
 * Shell completion now suggests tag names for `jj tag track`, `jj tag untrack`,
   `jj tag list`, `jj git fetch --tag`, and `jj git push --tag`.
@@ -408,6 +435,189 @@ Thanks to the people who made this release happen!
 * Siva Mahadevan (@svmhdvn)
 * xuanchangfeng (@xuanchangfeng)
 * Yuya Nishihara (@yuja)
+* Snapshotting with `fsmonitor.backend = "watchman"` no longer silently
+  reports a clean working copy when Watchman resolves the working copy to a
+  watch of an enclosing directory that cannot see it (e.g. a workspace inside
+  a directory listed in the enclosing root's `ignore_dirs` Watchman
+  configuration). jj now verifies visibility and creates a dedicated watch of
+  the working copy root when needed.
+* With `fsmonitor.backend = "watchman"`, local modifications were no longer
+  detected after Git HEAD moved without the working copy being rewritten
+  (for example after `git reset --soft` or `git update-ref HEAD` in a
+  colocated repository). The next snapshot after such a reset now scans the
+  whole working copy.
+* In a colocated repository, Git HEAD is no longer moved when resetting the
+  Git index fails (for example because another process holds
+  `.git/index.lock`). Previously the next command could import the moved HEAD
+  and replace the workspace's working-copy commit with a fresh one, leaving the
+  previous commit's description and bookmarks behind on the previous commit.
+  [#7530](https://github.com/jj-vcs/jj/issues/7530)
+* In a colocated repository, a `jj` command no longer replaces the working-copy
+  commit when the view's recorded Git HEAD was lost but on-disk HEAD still
+  points at the working-copy commit's parent (as happens when an operation was
+  written by a tool embedding a jj-lib too old to know per-workspace Git
+  HEADs). The target is re-recorded without a checkout.
+* Reconciling concurrent operations no longer deletes a workspace's recorded
+  Git HEAD when one operation's view merely lacks the entry (as when written by
+  a tool embedding a jj-lib too old to know per-workspace Git HEADs) while the
+  workspace itself survives. A genuine `jj workspace forget` still removes it.
+* `jj workspace forget`, `jj workspace remove` and `jj git colocation disable`
+  now fail when a workspace's Git worktree could not be disconnected (for
+  example because its directory is read-only), instead of printing a warning
+  and continuing with the worktree still registered in Git. The workspace is
+  still forgotten by `jj workspace forget` and `jj workspace remove`, and the
+  latter still deletes every workspace directory it can. The error explains
+  how to disconnect the leftover worktree without deleting the workspace's
+  files.
+
+* `jj workspace forget` and `jj workspace remove` no longer run `git worktree
+  prune` on the whole repository, which could unregister another workspace's
+  Git worktree if its directory was unreadable at that moment. Only that
+  workspace's own worktree is removed.
+
+* `jj workspace forget` no longer deletes a workspace's `.git` file when it is
+  not a linked Git worktree of the repository, such as in the default workspace
+  of a repository created with `git init --separate-git-dir`, or when it was
+  copied from, or is a symlink to, another workspace's `.git` file.
+* In a colocated workspace with sparse patterns, Git no longer reports the
+  files outside the patterns as deleted, and `git add -A` no longer stages
+  their deletion: jj marks their Git index entries skip-worktree when it resets
+  the index and when `jj sparse` changes the patterns.
+
+* Merging no longer silently drops content that both sides of the merge
+  contain, nor a change that one side made where the merge bases disagree.
+  Where the merge of the merge bases cannot resolve a path, the merge keeps
+  that conflict: a side that left it as it is counts as unchanged, and two
+  sides that both changed it are merged against a virtual merge base built as
+  Git builds one where that conflict is between text files, or give a conflict
+  where it is not (for example, with a deletion or a binary file among its
+  sides). A virtual merge base names the conflict of the merge bases that it
+  stands for, each term with the commit it comes from, and is only ever the
+  base of a conflict: where a later merge, such as a rebase, an abandon or a
+  squash, would make one a side of a file's conflict, the merge uses the terms
+  of the conflicts that every virtual merge base there stands for in their
+  place, and a rebase takes the merges of the old and the new parents there as
+  their terms, not as the text they resolve to. A snapshot of such a conflict
+  makes the person's changes of the base to those terms: a change to text that
+  every term holds goes into every term, a change inside one side of the
+  conflict of the merge bases into that side's term, and any other change
+  (a conflict resolved, deleted or cut into) puts the text the person left
+  into every term in place of the lines it touches; a conflict that the
+  person moved or copied takes the terms' own lines with it. Text that the
+  merge itself resolved outside the conflict of the merge bases, such as a
+  parent's own change, goes into those terms too, as jj's snapshot writes it
+  into a plain base. Where the merge resolved a hunk inside one side of that
+  conflict, such as a parent's own line there, jj's snapshot changes each
+  side of the file's conflict there from its own text to the merge's, and
+  that change goes into the term of the merge bases' conflict whose side
+  holds it, so that after an edit away from that conflict a later abandon
+  of the merge or a rebase of its children keeps what the parents' merge
+  held there; after an edit at its edge, `jj abandon` of the merge gives a
+  conflict that holds the parent's line. Where the file still shows some of
+  the marker lines of that conflict, as the base of a conflict that the merge
+  left at its edge does, a line that the person adds or changes at the start
+  or the end of a side goes to the start or the end of every side, into each
+  side's term and not into the base's term, and that conflict stays whole in
+  the virtual merge base, so the merge's own conflict stays a conflict. The
+  conflict stays whole only where no change of the person's touches it, or
+  where the file still shows a marker line of the conflict and each change
+  lies inside it; anywhere else the change goes into every term, as above.
+  This is a limit: where the conflict's own merge resolved a whole block of
+  the virtual merge base, with a parent's own line inside the side that it
+  took and no marker line of that block in the file, and the person changes
+  a line inside that block, the snapshot writes the block's new text into
+  every term of the merge bases' conflict, in place of the other side's and
+  the base's text there. Take o `1 2 3 4 5 6 7 8`, A `x1 x2 2 3 4 5 6 7 xA`
+  and B `y1 2 3 4 5 6 7 yB`, P1 and P2, two merges of A and B, with A's
+  text and with `x1 Q x2 2 3 4 5 6 7 yB`, a merge w of P1 and P2, two
+  children s and u of w that hold its file with `xA` and with `yB` at the
+  last line, and `x1` changed to `X1` in w. A conflict's sides are counted
+  here after each side that equals a base cancels with it. A rebase of u
+  onto s holds `X1 Q x2` at line 1 as resolved text, where jj 0.45.1 gives
+  a 2-sided conflict whose `y1` side holds neither `X1` nor `Q`.
+  `jj abandon w` gives u a 2-sided conflict at line 1 with `Q` on 1 of 2
+  sides, where jj 0.45.1 and this release without the edit give a clean
+  `x1 Q x2 2 3 4 5 6 7 yB`.
+  `jj rebase -s P2 -o A` gives w a clean `X1 Q x2 2 3 4 5 6 7 8`, which
+  holds the edit and `Q` and drops the merge bases' older text, where
+  jj 0.45.1 and this release without the edit give a 2-sided conflict at
+  line 1. `jj rebase -r s -o P1` gives s a clean `x1 x2 2 3 4 5 6 7 xA`,
+  where jj 0.45.1 and this release without the edit give a 2-sided conflict
+  of `x1 x2` and `y1` over `1`, which holds neither `X1` nor `Q`, since
+  that rebase leaves the merge that carried them. A line that looks like
+  a marker line is the person's text. A change of the lines that show
+  the virtual merge base inside a conflict that the person kept is not made:
+  those lines are derived from the merge bases. Where a merge base's own
+  merge bases disagreed, so that a term is itself a virtual merge base, the
+  change is made to the terms which that one stands for, never to its text.
+  Where the conflict of the merge bases is between files that are not all
+  text, a snapshot keeps the changes that every side of the conflict has
+  alike; where a term is absent or is not a file, it keeps only text put
+  before or after the whole conflict, and leaves a term that is not a file
+  (a symlink, a submodule or a directory) as it is. A file whose final
+  newline the person or a merge tool removed after a conflict's end marker
+  removes it from those terms too. Where an edit would make a term of the
+  merge bases' conflict a file that is itself a virtual merge base (one
+  pasted into a deleted side), the snapshot keeps the old one as the base:
+  none can stand for such terms. A squash of a merge of three or more
+  commits into a descendant, or into a new commit that `--insert-after` or
+  `--insert-before` places among its descendants, merges the descendant's
+  rebase and the squashed changes as one merge, whatever commits lie between,
+  at each path where the merge's parents hold a conflict between files or
+  where it replaces a virtual merge base, so the changes there no longer
+  bring back a merge base's own base that the rebase resolved away; every
+  other path is squashed as before. A virtual merge base's marker lines
+  carry a salt at which no line of either side of the merge equals one of
+  them; where the text of the merge bases' conflict holds lines of that
+  shape at the highest salts, and a side holds a marker line there too, the
+  merge writes the placeholder, which holds none of that text, instead of a
+  virtual merge base. A merge is refused, and writes nothing, where it would
+  replace more than 10,000 virtual merge bases at one path, or more than
+  10,000 in all and 100 for each path where it replaces one: files that pass
+  as virtual merge bases can stand for that many, and so can a history that
+  is both deep and wide (a braid of 202 criss-cross levels over 100 files
+  needs about 201 at each path, more than 20,000 in all, where jj 0.45.1
+  completes). Where a later rebase, abandon or duplicate rewrites the
+  parents of an edited merge, jj's rebase can put back among the sides a
+  parent that deletes the file, a parent whose change conflicts with the
+  merge's own (a final newline removed where the parent changed the last
+  line), or an edit-free side that the rewritten merge bases bring, as jj
+  0.45.1's rebase does; such a side does not hold the edit.
+  Merge bases, and the parents of a merge of three or more commits, are
+  merged in the order of their commit ids. This affects criss-cross histories,
+  and merges whose base is itself conflicted.
+  [#6369](https://github.com/jj-vcs/jj/issues/6369)
+
+* A merge of many commits no longer writes the trees of all its terms, and
+  merges again every conflict, at every commit. jj merges such commits one at
+  a time, each against the merge of the ones before it, and resolves every
+  step; the merge gains terms at each step, and resolving a step wrote a tree
+  for each term at every directory the step changed and merged again each
+  conflict the steps before it had left. A merge of about a hundred commits,
+  which a fork's release commit can be, took tens of seconds, and a command
+  that asks for the merge of such a commit's parents — `jj git import`
+  reporting the commits an operation made conflicted, or `jj log` of one of
+  them, whose summary says whether the commit is empty — took that long for
+  each commit it touched. The steps now carry the merge as one tree of what it
+  resolves to, with the terms of each path that does not resolve, merge only
+  the paths where a commit's terms do not cancel, and write the trees of the
+  terms once, at the end. The merge's result is unchanged.
+
+* `jj git import`, `jj git fetch` and `jj git clone`, and the import of Git
+  refs a colocated workspace makes, no longer merge the parents of each
+  conflicted merge commit they bring in, abandon or leave conflicted, which
+  was the only way to tell whether such a commit is empty. Their report of the
+  commits with new conflicts now lists every conflicted merge commit, empty or
+  not, and with the default `templates.commit_summary` it marks no merge
+  commit as empty; a summary template you configured is used as it is, and
+  `empty` in it still gives the true answer. An import of a fork's release
+  commits, about a hundred conflicted merges of about a hundred commits each,
+  took minutes for that report alone.
+
+* `jj git push` now shows every line that git and its hooks write to standard
+  error when the push succeeds or fails only because some refs were rejected.
+  Before, jj dropped the first line that starts with `error: ` (or `fatal: `,
+  `usage: `, `unknown option: `) and every line after it.
 
 ## [0.46.0] - 2026-10-07
 
@@ -1242,6 +1452,13 @@ None
   revisions by default (defined by `revsets.op-diff-changes-in`). A new flag,
   `--show-changes-in`, can be used to override this. [#6083](https://github.com/jj-vcs/jj/issues/6083)
 
+* Added `git.filter` settings for configuring gitattributes clean/smudge filters.
+  When `git.filter.enabled = true`, jj runs configured filter drivers during
+  snapshot (clean) and working copy update (smudge). The filter driver command
+  supports string, array, and structured `{ env, command }` forms, and
+  interpolates `$path` with the repo-relative file path. This enables Git LFS
+  and other gitattributes filter integrations in colocated repositories.
+  ([Issue #80](https://github.com/jj-vcs/jj/issues/80))
 ### Fixed bugs
 
 * `.gitignore` with UTF-8 BOM can now be parsed correctly.
