@@ -1409,12 +1409,6 @@ pub fn export_some_refs(
             && let Ok(target_name_str) = str::from_utf8(target_name.as_bstr())
             && let Some((kind, symbol)) = parse_git_ref(target_name_str.as_ref())
         {
-            // Unborn ref is mapped to None (= absent)
-            let maybe_target_ref = git_repo.try_find_reference(target_name)?;
-            let current_oid = maybe_target_ref
-                .map(|target_ref| target_ref.into_fully_peeled_id())
-                .transpose()?
-                .map(|id| id.detach());
             let refs = match kind {
                 GitRefKind::Bookmark => &bookmarks,
                 GitRefKind::Tag => &tags,
@@ -1424,8 +1418,14 @@ pub fn export_some_refs(
             } else if get(&refs.to_delete, symbol).is_some() {
                 None
             } else {
-                current_oid.as_ref()
+                return Ok(());
             };
+            // Unborn ref is mapped to None (= absent)
+            let maybe_target_ref = git_repo.try_find_reference(target_name)?;
+            let current_oid = maybe_target_ref
+                .map(|target_ref| target_ref.into_fully_peeled_id())
+                .transpose()?
+                .map(|id| id.detach());
             if new_oid != current_oid.as_ref() {
                 update_git_head(
                     git_repo,
@@ -1439,10 +1439,16 @@ pub fn export_some_refs(
 
     let git_repo = get_git_repo(mut_repo.store())?;
 
-    check_and_detach_head(&git_repo)?;
-    for worktree in git_repo.worktrees()? {
-        if let Ok(worktree_repo) = worktree.into_repo_with_possibly_inaccessible_worktree() {
-            check_and_detach_head(&worktree_repo)?;
+    if !bookmarks.to_update.is_empty()
+        || !bookmarks.to_delete.is_empty()
+        || !tags.to_update.is_empty()
+        || !tags.to_delete.is_empty()
+    {
+        check_and_detach_head(&git_repo)?;
+        for worktree in git_repo.worktrees()? {
+            if let Ok(worktree_repo) = worktree.into_repo_with_possibly_inaccessible_worktree() {
+                check_and_detach_head(&worktree_repo)?;
+            }
         }
     }
 
