@@ -51,6 +51,7 @@ use jj_core::ref_name::WorkspaceNameBuf;
 use jj_core::repo_path::RepoPath;
 use jj_core::revset_backend::Revset;
 use jj_core::revset_backend::RevsetEvaluationError;
+use jj_core::revset_backend::RevsetFilterExtension;
 use jj_core::revset_backend::RevsetFilterPredicate;
 use jj_core::signing::Signer;
 use jj_core::time_util;
@@ -147,6 +148,46 @@ fn build_changed_path_index(repo: &ReadonlyRepo) -> Arc<ReadonlyRepo> {
         .block_on()
         .unwrap();
     repo.reload_at(repo.operation()).block_on().unwrap()
+}
+
+#[test]
+fn test_rebase_without_roots_does_not_read_immutable_heads() -> TestResult {
+    #[derive(Debug, Default)]
+    struct CountEvaluations(AtomicUsize);
+
+    impl RevsetFilterExtension for CountEvaluations {
+        fn matches_commit(&self, _commit: &Commit) -> bool {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
+    let test_repo = TestRepo::init();
+    let mut tx = test_repo.repo.start_transaction();
+    let parent = write_random_commit(tx.repo_mut());
+    let child = write_random_commit_with_parents(tx.repo_mut(), &[&parent]);
+    let counter = Arc::new(CountEvaluations::default());
+    let immutable =
+        RevsetExpression::filter(RevsetFilterPredicate::Extension(counter.clone())).ancestors();
+
+    let descendants = tx
+        .repo()
+        .find_descendants_for_rebase(Vec::new(), &immutable)
+        .block_on()?;
+    assert!(descendants.is_empty());
+    assert_eq!(
+        counter.0.load(Ordering::Relaxed),
+        0,
+        "immutable heads were evaluated without rebase roots"
+    );
+
+    let descendants = tx
+        .repo()
+        .find_descendants_for_rebase(vec![parent.id().clone()], &immutable)
+        .block_on()?;
+    assert!(descendants.iter().any(|commit| commit.id() == child.id()));
+    assert!(counter.0.load(Ordering::Relaxed) > 0);
+    Ok(())
 }
 
 #[test]

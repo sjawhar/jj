@@ -1018,6 +1018,11 @@ impl MutableRepo {
         roots: Vec<CommitId>,
         immutable: &Arc<ResolvedRevsetExpression>,
     ) -> BackendResult<Vec<Commit>> {
+        if roots.is_empty() {
+            // Evaluating the immutable revset can read file contents. No
+            // commit can be selected without a root.
+            return Ok(Vec::new());
+        }
         let to_visit_revset = RevsetExpression::commits(roots)
             .descendants()
             .minus(immutable)
