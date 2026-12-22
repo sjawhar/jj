@@ -1017,9 +1017,31 @@ impl MutableRepo {
         roots: Vec<CommitId>,
         immutable: &Arc<ResolvedRevsetExpression>,
     ) -> BackendResult<Vec<Commit>> {
-        let to_visit_revset = RevsetExpression::commits(roots)
-            .descendants()
-            .minus(immutable)
+        if roots.is_empty() {
+            // Evaluating the immutable revset can read file contents. No
+            // commit can be selected without a root.
+            return Ok(Vec::new());
+        }
+        let descendants = RevsetExpression::commits(roots).descendants();
+        let immutable = match immutable.as_ref() {
+            RevsetExpression::Ancestors {
+                heads,
+                generation: revset::GENERATION_RANGE_FULL,
+                parents_range: revset::PARENTS_RANGE_FULL,
+            } => {
+                // An immutable head can protect a rebase candidate only if it
+                // also descends from a rebase root. Apply the original heads
+                // predicate after this graph walk so unrelated heads never
+                // trigger file reads. The walk includes explicit hidden
+                // references without widening the policy's visibility.
+                descendants
+                    .intersection(&Arc::new(RevsetExpression::AsFilter(heads.clone())))
+                    .ancestors()
+            }
+            _ => immutable.clone(),
+        };
+        let to_visit_revset = descendants
+            .minus(&immutable)
             .minus(&RevsetExpression::commits(
                 self.parent_mapping.keys().cloned().collect(),
             ))
