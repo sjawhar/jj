@@ -327,11 +327,12 @@ pub async fn merge_commit_trees_no_resolve(
 /// their tips in another merge of the same members, and `bases` the history
 /// that no member contributed, such as the trunk the members are built on;
 /// both only decide the history each commit is measured against. The merge
-/// this returns is the one [`merge_commit_trees`] gives. Its regions of a
-/// text conflict are the hunks of the terms read in a canonical order, so
-/// that the same terms are read the same way whatever order the fold left
-/// them in; they can differ from the hunks jj materializes for the merge,
-/// which follow jj's own order of the terms. Where the reading of the merge
+/// this returns is the one [`merge_commit_trees`] gives. A text conflict is
+/// read once with each distinct base first
+/// ([`crate::merge_contributions::Split`]). The other terms are ordered
+/// canonically and serialized virtual-base annotations cannot anchor an
+/// alignment. Materialized hunks still use jj's stored terms in their own
+/// order. Where the reading of the merge
 /// does not rebuild what jj merged, this fails with a
 /// [`crate::merge_contributions::ContributionError`] rather than give a
 /// partial answer.

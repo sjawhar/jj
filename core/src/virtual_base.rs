@@ -243,6 +243,9 @@ pub(crate) struct VirtualBaseParts<'a> {
     /// Its text outside its blocks, and each block's sides, in file order.
     /// A block of VB holds V's text there for each add of V, in V's order.
     pub(crate) parts: Vec<VirtualBasePart<'a>>,
+    /// Serialized marker lines (or the entire marker-only block): these
+    /// bytes describe the virtual base but are not its text.
+    pub(crate) annotation_ranges: Vec<std::ops::Range<usize>>,
 }
 
 /// A part of VB or M (see [`VirtualBaseParts`]).
@@ -283,10 +286,19 @@ pub(crate) fn virtual_base_parts(content: &[u8]) -> Option<VirtualBaseParts<'_>>
         }
         _ => false,
     };
+    let annotation_ranges = if marker_file {
+        blocks.iter().map(|block| block.start..block.end).collect()
+    } else {
+        blocks
+            .iter()
+            .flat_map(|block| block.markers.iter().map(|(range, _)| range.clone()))
+            .collect()
+    };
     Some(VirtualBaseParts {
         terms: named.terms,
         marker_file,
         parts,
+        annotation_ranges,
     })
 }
 

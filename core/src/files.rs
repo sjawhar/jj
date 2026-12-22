@@ -393,6 +393,14 @@ pub(crate) fn split_ranged_hunks<T: AsRef<[u8]>>(
 ) -> Vec<RangedMergeHunk> {
     let num_diffs = inputs.removes().len();
     let diff = ContentDiff::by_line(inputs.removes().chain(inputs.adds()));
+    ranged_hunks_from_diff(&diff, num_diffs, options)
+}
+
+pub(crate) fn ranged_hunks_from_diff(
+    diff: &ContentDiff<'_>,
+    num_diffs: usize,
+    options: &MergeOptions,
+) -> Vec<RangedMergeHunk> {
     iter::zip(diff.hunks(), diff.hunk_ranges())
         .map(|(diff_hunk, diff_ranges)| {
             let matching = diff_hunk.kind == DiffHunkKind::Matching;

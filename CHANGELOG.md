@@ -131,7 +131,9 @@ Changes that have not been released yet are described in the
   merges commits as `merge_commit_trees()` does and says, for each conflict
   region at the paths asked for, which members, as the caller names them,
   wrote each side's bytes and deleted text of the region's bases, read from
-  each step of the merge.
+  each step of the merge. A text conflict is read once with each of its
+  distinct bases first, because jj splits a conflict into hunks against its
+  first base. Serialized virtual-base annotations are not used to align text.
 
 ### Fixed bugs
 
