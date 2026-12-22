@@ -37,6 +37,7 @@ use jj_core::repo_path::RepoPathBuf;
 use jj_core::store::Store;
 use thiserror::Error;
 
+pub use crate::filter::IgnoreReason as FilterIgnoreReason;
 use crate::gitignore::GitIgnoreError;
 use crate::gitignore::GitIgnoreFile;
 
@@ -230,6 +231,8 @@ pub struct SnapshotStats {
     /// as (directory, file name) pairs. These paths cannot be represented as
     /// `RepoPath`s.
     pub invalid_utf8_paths: BTreeSet<(RepoPathBuf, OsString)>,
+    /// List of files not converted by the filter.
+    pub unconverted_paths: BTreeMap<RepoPathBuf, FilterIgnoreReason>,
 }
 
 /// Reason why the new path isn't tracked.
@@ -248,7 +251,7 @@ pub enum UntrackedReason {
 
 /// Stats about a checkout operation on a working copy. All "files" mentioned
 /// below may also be symlinks or materialized conflicts.
-#[derive(Debug, PartialEq, Eq, Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct CheckoutStats {
     /// The number of files that were updated in the working copy.
     /// These files existed before and after the checkout.
@@ -261,6 +264,8 @@ pub struct CheckoutStats {
     /// working copy but were skipped because there was an untracked (probably
     /// ignored) file in its place.
     pub skipped_files: u32,
+    /// List of files not converted by the filter.
+    pub unconverted_paths: BTreeMap<RepoPathBuf, FilterIgnoreReason>,
 }
 
 /// The working-copy checkout failed.

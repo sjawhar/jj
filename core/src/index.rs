@@ -71,8 +71,46 @@ pub trait Index: Send + Sync {
         prefix: &HexPrefix,
     ) -> IndexResult<PrefixResolution<CommitId>>;
 
-    /// Returns true if `commit_id` is present in the index.
+    /// Called by revset symbol resolution with every commit-id and change-id
+    /// prefix an expression names, before any of them is resolved, so an index
+    /// whose lookups are remote can fetch them together. The default does
+    /// nothing.
+    ///
+    /// A later lookup of any of these prefixes must return what it would have
+    /// returned without this call.
+    async fn prefetch_prefixes(
+        &self,
+        _commit_prefixes: &[HexPrefix],
+        _change_prefixes: &[HexPrefix],
+    ) -> IndexResult<()> {
+        Ok(())
+    }
+
+    /// Returns true if `commit_id` is present in the index. An index whose
+    /// [`Index::supports_exact_queries()`] is false may also return true for
+    /// a commit that it does not have.
     async fn has_id(&self, commit_id: &CommitId) -> IndexResult<bool>;
+
+    /// Returns true if [`Index::has_id()`] is exact, and walking the commits
+    /// between two sets of heads costs in proportion to what is walked.
+    ///
+    /// When this is true, merging concurrent operations walks the commits
+    /// that each operation added and removed to record rewrites, so the
+    /// children of a rewritten commit are rebased, and a newly written commit
+    /// that the index already has is refused. An index that lacks either
+    /// property, such as one whose `has_id()` returns true for every id or
+    /// whose history is too long to walk, returns false.
+    fn supports_exact_queries(&self) -> bool {
+        false
+    }
+
+    /// Called before jj writes a new commit whose change id it drew at random
+    /// for that commit, rather than taking it from another commit. Unless the
+    /// random source was seeded, no commit outside this process carries that
+    /// change id, so an index whose lookups are remote can answer questions
+    /// about the new commit and its change without asking. The default does
+    /// nothing.
+    fn note_fresh_change_id(&self, _change_id: &ChangeId) {}
 
     /// Returns true if `ancestor_id` commit is an ancestor of the
     /// `descendant_id` commit, or if `ancestor_id` equals `descendant_id`.

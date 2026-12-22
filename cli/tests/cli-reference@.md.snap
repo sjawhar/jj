@@ -2548,6 +2548,8 @@ By default, operations are automatically integrated into the operation log, but 
 
 Running this command on an operation that is already in the operation log (`jj op log`) has no effect.
 
+Fails if `jj util gc --views-only` deleted the view of the operation, or of the operation that its merge with the current operations starts from.
+
 **Usage:** `jj operation integrate <OPERATION>`
 
 ###### **Arguments:**
@@ -3938,6 +3940,8 @@ Run backend-dependent garbage collection.
 
 To garbage-collect old operations and the commits/objects referenced by them, run `jj op abandon ..<some old operation>` before `jj util gc`.
 
+To save space without abandoning operations, `--views-only` deletes only the views of old operations. The `gc.auto-trim-op-views` setting runs it automatically.
+
 **Usage:** `jj util gc [OPTIONS]`
 
 ###### **Options:**
@@ -3946,7 +3950,13 @@ To garbage-collect old operations and the commits/objects referenced by them, ru
 
    By default, only obsolete objects and operations older than 2 weeks are pruned.
 
-   Only the string "now" can be passed to this parameter. Support for arbitrary absolute and relative timestamps will come in a subsequent release.
+   Accepts "now" or a duration such as "24h" or "14d". With `--views-only`, it must be at least 1 hour, and at least `gc.auto-trim-op-views-interval` if that is longer.
+* `--views-only` — Delete only the views of old operations, and keep every operation
+
+   Keeps the views of the operation heads, of each workspace's working-copy operation, of the operations newer than `--expire`, and of the parents of all these operations. Holds the operation heads lock while it runs. Runs no backend garbage collection. Refuses to run while a workspace is not at its recorded path.
+
+   `jj op show`, `jj op diff`, `jj op log --op-diff`, `jj op restore`, `jj op revert`, `jj undo` (from the second undo in a row on), `--at-operation` and the `at_operation()` revset fail for an operation whose view was deleted, or whose parent's view was deleted. `jj op integrate` refuses an operation whose view, or the view of the operation its merge starts from, was deleted.
+* `--dry-run` — Print what `--views-only` would delete, and delete nothing
 
 
 

@@ -38,6 +38,10 @@ use jj_core::backend::SymlinkId;
 use jj_core::backend::Tree;
 use jj_core::backend::TreeId;
 use jj_core::object_id::ObjectId as _;
+use jj_core::object_read::ObjectIdRef;
+use jj_core::object_read::ObjectRead;
+use jj_core::object_read::ObjectReadResults;
+use jj_core::object_read::ObjectRequest;
 use jj_core::repo_path::RepoPath;
 use jj_core::repo_path::RepoPathBuf;
 
@@ -89,6 +93,21 @@ impl SecretBackend {
     }
 }
 
+/// Refuses to read the object with the id `hex` at `path` if the path has the
+/// word "secret" in it, or the object's contents are "secret" or "secret\n".
+fn check_access(path: &RepoPath, object_type: &str, hex: String) -> BackendResult<()> {
+    if path.as_internal_file_string().contains("secret")
+        || SECRET_CONTENTS_HEX.contains(&hex.as_str())
+    {
+        return Err(BackendError::ReadAccessDenied {
+            object_type: object_type.to_string(),
+            hash: hex,
+            source: "No access".into(),
+        });
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl Backend for SecretBackend {
     fn name(&self) -> &str {
@@ -119,21 +138,65 @@ impl Backend for SecretBackend {
         1
     }
 
+    fn supports_object_recovery(&self) -> bool {
+        self.inner.supports_object_recovery()
+    }
+
+    async fn prefetch_objects(&self, request: &ObjectRequest<'_>) -> ObjectReadResults {
+        let mut outcomes = ObjectReadResults::default();
+        let filtered = {
+            let mut check_read = |read: ObjectRead<'_>| {
+                let result = match read.id {
+                    ObjectIdRef::File(id) => check_access(read.path, "file", id.hex()),
+                    ObjectIdRef::Symlink(id) => check_access(read.path, "symlink", id.hex()),
+                    ObjectIdRef::Tree(_) => Ok(()),
+                };
+                let permitted = result.is_ok();
+                outcomes.record(read, result);
+                permitted
+            };
+            let mut required = Vec::with_capacity(request.required.len());
+            for &read in &request.required {
+                if check_read(read) {
+                    required.push(read);
+                }
+            }
+            let mut markers = Vec::with_capacity(request.markers.len());
+            for marker in &request.markers {
+                let mut allowed = Vec::with_capacity(marker.len());
+                for &read in marker {
+                    if !check_read(read) {
+                        break;
+                    }
+                    allowed.push(read);
+                }
+                if !allowed.is_empty() {
+                    markers.push(allowed);
+                }
+            }
+            ObjectRequest { required, markers }
+        };
+        // Denied-only IDs never reach Git. Their outcome is delivered only to
+        // the reader that reaches them; checkout keeps its existing skip path.
+        if !filtered.required.is_empty() || !filtered.markers.is_empty() {
+            outcomes.extend(self.inner.prefetch_objects(&filtered).await);
+        }
+        outcomes
+    }
+
     async fn read_file(
         &self,
         path: &RepoPath,
         id: &FileId,
     ) -> BackendResult<Pin<Box<dyn AsyncRead + Send>>> {
-        if path.as_internal_file_string().contains("secret")
-            || SECRET_CONTENTS_HEX.contains(&id.hex().as_ref())
-        {
-            return Err(BackendError::ReadAccessDenied {
-                object_type: "file".to_string(),
-                hash: id.hex(),
-                source: "No access".into(),
-            });
-        }
+        check_access(path, "file", id.hex())?;
         self.inner.read_file(path, id).await
+    }
+
+    async fn file_size(&self, path: &RepoPath, id: &FileId) -> BackendResult<Option<u64>> {
+        // The size of a file that can't be read is not told either.
+        check_access(path, "file", id.hex())?;
+        self.inner.file_size(path, id).await
     }
 
     async fn write_file(
@@ -145,15 +208,7 @@ impl Backend for SecretBackend {
     }
 
     async fn read_symlink(&self, path: &RepoPath, id: &SymlinkId) -> BackendResult<String> {
-        if path.as_internal_file_string().contains("secret")
-            || SECRET_CONTENTS_HEX.contains(&id.hex().as_ref())
-        {
-            return Err(BackendError::ReadAccessDenied {
-                object_type: "symlink".to_string(),
-                hash: id.hex(),
-                source: "No access".into(),
-            });
-        }
+        check_access(path, "symlink", id.hex())?;
         self.inner.read_symlink(path, id).await
     }
 
