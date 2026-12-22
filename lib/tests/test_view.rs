@@ -35,6 +35,7 @@ use testutils::TestRepo;
 use testutils::TestResult;
 use testutils::commit_transactions;
 use testutils::create_random_commit;
+use testutils::user_settings;
 use testutils::write_random_commit;
 use testutils::write_random_commit_with_parents;
 use testutils::write_random_commit_with_parents_and_description;
@@ -553,6 +554,90 @@ fn test_merge_views_git_heads() -> TestResult {
 }
 
 #[test]
+fn test_merge_views_git_heads_lost_by_old_client() -> TestResult {
+    // A view written by a client too old to know per-workspace Git HEADs
+    // drops every `git_heads` entry while `wc_commit_ids` survives. Merging
+    // such a view must not delete the surviving side's recorded target,
+    // whichever side the reconcile loads first.
+    for wipe_first in [false, true] {
+        let test_repo = TestRepo::init();
+        let repo = &test_repo.repo;
+
+        let mut tx0 = repo.start_transaction();
+        let head = write_random_commit(tx0.repo_mut());
+        let wc_commit = write_random_commit(tx0.repo_mut());
+        tx0.repo_mut()
+            .set_wc_commit(WorkspaceName::DEFAULT.to_owned(), wc_commit.id().clone())?;
+        tx0.repo_mut()
+            .set_git_head_target(WorkspaceName::DEFAULT, RefTarget::normal(head.id().clone()));
+        let repo = tx0.commit("test").block_on()?;
+
+        // An unrelated concurrent operation.
+        let mut tx1 = repo.start_transaction();
+        write_random_commit(tx1.repo_mut());
+
+        // The old client's operation: git_heads gone, workspace kept.
+        let mut tx2 = repo.start_transaction();
+        write_random_commit(tx2.repo_mut());
+        tx2.repo_mut()
+            .set_git_head_target(WorkspaceName::DEFAULT, RefTarget::absent());
+
+        let txs = if wipe_first {
+            vec![tx2, tx1]
+        } else {
+            vec![tx1, tx2]
+        };
+        let repo = commit_transactions(txs);
+        assert_eq!(
+            repo.view().git_head(WorkspaceName::DEFAULT),
+            &RefTarget::normal(head.id().clone()),
+            "recorded Git HEAD must survive the merge (wipe_first={wipe_first})"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_merge_views_git_heads_workspace_removed() -> TestResult {
+    // A genuine workspace removal deletes both the working-copy commit and
+    // the recorded Git HEAD; the merge must not resurrect the target.
+    for removal_first in [false, true] {
+        let test_repo = TestRepo::init();
+        let repo = &test_repo.repo;
+
+        let ws_name = WorkspaceNameBuf::from("second");
+        let mut tx0 = repo.start_transaction();
+        let head = write_random_commit(tx0.repo_mut());
+        let wc_commit = write_random_commit(tx0.repo_mut());
+        tx0.repo_mut()
+            .set_wc_commit(ws_name.clone(), wc_commit.id().clone())?;
+        tx0.repo_mut()
+            .set_git_head_target(&ws_name, RefTarget::normal(head.id().clone()));
+        let repo = tx0.commit("test").block_on()?;
+
+        let mut tx1 = repo.start_transaction();
+        write_random_commit(tx1.repo_mut());
+
+        let mut tx2 = repo.start_transaction();
+        write_random_commit(tx2.repo_mut());
+        tx2.repo_mut().remove_workspace(&ws_name).block_on()?;
+
+        let txs = if removal_first {
+            vec![tx2, tx1]
+        } else {
+            vec![tx1, tx2]
+        };
+        let repo = commit_transactions(txs);
+        assert!(
+            repo.view().git_head(&ws_name).is_absent(),
+            "a removed workspace's Git HEAD must stay deleted (removal_first={removal_first})"
+        );
+        assert_eq!(repo.view().get_wc_commit_id(&ws_name), None);
+    }
+    Ok(())
+}
+
+#[test]
 fn test_merge_views_divergent() -> TestResult {
     // We start with just commit A. Operation 1 rewrites it as A2. Operation 2
     // rewrites it as A3.
@@ -1020,5 +1105,51 @@ fn test_merge_operations_back_to_back_criss_cross() -> TestResult {
         .block_on()?;
     assert_eq!(repo_h.view().heads().len(), 2);
 
+    Ok(())
+}
+
+#[test_case(true ; "index declares exact queries")]
+#[test_case(false ; "index does not declare exact queries")]
+fn test_merge_view_rebases_with_custom_index(exact: bool) -> TestResult {
+    // We start with just commit A. Operation 1 rewrites A as A2. Operation 2,
+    // concurrent with it, adds commit B on A. The repository's index is not
+    // jj's default index.
+    let test_repo = TestRepo::init_with_wrapping_index(&user_settings(), exact);
+    assert_eq!(test_repo.repo.index_store().name(), "wrapping");
+
+    let mut tx = test_repo.repo.start_transaction();
+    let commit_a = write_random_commit(tx.repo_mut());
+    let repo = tx.commit("test").block_on()?;
+
+    let mut tx1 = repo.start_transaction();
+    let commit_a2 = tx1
+        .repo_mut()
+        .rewrite_commit(&commit_a)
+        .block_on()
+        .set_description("A2")
+        .write_unwrap();
+    tx1.repo_mut().rebase_descendants().block_on()?;
+
+    let mut tx2 = repo.start_transaction();
+    let commit_b = write_random_commit_with_parents(tx2.repo_mut(), &[&commit_a]);
+
+    let repo = commit_transactions(vec![tx1, tx2]);
+
+    let heads = repo.view().heads();
+    if exact {
+        // B was rebased onto A2, as it is with jj's default index.
+        assert_eq!(heads.len(), 1);
+        let head = repo.store().get_commit(heads.iter().next().unwrap())?;
+        assert_eq!(head.change_id(), commit_b.change_id());
+        assert_ne!(head.id(), commit_b.id());
+        assert_eq!(head.parent_ids(), vec![commit_a2.id().clone()]);
+    } else {
+        // Without exact queries, the merge records no rewrite: B stays on A,
+        // beside A2.
+        assert_eq!(
+            *heads,
+            hashset! {commit_a2.id().clone(), commit_b.id().clone()}
+        );
+    }
     Ok(())
 }

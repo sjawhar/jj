@@ -433,6 +433,22 @@ pub trait OpStore: Any + Send + Sync + Debug {
     /// Writes a view and returns its ID.
     async fn write_view(&self, contents: &View) -> OpStoreResult<ViewId>;
 
+    /// Writes `contents` again if the store no longer has the view `id`, for
+    /// example because a trim of old operation views removed it.
+    ///
+    /// `id` must be the ID of `contents`. The default implementation reads the
+    /// view to find out whether it exists.
+    async fn restore_view(&self, id: &ViewId, contents: &View) -> OpStoreResult<()> {
+        match self.read_view(id).await {
+            Ok(_) => Ok(()),
+            Err(OpStoreError::ObjectNotFound { .. }) => {
+                self.write_view(contents).await?;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Reads an operation by ID.
     async fn read_operation(&self, id: &OperationId) -> OpStoreResult<Operation>;
 

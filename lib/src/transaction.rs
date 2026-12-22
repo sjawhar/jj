@@ -182,7 +182,13 @@ impl Transaction {
         };
 
         let index = base_repo.index_store().write_index(mut_index, &operation)?;
-        let unpublished = UnpublishedOperation::new(base_repo.loader(), operation, view, index);
+        let unpublished = UnpublishedOperation::new(
+            base_repo.loader(),
+            base_repo.clone(),
+            operation,
+            view,
+            index,
+        );
         Ok(unpublished)
     }
 }
@@ -224,18 +230,21 @@ pub fn create_op_metadata(
 #[must_use = "Either publish() or leave_unpublished() must be called to finish the operation."]
 pub struct UnpublishedOperation {
     op_heads_store: Arc<dyn OpHeadsStore>,
+    base_repo: Arc<ReadonlyRepo>,
     repo: Arc<ReadonlyRepo>,
 }
 
 impl UnpublishedOperation {
     fn new(
         repo_loader: &RepoLoader,
+        base_repo: Arc<ReadonlyRepo>,
         operation: Operation,
         view: View,
         index: Box<dyn ReadonlyIndex>,
     ) -> Self {
         Self {
             op_heads_store: repo_loader.op_heads_store().clone(),
+            base_repo,
             repo: repo_loader.create_from(operation, view, index),
         }
     }
@@ -247,8 +256,20 @@ impl UnpublishedOperation {
 
     /// Publishes the operation by updating the operation heads, and returns the
     /// repo loaded at the operation.
+    ///
+    /// Before that, restores the views of the operation and of the operation
+    /// the transaction started from, if a trim of old operation views removed
+    /// them since they were written or loaded. A later merge of concurrent
+    /// operations reads the base view. The trim holds the operation heads lock,
+    /// so it cannot remove them again before the heads are updated.
     pub async fn publish(self) -> Result<Arc<ReadonlyRepo>, TransactionCommitError> {
         let _lock = self.op_heads_store.lock().await?;
+        let op_store = self.repo.op_store();
+        for repo in [&self.base_repo, &self.repo] {
+            op_store
+                .restore_view(repo.operation().view_id(), repo.view().store_view())
+                .await?;
+        }
         self.op_heads_store
             .update_op_heads(self.operation().parent_ids(), self.operation().id())
             .await?;

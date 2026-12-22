@@ -22,13 +22,16 @@ use jj_core::backend::ChangeId;
 use jj_core::backend::CommitId;
 use jj_core::commit::Commit;
 use jj_core::index::Index;
+use jj_core::index::ReadonlyIndex as _;
 use jj_core::index::ResolvedChangeState;
 use jj_core::index::ResolvedChangeTargets;
 use jj_core::object_id::HexPrefix;
 use jj_core::object_id::ObjectId as _;
 use jj_core::object_id::PrefixResolution;
+use jj_core::op_store::OpStoreError;
 use jj_core::op_store::RefTarget;
 use jj_core::op_store::RemoteRef;
+use jj_core::operation::Operation;
 use jj_core::ref_name::RefName;
 use jj_core::ref_name::RemoteName;
 use jj_core::ref_name::RemoteRefSymbol;
@@ -50,6 +53,7 @@ use testutils::TestRepo;
 use testutils::TestResult;
 use testutils::assert_tree_eq;
 use testutils::commit_transactions;
+use testutils::create_random_commit;
 use testutils::create_tree;
 use testutils::repo_path;
 use testutils::repo_path_buf;
@@ -799,6 +803,126 @@ fn test_reindex_missing_commit() -> TestResult {
         .block_on()
         .unwrap_err();
     assert_matches!(err, DefaultIndexStoreError::IndexCommits { op_id, .. } if op_id == *bad_op_id);
+    Ok(())
+}
+
+/// Deletes the view file of `op` from a repo that uses the simple op store.
+fn remove_view_file(test_repo: &TestRepo, op: &Operation) -> TestResult {
+    let views_dir = test_repo.repo_path().join("op_store").join("views");
+    fs::remove_file(views_dir.join(op.view_id().hex()))?;
+    Ok(())
+}
+
+#[test]
+fn test_reindex_missing_view() -> TestResult {
+    let settings = testutils::user_settings();
+    let test_repo = TestRepo::init();
+    let test_env = &test_repo.env;
+    let repo = &test_repo.repo;
+
+    let mut tx = repo.start_transaction();
+    let commit_a = write_random_commit(tx.repo_mut());
+    let repo = tx.commit("add A").block_on()?;
+
+    // This operation's view will be removed. The operation itself records the
+    // commits it wrote: A2, rewritten from A, and C. Only its view refers to H,
+    // a commit it didn't write, through a remote bookmark.
+    let mut tx = repo.start_transaction();
+    let commit_a2 = tx
+        .repo_mut()
+        .rewrite_commit(&commit_a)
+        .block_on()
+        .set_description("A2")
+        .write_unwrap();
+    tx.repo_mut().rebase_descendants().block_on()?;
+    let commit_c = write_random_commit(tx.repo_mut());
+    let commit_h = create_random_commit(tx.repo_mut())
+        .detach()
+        .write_hidden()
+        .block_on()?;
+    tx.repo_mut().set_remote_bookmark(
+        remote_symbol("bookmark", "origin"),
+        RemoteRef {
+            target: RefTarget::normal(commit_h.id().clone()),
+            state: jj_core::op_store::RemoteRefState::New,
+        },
+    );
+    let repo = tx.commit("rewrite A, add C, fetch H").block_on()?;
+    let op_without_view = repo.operation().clone();
+
+    let mut tx = repo.start_transaction();
+    tx.repo_mut().remove_head(commit_a2.id());
+    tx.repo_mut().remove_head(commit_c.id());
+    tx.repo_mut()
+        .set_remote_bookmark(remote_symbol("bookmark", "origin"), RemoteRef::absent());
+    let commit_d = write_random_commit(tx.repo_mut());
+    tx.commit("hide A2, C and H, add D").block_on()?;
+
+    // Control: with every view present, a full reindex finds H.
+    let repo_at_head = test_env.load_repo_at_head(&settings, test_repo.repo_path());
+    let default_index_store: &DefaultIndexStore =
+        repo_at_head.index_store().downcast_ref().unwrap();
+    default_index_store.reinit()?;
+    let index = default_index_store
+        .build_index_at_operation(repo_at_head.operation(), repo_at_head.store())
+        .block_on()?;
+    assert!(index_has_id(index.as_index(), commit_h.id()));
+
+    remove_view_file(&test_repo, &op_without_view)?;
+    let repo_at_head = test_env.load_repo_at_head(&settings, test_repo.repo_path());
+    let default_index_store: &DefaultIndexStore =
+        repo_at_head.index_store().downcast_ref().unwrap();
+    default_index_store.reinit()?;
+    let index = default_index_store
+        .build_index_at_operation(repo_at_head.operation(), repo_at_head.store())
+        .block_on()?;
+
+    // A is in the view of the first operation and D in the head's view. A2, A
+    // and C are recorded by the operation whose view is missing. H was only
+    // in that view.
+    assert!(index_has_id(index.as_index(), commit_a.id()));
+    assert!(index_has_id(index.as_index(), commit_a2.id()));
+    assert!(index_has_id(index.as_index(), commit_c.id()));
+    assert!(index_has_id(index.as_index(), commit_d.id()));
+    assert!(!index_has_id(index.as_index(), commit_h.id()));
+    assert_eq!(index.num_commits(), 1 + 4);
+    Ok(())
+}
+
+#[test]
+fn test_reindex_corrupt_view() -> TestResult {
+    let settings = testutils::user_settings();
+    let test_repo = TestRepo::init();
+    let test_env = &test_repo.env;
+    let repo = &test_repo.repo;
+
+    let mut tx = repo.start_transaction();
+    let commit_a = write_random_commit(tx.repo_mut());
+    let repo = tx.commit("add A").block_on()?;
+    let op_with_bad_view = repo.operation().clone();
+
+    let mut tx = repo.start_transaction();
+    tx.repo_mut().remove_head(commit_a.id());
+    tx.commit("hide A").block_on()?;
+
+    // A view that exists but cannot be read is not skipped.
+    let views_dir = test_repo.repo_path().join("op_store").join("views");
+    fs::write(
+        views_dir.join(op_with_bad_view.view_id().hex()),
+        b"\xff\xff",
+    )?;
+    let repo_at_head = test_env.load_repo_at_head(&settings, test_repo.repo_path());
+    let default_index_store: &DefaultIndexStore =
+        repo_at_head.index_store().downcast_ref().unwrap();
+    default_index_store.reinit()?;
+    let err = default_index_store
+        .build_index_at_operation(repo_at_head.operation(), repo_at_head.store())
+        .block_on()
+        .unwrap_err();
+    assert_matches!(
+        err,
+        DefaultIndexStoreError::OpStore(OpStoreError::ReadObject { .. })
+    );
     Ok(())
 }
 

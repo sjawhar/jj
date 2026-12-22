@@ -39,6 +39,8 @@ use crate::hex_util;
 use crate::merge::Merge;
 use crate::object_id::ObjectId as _;
 use crate::object_id::id_type;
+use crate::object_read::ObjectReadResults;
+use crate::object_read::ObjectRequest;
 use crate::repo_path::RepoPath;
 use crate::repo_path::RepoPathBuf;
 use crate::repo_path::RepoPathComponent;
@@ -816,9 +818,8 @@ pub trait Backend: Any + Send + Sync + Debug {
     fn empty_tree_id(&self) -> &TreeId;
 
     /// An estimate of how many concurrent requests this backend handles well. A
-    /// local backend like the Git backend (at until it supports partial clones)
-    /// may want to set this to 1. A cloud-backed backend may want to set it to
-    /// 100 or so.
+    /// local backend may want to set this to 1. A cloud-backed backend may
+    /// want to set it to 100 or so.
     /// It is guaranteed to return at least 1.
     ///
     /// It is not guaranteed that at most this number of concurrent requests are
@@ -826,12 +827,35 @@ pub trait Backend: Any + Send + Sync + Debug {
     /// too much load on its storage, e.g. by queueing requests if necessary.
     fn concurrency(&self) -> usize;
 
+    /// Whether collecting known reads can avoid separate recovery operations.
+    /// Backends with entirely local objects keep the default cheap path.
+    fn supports_object_recovery(&self) -> bool {
+        false
+    }
+
+    /// Prepares known objects without reading their contents into memory.
+    /// The default does nothing; normal reads retain their existing behavior.
+    async fn prefetch_objects(&self, _request: &ObjectRequest<'_>) -> ObjectReadResults {
+        ObjectReadResults::default()
+    }
+
     /// Returns a reader for reading the contents of a file from the backend.
     async fn read_file(
         &self,
         path: &RepoPath,
         id: &FileId,
     ) -> BackendResult<Pin<Box<dyn AsyncRead + Send>>>;
+
+    /// Returns the size in bytes of a file's contents, if the backend can tell
+    /// it without reading the contents (from an object header, for example).
+    /// A caller that bounds the bytes it holds in memory, as the working
+    /// copy's checkout does, reserves them before it calls
+    /// [`Self::read_file()`].
+    ///
+    /// The default implementation returns `Ok(None)`.
+    async fn file_size(&self, _path: &RepoPath, _id: &FileId) -> BackendResult<Option<u64>> {
+        Ok(None)
+    }
 
     /// Writes the contents of the writer to the backend. Returns the ID of the
     /// written file.
