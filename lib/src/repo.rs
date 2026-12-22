@@ -20,6 +20,7 @@ use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::fmt::Debug;
 use std::fmt::Formatter;
+use std::pin::pin;
 use std::slice;
 use std::sync::Arc;
 
@@ -83,7 +84,6 @@ use jj_core::store::Store;
 use jj_core::view::RenameWorkspaceError;
 use jj_core::view::View;
 use jj_core::workspace_store::WorkspaceStore;
-use jj_default_index::DefaultMutableIndex;
 use once_cell::sync::OnceCell;
 use thiserror::Error;
 use tracing::instrument;
@@ -625,6 +625,8 @@ pub struct MutableRepo {
     /// This is similar to (the reverse of) `parent_mapping`, but
     /// `commit_predecessors` will never be cleared on `rebase_descendants()`.
     commit_predecessors: BTreeMap<CommitId, Vec<CommitId>>,
+    // Reused commits are not new entries in the operation log.
+    reused_commits: HashSet<CommitId>,
     // The commit identified by the key has been replaced by all the ones in the value.
     // * Bookmarks pointing to the old commit should be updated to the new commit, resulting in a
     //   conflict if there multiple new commits.
@@ -646,6 +648,7 @@ impl MutableRepo {
             index: mut_index,
             view: view.clone(),
             commit_predecessors: Default::default(),
+            reused_commits: Default::default(),
             parent_mapping: Default::default(),
         }
     }
@@ -660,14 +663,15 @@ impl MutableRepo {
         self.index.as_ref()
     }
 
-    pub(crate) fn is_backed_by_default_index(&self) -> bool {
-        self.index.downcast_ref::<DefaultMutableIndex>().is_some()
+    pub(crate) fn index_supports_exact_queries(&self) -> bool {
+        self.index.as_index().supports_exact_queries()
     }
 
     /// Returns true if any commits, rewrites, or view changes have been
     /// recorded.
     pub fn has_changes(&self) -> bool {
         !(self.commit_predecessors.is_empty()
+            && self.reused_commits.is_empty()
             && self.parent_mapping.is_empty()
             && self.view() == &self.base_repo.view)
     }
@@ -703,6 +707,39 @@ impl MutableRepo {
 
     pub(crate) fn set_predecessors(&mut self, id: CommitId, predecessors: Vec<CommitId>) {
         self.commit_predecessors.insert(id, predecessors);
+    }
+
+    pub(crate) fn note_reused_commit(&mut self, id: CommitId) {
+        self.reused_commits.insert(id);
+    }
+
+    /// The effective predecessor record must match the replay, and the
+    /// destination must not already participate in this transaction.
+    pub(crate) async fn is_recorded_rewrite(
+        &self,
+        new_id: &CommitId,
+        predecessors: &[CommitId],
+    ) -> OpStoreResult<bool> {
+        if self.commit_predecessors.contains_key(new_id)
+            || self.reused_commits.contains(new_id)
+            || self.parent_mapping.contains_key(new_id)
+        {
+            return Ok(false);
+        }
+        let mut op_ancestors = pin!(op_walk::walk_ancestors(slice::from_ref(
+            self.base_repo.operation()
+        )));
+        while let Some(op) = op_ancestors.try_next().await? {
+            if !op.stores_commit_predecessors() {
+                // Operation written by jj < 0.30. There may be concurrent ops,
+                // but let's ignore the rest.
+                break;
+            }
+            if let Some(recorded) = op.predecessors_for_commit(new_id) {
+                return Ok(recorded == predecessors);
+            }
+        }
+        Ok(false)
     }
 
     /// Record a commit as having been rewritten to another commit in this
@@ -1727,13 +1764,10 @@ impl MutableRepo {
         let own_heads = self.view().heads().iter().cloned().collect_vec();
         let other_heads = other.heads().iter().cloned().collect_vec();
 
-        // HACK: Don't walk long ranges of commits to find rewrites when using other
-        // custom implementations. The only custom index implementation we're currently
-        // aware of is Google's. That repo has too high commit rate for it to be
-        // feasible to walk all added and removed commits.
-        // TODO: Fix this somehow. Maybe a method on `Index` to find rewritten commits
-        // given `base_heads`, `own_heads` and `other_heads`?
-        if self.is_backed_by_default_index() {
+        // Recording rewrites walks every commit that each side added and removed,
+        // which is cheap only with an index that says so
+        // (`Index::supports_exact_queries()`).
+        if self.index_supports_exact_queries() {
             self.record_rewrites(&base_heads, &own_heads).await?;
             self.record_rewrites(&base_heads, &other_heads).await?;
             // No need to remove heads removed by `other` because we already
@@ -1778,12 +1812,48 @@ impl MutableRepo {
             self.merge_remote_tag(symbol, base_ref, other_ref).await?;
         }
 
+        // A view written by a client too old to know per-workspace Git HEADs
+        // (the field was added in jj-lib 0.45.0) drops every `git_heads` entry
+        // it cannot round-trip while its workspaces survive. Treat such an
+        // absence as no information rather than as a deletion: a genuine
+        // workspace removal also removes the workspace's working-copy commit
+        // (`View::remove_workspace`). The cost is that a concurrent
+        // legitimate removal in a surviving workspace -- `git::reset_head()`
+        // records an absent target both for an unborn HEAD and for a
+        // working-copy commit parented on the root commit -- is not
+        // propagated; the next command in that workspace re-records it.
+        fn lost_git_head(view: &View, workspace: &WorkspaceName) -> bool {
+            view.git_head(workspace).is_absent() && view.get_wc_commit_id(workspace).is_some()
+        }
         let changed_git_heads = diff_named_ref_targets(base.all_git_heads(), other.all_git_heads());
         for (workspace, (base_target, other_target)) in changed_git_heads {
+            if base_target.is_present() && lost_git_head(other, workspace) {
+                // `other` lost the entry, not the workspace: it contributes no
+                // change. If `self` lost it the same way, the base still knows
+                // the target.
+                if lost_git_head(self.view(), workspace) {
+                    self.set_git_head_target(workspace, base_target.clone());
+                }
+                continue;
+            }
             let self_target = self.view().git_head(workspace);
             let new_target =
                 merge_ref_targets(self.index(), self_target, base_target, other_target).await?;
             self.set_git_head_target(workspace, new_target);
+        }
+        // The mirrored ordering: `self` is the view that lost its entries, and
+        // for a workspace where `base` and `other` agree the loop above never
+        // runs.
+        let restored = other
+            .all_git_heads()
+            .iter()
+            .filter(|&(workspace, other_target)| {
+                base.git_head(workspace) == other_target && lost_git_head(self.view(), workspace)
+            })
+            .map(|(workspace, target)| (workspace.clone(), target.clone()))
+            .collect_vec();
+        for (workspace, target) in restored {
+            self.set_git_head_target(&workspace, target);
         }
 
         Ok(())
