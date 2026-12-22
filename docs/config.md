@@ -2414,6 +2414,62 @@ from `"ignore"` or  `"auto"` to `"respect"`, `jj` may not update the stored
 executable bit until you modify the file's contents or update its modification
 time, e.g. with `touch`.
 
+### Parallel checkout threads
+
+The number of threads used to read file contents and write files when checking
+out a tree to the working copy. Must be a positive integer. When unset, defaults
+to the number of CPUs available to the process (`available_parallelism`, falling
+back to 1).
+
+```toml
+[working-copy]
+checkout-threads = 4
+```
+
+The setting applies to the checkouts of a workspace's working copy and of
+`jj file edit`. The temporary working copies of `jj run` and of the diff and
+merge editors always use the default.
+
+## Garbage collection settings
+
+### Trim the views of old operations automatically
+
+Each operation stores a view: the heads, bookmarks, tags and Git refs of the
+repo at that operation. In a repo with many refs and many operations, these
+views use most of the space in `.jj/repo/op_store/`. `jj util gc --views-only`
+deletes the views of old operations and keeps every operation. To run this trim
+automatically after a command finishes a transaction, set the minimum age of
+the views it deletes:
+
+```toml
+[gc]
+# Delete the views of operations older than 24 hours.
+auto-trim-op-views = "24h"
+# Trim at most once per hour in each repo (the default).
+auto-trim-op-views-interval = "1h"
+```
+
+The minimum age must be at least 1 hour, and at least
+`gc.auto-trim-op-views-interval` if that is longer. A shorter one makes the
+automatic trim fail with a warning; the command itself still succeeds.
+
+The trim keeps the views of the operation heads, of each workspace's
+working-copy operation, of the operations newer than the minimum age, and of
+the parents of all these operations. It holds the operation heads lock while it
+runs, so commands that publish an operation wait for it. It rewrites no
+operation. Before a command publishes an operation, it writes the views of that
+operation and of the operation it started from again if a trim deleted them, so
+a command that started before a trim can still finish and be merged with
+concurrent operations. The trim refuses to run while a workspace is not at its
+recorded path: move the workspace back, or forget it with `jj workspace forget`.
+
+After the trim, `jj op show`, `jj op diff`, `jj op log --op-diff`,
+`jj op restore`, `jj op revert`, `jj undo` (from the second undo in a row on),
+`--at-operation` and the `at_operation()` revset fail for an operation whose
+view was deleted, or whose parent's view was deleted. `jj op integrate` refuses
+an operation whose view, or the view of the operation its merge starts from,
+was deleted.
+
 ## Ways to specify `jj` config: details
 
 ### User config files

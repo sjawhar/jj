@@ -90,7 +90,6 @@ use jj_lib::matchers::NothingMatcher;
 use jj_lib::merge::Diff;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::object_id::HexPrefix;
-use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_heads_store;
 use jj_lib::op_store::OpStoreError;
 use jj_lib::op_store::OperationId;
@@ -138,6 +137,7 @@ use jj_lib::transaction::Transaction;
 use jj_lib::ui_path::RepoPathUiConverter;
 use jj_lib::ui_path::UiPathParseError;
 use jj_lib::working_copy::CheckoutStats;
+use jj_lib::working_copy::FilterIgnoreReason;
 use jj_lib::working_copy::LockedWorkingCopy;
 use jj_lib::working_copy::SnapshotOptions;
 use jj_lib::working_copy::SnapshotProgress;
@@ -171,7 +171,6 @@ use crate::command_error::CommandError;
 use crate::command_error::handle_command_result;
 use crate::command_error::internal_error;
 use crate::command_error::internal_error_with_message;
-#[cfg(feature = "git")]
 use crate::command_error::print_error_sources;
 use crate::command_error::print_parse_diagnostics;
 use crate::command_error::user_error;
@@ -192,6 +191,7 @@ use crate::formatter::FormatterExt as _;
 use crate::merge_tools::DiffEditor;
 use crate::merge_tools::MergeEditor;
 use crate::merge_tools::MergeToolConfigError;
+use crate::op_view_trim::auto_trim_op_views;
 use crate::operation_templater::OperationTemplateLanguage;
 use crate::operation_templater::OperationTemplateLanguageExtension;
 use crate::revset_util;
@@ -205,6 +205,32 @@ use crate::text_util;
 use crate::ui::Ui;
 
 const SHORT_CHANGE_ID_TEMPLATE_TEXT: &str = "format_short_change_id_with_change_offset(self)";
+
+/// The summary template of the report of an import from Git, which lists the
+/// commits the import brings in, abandons or leaves conflicted. Where
+/// `templates.commit_summary` is the default, it is the same summary without
+/// saying whether a merge commit is empty: only a merge of the commit's
+/// parents can tell that, which for a merge of many commits takes seconds, and
+/// an import can bring in many such commits. A summary the user configured is
+/// used as it is, so a template that asks whether a commit is empty gets the
+/// answer, and pays that merge.
+fn import_commit_summary_template_text(
+    config: &StackedConfig,
+    commit_summary_template_text: &str,
+) -> String {
+    let name = "templates.commit_summary";
+    let is_default = config
+        .layers()
+        .iter()
+        .rev()
+        .find(|layer| matches!(layer.look_up_item(name), Ok(Some(_))))
+        .is_some_and(|layer| layer.source == ConfigSource::Default);
+    if is_default {
+        "format_commit_summary_of_import(self)".to_owned()
+    } else {
+        commit_summary_template_text.to_owned()
+    }
+}
 
 #[derive(Clone)]
 struct ChromeTracingFlushGuard {
@@ -683,6 +709,7 @@ impl CommandHelper {
                     .await?;
 
                 let stale_wc_commit = workspace_command.get_wc_commit().await?.unwrap();
+                let path_converter = workspace_command.path_converter().clone();
 
                 let WorkspaceCommandHelper {
                     runner: WorkspaceOperationRunner { workspace, .. },
@@ -723,6 +750,7 @@ impl CommandHelper {
                         {
                             let workspace_name = workspace_command.env.workspace_name();
                             let workspace_root = workspace_command.env.workspace_root();
+                            let sparse_patterns = locked_ws.locked_wc().sparse_patterns()?.to_vec();
                             let mut tx = workspace_command
                                 .runner
                                 .options
@@ -731,6 +759,7 @@ impl CommandHelper {
                                 ui,
                                 &workspace_command.env,
                                 &workspace_command.commit_summary_template_text,
+                                &workspace_command.import_commit_summary_template_text,
                             );
                             try_reset_git_head(
                                 &mut event_handler,
@@ -738,6 +767,7 @@ impl CommandHelper {
                                 workspace_name,
                                 workspace_root,
                                 (Some(&stale_wc_commit), &desired_wc_commit),
+                                &sparse_patterns,
                                 git_import_export_lock,
                             )
                             .await?;
@@ -759,6 +789,7 @@ impl CommandHelper {
                             workspace_command.runner.user_repo.repo().op_id().clone(),
                             &stale_wc_commit,
                             &desired_wc_commit,
+                            &path_converter,
                         )
                         .await?;
                         workspace_command
@@ -788,12 +819,15 @@ impl CommandHelper {
                     let SnapshotStats {
                         mut untracked_paths,
                         mut invalid_utf8_paths,
+                        mut unconverted_paths,
                     } = stale_stats;
                     untracked_paths.extend(fresh_stats.untracked_paths);
                     invalid_utf8_paths.extend(fresh_stats.invalid_utf8_paths);
+                    unconverted_paths.extend(fresh_stats.unconverted_paths);
                     SnapshotStats {
                         untracked_paths,
                         invalid_utf8_paths,
+                        unconverted_paths,
                     }
                 };
                 Ok((workspace_command, merged_stats))
@@ -1267,12 +1301,14 @@ impl<'a> CliRunnerEventHandler<'a> {
         ui: &'a Ui,
         env: &'a WorkspaceCommandEnvironment,
         commit_summary_template_text: &'a str,
+        import_commit_summary_template_text: &'a str,
     ) -> Self {
         Self {
             ui,
             reporter: WorkspaceReporter {
                 env,
                 commit_summary_template_text,
+                import_commit_summary_template_text,
             },
         }
     }
@@ -1335,13 +1371,18 @@ impl<'a> CliRunnerEventHandler<'a> {
                     )
                     .await?;
             }
-            RunnerEvent::TransactionFinished { old_repo, new_repo } => {
+            RunnerEvent::TransactionFinished {
+                old_repo,
+                new_repo,
+                imports_from_git,
+            } => {
                 self.reporter
                     .report_repo_changes(
                         ui,
                         &old_repo,
                         new_repo.repo(),
                         new_repo.id_prefix_context(),
+                        imports_from_git,
                     )
                     .await?;
             }
@@ -1538,6 +1579,7 @@ impl WorkspaceOperationRunner {
         event_handler: &mut dyn RunnerEventHandler,
         mut tx: Transaction,
         description: impl Into<String>,
+        imports_from_git: bool,
     ) -> Result<(), RunnerError> {
         if !tx.repo().has_changes() {
             event_handler
@@ -1559,8 +1601,14 @@ impl WorkspaceOperationRunner {
         // Acquire git import/export lock before finishing the transaction to ensure
         // Git HEAD export happens atomically with the transaction commit.
         let git_import_export_lock = self.lock_git_import_export()?;
-        self.finish_transaction_locked(event_handler, tx, description, &git_import_export_lock)
-            .await
+        self.finish_transaction_locked(
+            event_handler,
+            tx,
+            description,
+            imports_from_git,
+            &git_import_export_lock,
+        )
+        .await
     }
 
     /// Rebases descendants of rewritten commits, except those that are
@@ -1650,17 +1698,33 @@ impl WorkspaceOperationRunner {
         let old_git_head = self.repo().view().git_head(&workspace_name).clone();
         let new_git_head = tx.repo().view().git_head(&workspace_name);
         if let Some(new_git_head_id) = new_git_head.as_normal() {
-            let new_git_head_commit = tx.repo().store().get_commit_async(new_git_head_id).await?;
-            let wc_commit = tx
-                .repo_mut()
-                .check_out(workspace_name, &new_git_head_commit)
-                .await?;
+            // No recorded target, but on-disk HEAD is exactly where our own export
+            // leaves it: at the working-copy commit's parent. The recorded target
+            // was lost (e.g. the view was rewritten by a client too old to know
+            // per-workspace Git HEADs) rather than HEAD having moved. Re-record it
+            // without replacing the working-copy commit, and without touching the
+            // Git index or an operation (such as a merge) in progress.
+            let head_unmoved = match tx.repo().view().get_wc_commit_id(&workspace_name) {
+                Some(wc_commit_id) if old_git_head.is_absent() => {
+                    let wc_commit = tx.repo().store().get_commit_async(wc_commit_id).await?;
+                    wc_commit.parent_ids().first() == Some(new_git_head_id)
+                }
+                _ => false,
+            };
             let mut locked_ws = self.workspace.start_working_copy_mutation().await?;
-            // The working copy was presumably updated by the git command that updated
-            // HEAD, so we just need to reset our working copy
-            // state to it without updating working copy files.
-            locked_ws.locked_wc().reset(&wc_commit).await?;
-            tx.repo_mut().rebase_descendants().await?;
+            if !head_unmoved {
+                let new_git_head_commit =
+                    tx.repo().store().get_commit_async(new_git_head_id).await?;
+                let wc_commit = tx
+                    .repo_mut()
+                    .check_out(workspace_name, &new_git_head_commit)
+                    .await?;
+                // The working copy was presumably updated by the git command that updated
+                // HEAD, so we just need to reset our working copy
+                // state to it without updating working copy files.
+                locked_ws.locked_wc().reset(&wc_commit).await?;
+                tx.repo_mut().rebase_descendants().await?;
+            }
             let repo = self
                 .options
                 .maybe_commit_transaction(tx, "import git head")
@@ -1702,6 +1766,7 @@ impl WorkspaceOperationRunner {
                 event_handler,
                 tx,
                 "import git head",
+                false,
                 git_import_export_lock,
             )
             .await?;
@@ -1742,12 +1807,14 @@ impl WorkspaceOperationRunner {
                     .map(|commit_id| tx.repo().store().get_commit(commit_id))
                     .transpose()?;
                 if let Some(wc_commit) = &maybe_wc_commit {
+                    let sparse_patterns = self.workspace.working_copy().sparse_patterns()?.to_vec();
                     try_reset_git_head(
                         event_handler,
                         tx.repo_mut(),
                         self.workspace_name(),
                         self.workspace_root(),
                         (Some(wc_commit), wc_commit),
+                        &sparse_patterns,
                         git_import_export_lock,
                     )
                     .await?;
@@ -1781,6 +1848,7 @@ impl WorkspaceOperationRunner {
             event_handler,
             tx,
             "import git refs",
+            true,
             git_import_export_lock,
         )
         .await?;
@@ -1906,12 +1974,14 @@ impl WorkspaceOperationRunner {
 
             #[cfg(feature = "git")]
             if self.env.working_copy_shared_with_git() && self.options.integrate_operation {
+                let sparse_patterns = locked_ws.locked_wc().sparse_patterns()?.to_vec();
                 try_reset_git_head(
                     event_handler,
                     mut_repo,
                     &workspace_name,
                     self.env.workspace_root(),
                     (Some(&wc_commit), &new_wc_commit),
+                    &sparse_patterns,
                     git_import_export_lock,
                 )
                 .await?;
@@ -1969,6 +2039,7 @@ impl WorkspaceOperationRunner {
         event_handler: &mut dyn RunnerEventHandler,
         mut tx: Transaction,
         description: impl Into<String>,
+        imports_from_git: bool,
         #[cfg_attr(not(feature = "git"), expect(unused_variables))]
         git_import_export_lock: &GitImportExportLock,
     ) -> Result<(), RunnerError> {
@@ -1990,14 +2061,12 @@ impl WorkspaceOperationRunner {
         // failures can be ignored. snapshot_working_copy() ensures that the
         // working-copy commit is mutable.
         let maybe_new_wc_commit = if let Some(wc_commit) = &maybe_new_wc_commit
-            && let Ok(immutable_expr) = self
+            && let Ok(immutable_heads) = self
                 .env
-                .resolve_immutable_expression(tx.repo(), self.options.ignore_immutable)
+                .resolve_immutable_heads_expression(tx.repo(), self.options.ignore_immutable)
                 .await
-            && !immutable_expr
-                .intersection(&RevsetExpression::commit(wc_commit.id().clone()))
-                .evaluate(tx.repo())?
-                .is_empty()
+            && immutable_heads
+                .contains_descendant_of(tx.repo(), wc_commit.id())
                 .await?
         {
             let new_wc_commit = tx
@@ -2021,12 +2090,14 @@ impl WorkspaceOperationRunner {
         #[cfg(feature = "git")]
         if self.env.working_copy_shared_with_git() && self.may_update_working_copy {
             if let Some(wc_commit) = &maybe_new_wc_commit {
+                let sparse_patterns = self.workspace.working_copy().sparse_patterns()?.to_vec();
                 try_reset_git_head(
                     event_handler,
                     tx.repo_mut(),
                     self.workspace_name(),
                     self.workspace_root(),
                     (maybe_old_wc_commit.as_ref(), wc_commit),
+                    &sparse_patterns,
                     git_import_export_lock,
                 )
                 .await?;
@@ -2038,10 +2109,37 @@ impl WorkspaceOperationRunner {
                 .map_err(RunnerError::EventHandling)?;
         }
 
+        let prepared_commit = maybe_new_wc_commit
+            .as_ref()
+            .filter(|_| self.may_update_working_copy);
+        let mut prepared = None;
+        if let Some(commit) = prepared_commit {
+            let old_tree = maybe_old_wc_commit.as_ref().map(|commit| commit.tree());
+            prepared = self
+                .workspace
+                .prepare_checkout(old_tree.as_ref(), commit)
+                .await
+                .map_err(|source| RunnerError::CheckOut {
+                    commit_id: commit.id().clone(),
+                    source,
+                })?;
+        }
         let repo = self
             .options
             .maybe_commit_transaction(tx, description)
             .await?;
+        let prepared_stats = match (prepared, prepared_commit) {
+            (Some(locked_ws), Some(commit)) => Some(
+                locked_ws
+                    .check_out(repo.op_id().clone(), commit)
+                    .await
+                    .map_err(|source| RunnerError::CheckOut {
+                        commit_id: commit.id().clone(),
+                        source,
+                    })?,
+            ),
+            _ => None,
+        };
         self.user_repo = ReadonlyUserRepo::new(repo, self.env.new_id_prefix_context());
 
         // Update working copy before reporting repo changes, so that
@@ -2049,13 +2147,17 @@ impl WorkspaceOperationRunner {
         // don't leave the working copy in a stale state.
         if self.may_update_working_copy {
             if let Some(new_commit) = &maybe_new_wc_commit {
-                let stats = update_working_copy(
-                    self.user_repo.repo(),
-                    &mut self.workspace,
-                    maybe_old_wc_commit.as_ref(),
-                    new_commit,
-                )
-                .await?;
+                let stats = if let Some(stats) = prepared_stats {
+                    stats
+                } else {
+                    update_working_copy(
+                        self.user_repo.repo(),
+                        &mut self.workspace,
+                        maybe_old_wc_commit.as_ref(),
+                        new_commit,
+                    )
+                    .await?
+                };
                 event_handler
                     .event(RunnerEvent::WorkingCopyUpdated {
                         repo: self.user_repo.clone(),
@@ -2075,6 +2177,7 @@ impl WorkspaceOperationRunner {
             .event(RunnerEvent::TransactionFinished {
                 old_repo,
                 new_repo: self.user_repo.clone(),
+                imports_from_git,
             })
             .await
             .map_err(RunnerError::EventHandling)?;
@@ -2112,6 +2215,9 @@ pub struct WorkspaceCommandHelper {
     env: WorkspaceCommandEnvironment,
     // TODO: Parsed template can be cached if it doesn't capture 'repo lifetime
     commit_summary_template_text: String,
+    /// The summary template of the report of an import from Git: see
+    /// [`import_commit_summary_template_text()`].
+    import_commit_summary_template_text: String,
     op_summary_template_text: String,
 }
 
@@ -2127,6 +2233,8 @@ impl WorkspaceCommandHelper {
     ) -> Result<Self, CommandError> {
         let settings = workspace.settings();
         let commit_summary_template_text = settings.get_string("templates.commit_summary")?;
+        let import_commit_summary_template_text =
+            import_commit_summary_template_text(settings.config(), &commit_summary_template_text);
         let op_summary_template_text = settings.get_string("templates.op_summary")?;
         let runner = WorkspaceOperationRunner::new(
             workspace,
@@ -2139,12 +2247,14 @@ impl WorkspaceCommandHelper {
             runner,
             env,
             commit_summary_template_text,
+            import_commit_summary_template_text,
             op_summary_template_text,
         };
         // Parse commit_summary template early to report error before starting
         // mutable operation.
         helper.parse_operation_template(ui, &helper.op_summary_template_text)?;
         helper.parse_commit_template(ui, &helper.commit_summary_template_text)?;
+        helper.parse_commit_template(ui, &helper.import_commit_summary_template_text)?;
         helper.parse_commit_template(ui, SHORT_CHANGE_ID_TEMPLATE_TEXT)?;
         Ok(helper)
     }
@@ -2180,8 +2290,12 @@ impl WorkspaceCommandHelper {
         config: &SnapshotConfig,
         git_import_export_lock: &GitImportExportLock,
     ) -> Result<SnapshotStats, RunnerError> {
-        let mut event_handler =
-            CliRunnerEventHandler::new(ui, &self.env, &self.commit_summary_template_text);
+        let mut event_handler = CliRunnerEventHandler::new(
+            ui,
+            &self.env,
+            &self.commit_summary_template_text,
+            &self.import_commit_summary_template_text,
+        );
         self.runner
             .snapshot_impl(&mut event_handler, config, git_import_export_lock)
             .await
@@ -2195,26 +2309,47 @@ impl WorkspaceCommandHelper {
         config: &SnapshotConfig,
         git_import_export_lock: &GitImportExportLock,
     ) -> Result<SnapshotStats, RunnerError> {
-        let mut event_handler =
-            CliRunnerEventHandler::new(ui, &self.env, &self.commit_summary_template_text);
+        let mut event_handler = CliRunnerEventHandler::new(
+            ui,
+            &self.env,
+            &self.commit_summary_template_text,
+            &self.import_commit_summary_template_text,
+        );
         self.runner
             .snapshot_working_copy(&mut event_handler, config, git_import_export_lock)
             .await
     }
 
-    /// Finishes `tx`, printing events to `ui`. See
+    /// Finishes `tx`, printing events to `ui`, then trims the views of old
+    /// operations if `gc.auto-trim-op-views` asks for it. See
     /// [`WorkspaceOperationRunner::finish_transaction()`].
     async fn finish_transaction(
         &mut self,
         ui: &Ui,
         tx: Transaction,
         description: impl Into<String>,
+        imports_from_git: bool,
     ) -> Result<(), RunnerError> {
-        let mut event_handler =
-            CliRunnerEventHandler::new(ui, &self.env, &self.commit_summary_template_text);
+        let mut event_handler = CliRunnerEventHandler::new(
+            ui,
+            &self.env,
+            &self.commit_summary_template_text,
+            &self.import_commit_summary_template_text,
+        );
         self.runner
-            .finish_transaction(&mut event_handler, tx, description)
-            .await
+            .finish_transaction(&mut event_handler, tx, description, imports_from_git)
+            .await?;
+        // The command's own work is done, so a failed trim only warns.
+        if let Err(err) = auto_trim_op_views(&self.env.command, self.repo()).await {
+            writeln!(
+                ui.warning_default(),
+                "Failed to trim the views of old operations: {}",
+                err.error
+            )
+            .ok();
+            print_error_sources(ui, err.error.source()).ok();
+        }
+        Ok(())
     }
 
     /// Snapshots the working copy if allowed, and synchronizes Git refs if the
@@ -2771,6 +2906,7 @@ to the current parents may contain changes from multiple commits.
         WorkspaceReporter {
             env: &self.env,
             commit_summary_template_text: &self.commit_summary_template_text,
+            import_commit_summary_template_text: &self.import_commit_summary_template_text,
         }
     }
 
@@ -2814,6 +2950,7 @@ to the current parents may contain changes from multiple commits.
             helper: self,
             tx,
             id_prefix_context,
+            imports_from_git: false,
         }
     }
 
@@ -2889,6 +3026,7 @@ async fn try_reset_git_head(
     workspace_name: &WorkspaceName,
     workspace_root: &Path,
     diff_wc_commit: (Option<&Commit>, &Commit),
+    sparse_patterns: &[RepoPathBuf],
     _git_import_export_lock: &GitImportExportLock,
 ) -> Result<(), RunnerError> {
     // Export Git HEAD while holding the git-head lock to prevent races:
@@ -2898,7 +3036,15 @@ async fn try_reset_git_head(
     // process (overlapping transaction) or a non-jj process (e.g., git
     // checkout). In that case, the actual state will be imported on the next
     // snapshot.
-    match jj_lib::git::reset_head(mut_repo, workspace_name, workspace_root, diff_wc_commit).await {
+    match jj_lib::git::reset_head(
+        mut_repo,
+        workspace_name,
+        workspace_root,
+        diff_wc_commit,
+        sparse_patterns,
+    )
+    .await
+    {
         Ok(()) => Ok(()),
         Err(err @ jj_lib::git::GitResetHeadError::UpdateHeadRef(_)) => {
             event_handler
@@ -2916,9 +3062,32 @@ async fn try_reset_git_head(
 struct WorkspaceReporter<'a> {
     env: &'a WorkspaceCommandEnvironment,
     commit_summary_template_text: &'a str,
+    /// The summary template of the report of an import from Git: see
+    /// [`import_commit_summary_template_text()`].
+    import_commit_summary_template_text: &'a str,
 }
 
 impl WorkspaceReporter<'_> {
+    /// Template for one-line summary of a commit in the report of an
+    /// operation's changes. The report of an import from Git uses
+    /// [`import_commit_summary_template_text()`].
+    fn report_summary_template<'b>(
+        &'b self,
+        repo: &'b dyn Repo,
+        id_prefix_context: &'b IdPrefixContext,
+        imports_from_git: bool,
+    ) -> TemplateRenderer<'b, Commit> {
+        let language = self.env.commit_template_language(repo, id_prefix_context);
+        let text = if imports_from_git {
+            self.import_commit_summary_template_text
+        } else {
+            self.commit_summary_template_text
+        };
+        self.env
+            .reparse_valid_template(&language, text)
+            .labeled(["commit"])
+    }
+
     fn commit_summary_template<'b>(
         &'b self,
         repo: &'b dyn Repo,
@@ -2964,7 +3133,7 @@ impl WorkspaceReporter<'_> {
                 writeln!(formatter)?;
             }
         }
-        print_checkout_stats(ui, stats, new_commit)?;
+        print_checkout_stats(ui, stats, new_commit, self.env.path_converter())?;
         if Some(new_commit) != maybe_old_commit
             && let Some(mut formatter) = ui.status_formatter()
             && new_commit.has_conflict()
@@ -2980,13 +3149,16 @@ impl WorkspaceReporter<'_> {
     }
 
     /// Inform the user about important changes to the repo since the previous
-    /// operation (when `old_repo` was loaded).
+    /// operation (when `old_repo` was loaded). `imports_from_git` says that the
+    /// operation imported commits from Git, whose report doesn't ask whether a
+    /// merge commit is empty.
     async fn report_repo_changes(
         &self,
         ui: &Ui,
         old_repo: &ReadonlyRepo,
         new_repo: &ReadonlyRepo,
         id_prefix_context: &IdPrefixContext,
+        imports_from_git: bool,
     ) -> Result<(), CommandError> {
         let Some(mut fmt) = ui.status_formatter() else {
             return Ok(());
@@ -3018,8 +3190,20 @@ impl WorkspaceReporter<'_> {
         // are millions of commits added to the repo, assuming the revset engine can
         // efficiently skip non-conflicting commits. Filter out empty commits mostly so
         // `jj new <conflicted commit>` doesn't result in a message about new conflicts.
-        let conflicts = RevsetExpression::filter(RevsetFilterPredicate::HasConflict)
-            .filtered(RevsetFilterPredicate::File(FilesetExpression::all()));
+        let conflicts = RevsetExpression::filter(RevsetFilterPredicate::HasConflict);
+        let non_empty =
+            RevsetExpression::filter(RevsetFilterPredicate::File(FilesetExpression::all()));
+        let conflicts = if imports_from_git {
+            // Whether a merge commit is empty is known only by merging its parents,
+            // which for a merge of many commits takes seconds, and an import can
+            // bring in many such commits. So the report of an import keeps every
+            // conflicted merge commit, empty or not. The union tests the number of
+            // parents first, so a merge commit's emptiness is never asked.
+            let merges = RevsetExpression::filter(RevsetFilterPredicate::ParentCount(2..u32::MAX));
+            conflicts.intersection(&merges.union(&non_empty))
+        } else {
+            conflicts.intersection(&non_empty)
+        };
         let removed_conflicts_expr = new_heads.range(&old_heads).intersection(&conflicts);
         let added_conflicts_expr = old_heads.range(&new_heads).intersection(&conflicts);
 
@@ -3074,7 +3258,7 @@ impl WorkspaceReporter<'_> {
             writeln!(fmt, "New conflicts appeared in {num_conflicted} commits:")?;
             print_updated_commits(
                 fmt.as_mut(),
-                &self.commit_summary_template(new_repo, id_prefix_context),
+                &self.report_summary_template(new_repo, id_prefix_context, imports_from_git),
                 new_conflicts_by_change_id.values().flatten().copied(),
             )?;
         }
@@ -3191,6 +3375,9 @@ pub struct WorkspaceCommandTransaction<'a> {
     tx: Transaction,
     /// Context for the current MutableRepo state. Its index is built lazily.
     id_prefix_context: Arc<IdPrefixContext>,
+    /// Whether the transaction imports commits from Git. See
+    /// [`Self::mark_import_from_git()`].
+    imports_from_git: bool,
 }
 
 impl WorkspaceCommandTransaction<'_> {
@@ -3252,12 +3439,30 @@ impl WorkspaceCommandTransaction<'_> {
         self.commit_summary_template().format(commit, formatter)
     }
 
-    /// Template for one-line summary of a commit within transaction.
+    /// Marks the transaction as one that imports commits from Git. Its reports
+    /// of the commits it brings in, abandons or leaves conflicted then keep
+    /// every conflicted merge commit, and summarize commits with the import's
+    /// summary template (`import_commit_summary_template_text()`): only merging
+    /// a merge commit's parents can tell whether it is empty, and for a merge
+    /// of many commits that takes seconds, for each such commit the import
+    /// brings in.
+    pub fn mark_import_from_git(&mut self) {
+        self.imports_from_git = true;
+    }
+
+    /// Template for one-line summary of a commit within transaction. In a
+    /// transaction that imports commits from Git, it is the import's summary
+    /// template (see [`Self::mark_import_from_git()`]).
     pub fn commit_summary_template(&self) -> TemplateRenderer<'_, Commit> {
         let language = self.commit_template_language();
+        let text = if self.imports_from_git {
+            &self.helper.import_commit_summary_template_text
+        } else {
+            &self.helper.commit_summary_template_text
+        };
         self.helper
             .env
-            .reparse_valid_template(&language, &self.helper.commit_summary_template_text)
+            .reparse_valid_template(&language, text)
             .labeled(["commit"])
     }
 
@@ -3280,8 +3485,15 @@ impl WorkspaceCommandTransaction<'_> {
     }
 
     pub async fn finish(self, ui: &Ui, description: impl Into<String>) -> Result<(), CommandError> {
-        let Self { helper, tx, .. } = self;
-        helper.finish_transaction(ui, tx, description).await?;
+        let Self {
+            helper,
+            tx,
+            imports_from_git,
+            ..
+        } = self;
+        helper
+            .finish_transaction(ui, tx, description, imports_from_git)
+            .await?;
         Ok(())
     }
 
@@ -3480,6 +3692,7 @@ async fn update_stale_working_copy(
     op_id: OperationId,
     stale_commit: &Commit,
     new_commit: &Commit,
+    path_converter: &RepoPathUiConverter,
 ) -> Result<CheckoutStats, CommandError> {
     // The same check as start_working_copy_mutation(), but with the stale
     // working-copy commit.
@@ -3492,12 +3705,7 @@ async fn update_stale_working_copy(
         .locked_wc()
         .check_out(new_commit)
         .await
-        .map_err(|err| {
-            internal_error_with_message(
-                format!("Failed to check out commit {}", new_commit.id().hex()),
-                err,
-            )
-        })?;
+        .map_err(|err| CommandError::from_checkout_error(err, new_commit.id(), path_converter))?;
     locked_ws.finish(op_id).await?;
 
     Ok(stats)
@@ -3683,6 +3891,27 @@ fn print_invalid_utf8_paths(
     Ok(())
 }
 
+fn print_unconverted_files(
+    ui: &Ui,
+    unconverted_paths: &BTreeMap<RepoPathBuf, FilterIgnoreReason>,
+    path_converter: &RepoPathUiConverter,
+) -> io::Result<()> {
+    if !unconverted_paths.is_empty() {
+        writeln!(
+            ui.warning_default(),
+            "Failed to use filter to convert some files:"
+        )?;
+        for path in unconverted_paths.keys() {
+            writeln!(
+                ui.warning_default(),
+                " {}",
+                path_converter.format_file_path(path)
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub fn print_snapshot_stats(
     ui: &Ui,
     stats: &SnapshotStats,
@@ -3690,6 +3919,7 @@ pub fn print_snapshot_stats(
 ) -> io::Result<()> {
     print_untracked_files(ui, &stats.untracked_paths, path_converter)?;
     print_invalid_utf8_paths(ui, &stats.invalid_utf8_paths, path_converter)?;
+    print_unconverted_files(ui, &stats.unconverted_paths, path_converter)?;
 
     let large_files_sizes = stats
         .untracked_paths
@@ -3746,7 +3976,9 @@ pub fn print_checkout_stats(
     ui: &Ui,
     stats: &CheckoutStats,
     new_commit: &Commit,
+    path_converter: &RepoPathUiConverter,
 ) -> Result<(), std::io::Error> {
+    print_unconverted_files(ui, &stats.unconverted_paths, path_converter)?;
     if stats.added_files > 0 || stats.updated_files > 0 || stats.removed_files > 0 {
         writeln!(
             ui.status(),

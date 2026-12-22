@@ -2029,6 +2029,57 @@ fn test_workspaces_remove_colocated() {
     assert_eq!(git_worktree_ids(&main_repo), [] as [String; 0]);
 }
 
+/// When the Git worktree cannot be disconnected, `workspace remove` must fail
+/// (the workspace itself is still removed from jj) instead of printing a
+/// warning and exiting 0 with the worktree left registered.
+#[test]
+#[cfg(unix)]
+fn test_workspaces_remove_colocated_fails_when_worktree_stays_linked() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let test_env = TestEnvironment::default();
+    test_env.add_config("git.colocate = true");
+    test_env
+        .run_jj_in(".", ["git", "init", "--colocate", "main"])
+        .success();
+    let main_dir = test_env.work_dir("main");
+    let main_repo = git::open(main_dir.root());
+    main_dir.write_file("file", "contents");
+    main_dir.run_jj(["commit", "-m", "initial"]).success();
+    main_dir
+        .run_jj(["workspace", "add", "-r", "@-", "../secondary"])
+        .success();
+    assert_eq!(git_worktree_ids(&main_repo), ["secondary"]);
+
+    // The gitlink cannot be removed, and neither can the directory: it is
+    // read-only.
+    let secondary = test_env.env_root().join("secondary");
+    let writable = std::fs::metadata(&secondary).unwrap().permissions();
+    std::fs::set_permissions(&secondary, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let output = main_dir.run_jj(["workspace", "remove", "secondary"]);
+    std::fs::set_permissions(&secondary, writable).unwrap();
+    insta::assert_snapshot!(output.normalize_backslash(), @r#"
+    ------- stderr -------
+    Warning: Failed to remove workspace directory "$TEST_ENV/secondary".
+    Caused by: Permission denied (os error 13)
+    Error: Failed to remove Git worktree for "$TEST_ENV/secondary"
+    Caused by:
+    1: Failed to remove .git gitlink file
+    2: Cannot access $TEST_ENV/secondary/.git
+    3: Permission denied (os error 13)
+    Hint: Git still has this worktree registered. Delete "$TEST_ENV/secondary/.git" and run `git worktree prune` to disconnect it.
+    [EOF]
+    [exit status: 1]
+    "#);
+    // The workspace is gone from jj, the worktree is still registered in Git.
+    let output = main_dir.run_jj(["workspace", "list"]);
+    insta::assert_snapshot!(output, @"
+    default (current): . rlvkpnrz 504e3d8c (empty) (no description set)
+    [EOF]
+    ");
+    assert_eq!(git_worktree_ids(&main_repo), ["secondary"]);
+}
+
 #[test]
 fn test_workspaces_remove_requires_writable_working_copy() {
     let test_env = TestEnvironment::default();
@@ -2775,6 +2826,473 @@ fn test_workspaces_add_forget_colocated() {
     assert_eq!(local_branches(&main_repo), [] as [String; 0]);
 }
 
+/// A `.git` file that is not a linked worktree of the repository, such as the
+/// default workspace's in a repository created with `--separate-git-dir`, is
+/// not ours to disconnect: forgetting the workspace leaves it in place and
+/// only warns.
+#[test]
+fn test_workspaces_forget_colocated_keeps_separate_git_dir_gitlink() {
+    let test_env = TestEnvironment::default();
+    test_env.add_config("git.colocate = true");
+    let output = std::process::Command::new("git")
+        .args(["init", "--quiet", "--separate-git-dir", "repo.git", "main"])
+        .current_dir(test_env.env_root())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let main_dir = test_env.work_dir("main");
+    main_dir.run_jj(["git", "init", "--colocate"]).success();
+    main_dir.write_file("file", "contents");
+    main_dir.run_jj(["commit", "-m", "initial"]).success();
+    main_dir
+        .run_jj(["workspace", "add", "-r", "@-", "../secondary"])
+        .success();
+    assert!(main_dir.root().join(".git").is_file());
+
+    let secondary_dir = test_env.work_dir("secondary");
+    let output = secondary_dir.run_jj(["workspace", "forget", "default"]);
+    insta::assert_snapshot!(output.normalize_backslash(), @r#"
+    ------- stderr -------
+    Warning: Failed to remove Git worktree for "$TEST_ENV/main".
+    Caused by: $TEST_ENV/main is not a linked worktree of this repository
+    [EOF]
+    "#);
+    assert!(main_dir.root().join(".git").is_file());
+    let main_repo = git::open(main_dir.root());
+    assert_eq!(git_worktree_ids(&main_repo), ["secondary"]);
+}
+
+/// Forgetting one workspace must not disconnect another whose directory is
+/// momentarily unreadable. `git worktree prune` would: it drops the metadata
+/// of every worktree it cannot stat, and that worktree then silently loses
+/// its colocation while jj keeps using it.
+#[cfg(unix)]
+#[test]
+fn test_workspaces_forget_colocated_leaves_unreadable_sibling_registered() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let test_env = TestEnvironment::default();
+    test_env.add_config("git.colocate = true");
+    test_env
+        .run_jj_in(".", ["git", "init", "--colocate", "main"])
+        .success();
+    let main_dir = test_env.work_dir("main");
+    main_dir.write_file("file", "contents");
+    main_dir.run_jj(["commit", "-m", "initial"]).success();
+
+    main_dir
+        .run_jj(["workspace", "add", "-r", "@-", "../secondary"])
+        .success();
+    std::fs::create_dir(test_env.env_root().join("blocked")).unwrap();
+    main_dir
+        .run_jj(["workspace", "add", "-r", "@-", "../blocked/sibling"])
+        .success();
+    let main_repo = git::open(test_env.env_root().join("main"));
+    assert_eq!(git_worktree_ids(&main_repo), ["secondary", "sibling"]);
+
+    // Git cannot stat `blocked/sibling` while `blocked` is unreadable, which
+    // is exactly when `git worktree prune` would discard it.
+    let blocked = test_env.env_root().join("blocked");
+    let readable = std::fs::metadata(&blocked).unwrap().permissions();
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let output = main_dir.run_jj(["workspace", "forget", "secondary"]);
+    std::fs::set_permissions(&blocked, readable).unwrap();
+    insta::assert_snapshot!(output.normalize_backslash(), @r#"
+    ------- stderr -------
+    Removed Git worktree for "$TEST_ENV/secondary".
+    [EOF]
+    "#);
+
+    assert_eq!(git_worktree_ids(&main_repo), ["sibling"]);
+    let sibling_repo = git::open(test_env.env_root().join("blocked/sibling"));
+    assert!(
+        sibling_repo.head_id().is_ok(),
+        "sibling worktree still resolves HEAD"
+    );
+}
+
+/// A worktree whose record under `.git/worktrees/` is already gone, as a
+/// repository-wide `git worktree prune` or `git gc` leaves it, has nothing
+/// registered in Git. `workspace forget` and `workspace remove` drop the
+/// dangling gitlink and succeed instead of claiming Git still has it.
+#[test]
+fn test_workspaces_forget_remove_colocated_with_pruned_worktree_metadata() {
+    let test_env = TestEnvironment::default();
+    test_env.add_config("git.colocate = true");
+    test_env
+        .run_jj_in(".", ["git", "init", "--colocate", "main"])
+        .success();
+    let main_dir = test_env.work_dir("main");
+    let main_repo = git::open(main_dir.root());
+    main_dir.write_file("file", "contents");
+    main_dir.run_jj(["commit", "-m", "initial"]).success();
+    for name in ["pruned", "stale"] {
+        main_dir
+            .run_jj(["workspace", "add", "-r", "@-", &format!("../{name}")])
+            .success();
+        std::fs::remove_dir_all(main_dir.root().join(".git/worktrees").join(name)).unwrap();
+    }
+    assert_eq!(git_worktree_ids(&main_repo), [] as [String; 0]);
+
+    let output = main_dir.run_jj(["workspace", "forget", "pruned"]);
+    insta::assert_snapshot!(output.normalize_backslash(), @r#"
+    ------- stderr -------
+    Removed Git worktree for "$TEST_ENV/pruned".
+    [EOF]
+    "#);
+    let pruned = test_env.env_root().join("pruned");
+    assert!(!pruned.join(".git").exists());
+    assert!(pruned.join("file").exists());
+
+    let output = main_dir.run_jj(["workspace", "remove", "stale"]);
+    insta::assert_snapshot!(output.normalize_backslash(), @r#"
+    ------- stderr -------
+    Removed Git worktree for "$TEST_ENV/stale".
+    Removed workspace directory "$TEST_ENV/stale".
+    [EOF]
+    "#);
+    assert!(!test_env.env_root().join("stale").exists());
+}
+
+/// A workspace whose `.git` names an unrelated repository's Git directory is
+/// not ours to disconnect: `workspace forget` leaves it alone with a warning
+/// and never hints at deleting another repository's gitlink.
+#[test]
+fn test_workspaces_forget_colocated_keeps_unrelated_gitlink() {
+    let test_env = TestEnvironment::default();
+    test_env.add_config("git.colocate = true");
+    test_env
+        .run_jj_in(".", ["git", "init", "--colocate", "main"])
+        .success();
+    let main_dir = test_env.work_dir("main");
+    main_dir.write_file("file", "contents");
+    main_dir.run_jj(["commit", "-m", "initial"]).success();
+    main_dir
+        .run_jj(["workspace", "add", "-r", "@-", "../secondary"])
+        .success();
+    let other_git_dir = git::init(test_env.env_root().join("other"))
+        .git_dir()
+        .to_owned();
+    let secondary = test_env.env_root().join("secondary");
+    let gitlink = format!("gitdir: {}\n", other_git_dir.display());
+    std::fs::write(secondary.join(".git"), &gitlink).unwrap();
+
+    let output = main_dir.run_jj(["workspace", "forget", "secondary"]);
+    insta::assert_snapshot!(output.normalize_backslash(), @r#"
+    ------- stderr -------
+    Warning: Failed to remove Git worktree for "$TEST_ENV/secondary".
+    Caused by: $TEST_ENV/secondary is not a linked worktree of this repository
+    [EOF]
+    "#);
+    assert_eq!(
+        std::fs::read_to_string(secondary.join(".git")).unwrap(),
+        gitlink
+    );
+}
+
+/// A `.git` that is a symlink to the gitlink file is followed, as Git follows
+/// it: `workspace forget` disconnects that worktree instead of reading the
+/// symlink as "no worktree".
+#[test]
+#[cfg(unix)]
+fn test_workspaces_forget_colocated_follows_symlinked_gitlink() {
+    let test_env = TestEnvironment::default();
+    test_env.add_config("git.colocate = true");
+    test_env
+        .run_jj_in(".", ["git", "init", "--colocate", "main"])
+        .success();
+    let main_dir = test_env.work_dir("main");
+    let main_repo = git::open(main_dir.root());
+    main_dir.write_file("file", "contents");
+    main_dir.run_jj(["commit", "-m", "initial"]).success();
+    main_dir
+        .run_jj(["workspace", "add", "-r", "@-", "../secondary"])
+        .success();
+    let secondary = test_env.env_root().join("secondary");
+    let gitlink = test_env.env_root().join("secondary.gitlink");
+    std::fs::rename(secondary.join(".git"), &gitlink).unwrap();
+    std::os::unix::fs::symlink(&gitlink, secondary.join(".git")).unwrap();
+    assert_eq!(git_worktree_ids(&main_repo), ["secondary"]);
+
+    let output = main_dir.run_jj(["workspace", "forget", "secondary"]);
+    insta::assert_snapshot!(output.normalize_backslash(), @r#"
+    ------- stderr -------
+    Removed Git worktree for "$TEST_ENV/secondary".
+    [EOF]
+    "#);
+    assert_eq!(git_worktree_ids(&main_repo), [] as [String; 0]);
+    assert!(secondary.join(".git").symlink_metadata().is_err());
+}
+
+/// A workspace whose `.git` was copied from another workspace's names that
+/// workspace's record under `.git/worktrees/`. `workspace forget` leaves it
+/// alone with a warning: removing the record it names would disconnect the
+/// other workspace.
+#[test]
+fn test_workspaces_forget_colocated_keeps_worktree_of_copied_gitlink() {
+    let test_env = TestEnvironment::default();
+    test_env.add_config("git.colocate = true");
+    test_env
+        .run_jj_in(".", ["git", "init", "--colocate", "main"])
+        .success();
+    let main_dir = test_env.work_dir("main");
+    let main_repo = git::open(main_dir.root());
+    main_dir.write_file("file", "contents");
+    main_dir.run_jj(["commit", "-m", "initial"]).success();
+    for name in ["copy", "sibling"] {
+        main_dir
+            .run_jj(["workspace", "add", "-r", "@-", &format!("../{name}")])
+            .success();
+    }
+    let copy = test_env.env_root().join("copy");
+    let sibling = test_env.env_root().join("sibling");
+    std::fs::copy(sibling.join(".git"), copy.join(".git")).unwrap();
+    assert_eq!(git_worktree_ids(&main_repo), ["copy", "sibling"]);
+
+    let output = main_dir.run_jj(["workspace", "forget", "copy"]);
+    insta::assert_snapshot!(output.normalize_backslash(), @r#"
+    ------- stderr -------
+    Warning: Failed to remove Git worktree for "$TEST_ENV/copy".
+    Caused by: $TEST_ENV/copy is not a linked worktree of this repository
+    [EOF]
+    "#);
+    assert_eq!(git_worktree_ids(&main_repo), ["copy", "sibling"]);
+    assert_eq!(
+        std::fs::read(copy.join(".git")).unwrap(),
+        std::fs::read(sibling.join(".git")).unwrap()
+    );
+    assert!(
+        git::open(&sibling).head_id().is_ok(),
+        "sibling worktree still resolves HEAD"
+    );
+}
+
+/// A `.git` that is a symlink to another workspace's gitlink names that
+/// workspace's record just as a copy does: `workspace forget` leaves both
+/// alone.
+#[test]
+#[cfg(unix)]
+fn test_workspaces_forget_colocated_keeps_worktree_of_symlinked_sibling_gitlink() {
+    let test_env = TestEnvironment::default();
+    test_env.add_config("git.colocate = true");
+    test_env
+        .run_jj_in(".", ["git", "init", "--colocate", "main"])
+        .success();
+    let main_dir = test_env.work_dir("main");
+    let main_repo = git::open(main_dir.root());
+    main_dir.write_file("file", "contents");
+    main_dir.run_jj(["commit", "-m", "initial"]).success();
+    for name in ["link", "sibling"] {
+        main_dir
+            .run_jj(["workspace", "add", "-r", "@-", &format!("../{name}")])
+            .success();
+    }
+    let link = test_env.env_root().join("link");
+    let sibling = test_env.env_root().join("sibling");
+    std::fs::remove_file(link.join(".git")).unwrap();
+    std::os::unix::fs::symlink(sibling.join(".git"), link.join(".git")).unwrap();
+
+    let output = main_dir.run_jj(["workspace", "forget", "link"]);
+    insta::assert_snapshot!(output.normalize_backslash(), @r#"
+    ------- stderr -------
+    Warning: Failed to remove Git worktree for "$TEST_ENV/link".
+    Caused by: $TEST_ENV/link is not a linked worktree of this repository
+    [EOF]
+    "#);
+    assert_eq!(git_worktree_ids(&main_repo), ["link", "sibling"]);
+    assert!(link.join(".git").symlink_metadata().unwrap().is_symlink());
+    assert!(sibling.join(".git").is_file());
+    assert!(
+        git::open(&sibling).head_id().is_ok(),
+        "sibling worktree still resolves HEAD"
+    );
+}
+
+/// A worktree whose record under `.git/worktrees/` is already gone has nothing
+/// registered in Git even when its dangling gitlink cannot be removed:
+/// `workspace forget` warns instead of failing with a hint that Git still has
+/// it registered.
+#[test]
+#[cfg(unix)]
+fn test_workspaces_forget_colocated_pruned_worktree_metadata_in_read_only_dir() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let test_env = TestEnvironment::default();
+    test_env.add_config("git.colocate = true");
+    test_env
+        .run_jj_in(".", ["git", "init", "--colocate", "main"])
+        .success();
+    let main_dir = test_env.work_dir("main");
+    let main_repo = git::open(main_dir.root());
+    main_dir.write_file("file", "contents");
+    main_dir.run_jj(["commit", "-m", "initial"]).success();
+    main_dir
+        .run_jj(["workspace", "add", "-r", "@-", "../pruned"])
+        .success();
+    std::fs::remove_dir_all(main_dir.root().join(".git/worktrees/pruned")).unwrap();
+    assert_eq!(git_worktree_ids(&main_repo), [] as [String; 0]);
+
+    let pruned = test_env.env_root().join("pruned");
+    let writable = std::fs::metadata(&pruned).unwrap().permissions();
+    std::fs::set_permissions(&pruned, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let output = main_dir.run_jj(["workspace", "forget", "pruned"]);
+    std::fs::set_permissions(&pruned, writable).unwrap();
+    insta::assert_snapshot!(output.normalize_backslash(), @r#"
+    ------- stderr -------
+    Warning: Failed to remove Git worktree for "$TEST_ENV/pruned".
+    Caused by:
+    1: Failed to remove .git gitlink file whose Git directory no longer exists
+    2: Cannot access $TEST_ENV/pruned/.git
+    3: Permission denied (os error 13)
+    [EOF]
+    "#);
+    let output = main_dir.run_jj(["workspace", "list"]);
+    insta::assert_snapshot!(output, @"
+    default (current): . rlvkpnrz 504e3d8c (empty) (no description set)
+    [EOF]
+    ");
+    assert!(pruned.join(".git").is_file());
+}
+
+/// When the Git worktree cannot be disconnected, `workspace forget` must fail
+/// (the workspace itself is still forgotten) instead of printing a warning and
+/// exiting 0 with the worktree left registered.
+#[test]
+#[cfg(unix)]
+fn test_workspaces_forget_colocated_fails_when_worktree_stays_linked() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let test_env = TestEnvironment::default();
+    test_env.add_config("git.colocate = true");
+    test_env
+        .run_jj_in(".", ["git", "init", "--colocate", "main"])
+        .success();
+    let main_dir = test_env.work_dir("main");
+    let main_repo = git::open(main_dir.root());
+    main_dir.write_file("file", "contents");
+    main_dir.run_jj(["commit", "-m", "initial"]).success();
+    main_dir
+        .run_jj(["workspace", "add", "-r", "@-", "../secondary"])
+        .success();
+    assert_eq!(git_worktree_ids(&main_repo), ["secondary"]);
+
+    // The gitlink cannot be removed: its directory is read-only.
+    let secondary = test_env.env_root().join("secondary");
+    let writable = std::fs::metadata(&secondary).unwrap().permissions();
+    std::fs::set_permissions(&secondary, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let output = main_dir.run_jj(["workspace", "forget", "secondary"]);
+    std::fs::set_permissions(&secondary, writable.clone()).unwrap();
+    insta::assert_snapshot!(output.normalize_backslash(), @r#"
+    ------- stderr -------
+    Error: Failed to remove Git worktree for "$TEST_ENV/secondary"
+    Caused by:
+    1: Failed to remove .git gitlink file
+    2: Cannot access $TEST_ENV/secondary/.git
+    3: Permission denied (os error 13)
+    Hint: Git still has this worktree registered. Delete "$TEST_ENV/secondary/.git" and run `git worktree prune` to disconnect it.
+    [EOF]
+    [exit status: 1]
+    "#);
+    // The workspace is gone from jj, the worktree is still registered in Git.
+    let output = main_dir.run_jj(["workspace", "list"]);
+    insta::assert_snapshot!(output, @"
+    default (current): . rlvkpnrz 504e3d8c (empty) (no description set)
+    [EOF]
+    ");
+    assert_eq!(git_worktree_ids(&main_repo), ["secondary"]);
+
+    // A worktree directory that cannot even be inspected is an error too, not
+    // a silent "nothing to do".
+    main_dir
+        .run_jj(["workspace", "add", "-r", "@-", "../tertiary"])
+        .success();
+    let tertiary = test_env.env_root().join("tertiary");
+    std::fs::set_permissions(&tertiary, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let output = main_dir.run_jj(["workspace", "forget", "tertiary"]);
+    std::fs::set_permissions(&tertiary, writable.clone()).unwrap();
+    insta::assert_snapshot!(output.normalize_backslash(), @r#"
+    ------- stderr -------
+    Error: Failed to remove Git worktree for "$TEST_ENV/tertiary"
+    Caused by:
+    1: Failed to read .git gitlink file
+    2: Cannot access $TEST_ENV/tertiary/.git
+    3: Permission denied (os error 13)
+    Hint: Git still has this worktree registered. Delete "$TEST_ENV/tertiary/.git" and run `git worktree prune` to disconnect it.
+    [EOF]
+    [exit status: 1]
+    "#);
+    assert_eq!(git_worktree_ids(&main_repo), ["secondary", "tertiary"]);
+
+    // The hinted recipe disconnects the leftover worktree and keeps the
+    // workspace's files, unlike `git worktree remove`.
+    std::fs::remove_file(secondary.join(".git")).unwrap();
+    std::fs::remove_file(tertiary.join(".git")).unwrap();
+    let output = std::process::Command::new("git")
+        .args(["worktree", "prune"])
+        .current_dir(main_dir.root())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(git_worktree_ids(&main_repo).is_empty());
+    assert!(secondary.join("file").exists());
+    assert!(tertiary.join("file").exists());
+
+    // Forgetting several workspaces reports every worktree that could not be
+    // disconnected, not just the first.
+    for name in ["fourth", "fifth"] {
+        main_dir
+            .run_jj(["workspace", "add", "-r", "@-", &format!("../{name}")])
+            .success();
+        let dir = test_env.env_root().join(name);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let output = main_dir.run_jj(["workspace", "forget", "fourth", "fifth"]);
+    for name in ["fourth", "fifth"] {
+        let dir = test_env.env_root().join(name);
+        std::fs::set_permissions(&dir, writable.clone()).unwrap();
+    }
+    insta::assert_snapshot!(output.normalize_backslash(), @r#"
+    ------- stderr -------
+    Warning: Failed to remove Git worktree for "$TEST_ENV/fifth"
+    Caused by:
+    1: Failed to remove .git gitlink file
+    2: Cannot access $TEST_ENV/fifth/.git
+    3: Permission denied (os error 13)
+    Error: Failed to remove Git worktree for "$TEST_ENV/fourth"
+    Caused by:
+    1: Failed to remove .git gitlink file
+    2: Cannot access $TEST_ENV/fourth/.git
+    3: Permission denied (os error 13)
+    Hint: Git still has this worktree registered. Delete "$TEST_ENV/fourth/.git" and run `git worktree prune` to disconnect it.
+    [EOF]
+    [exit status: 1]
+    "#);
+    assert_eq!(git_worktree_ids(&main_repo), ["fifth", "fourth"]);
+
+    // A workspace whose parent directory is unreadable cannot even have its
+    // path resolved; that must not read as "no worktree" either.
+    std::fs::create_dir(test_env.env_root().join("blocked")).unwrap();
+    main_dir
+        .run_jj(["workspace", "add", "-r", "@-", "../blocked/sixth"])
+        .success();
+    let blocked = test_env.env_root().join("blocked");
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let output = main_dir.run_jj(["workspace", "forget", "sixth"]);
+    std::fs::set_permissions(&blocked, writable).unwrap();
+    insta::assert_snapshot!(output.normalize_backslash(), @r#"
+    ------- stderr -------
+    Error: Failed to remove Git worktree for "$TEST_ENV/blocked/sixth"
+    Caused by:
+    1: Failed to read .git gitlink file
+    2: Cannot access $TEST_ENV/blocked/sixth/.git
+    3: Permission denied (os error 13)
+    Hint: Git still has this worktree registered. Delete "$TEST_ENV/blocked/sixth/.git" and run `git worktree prune` to disconnect it.
+    [EOF]
+    [exit status: 1]
+    "#);
+    assert_eq!(git_worktree_ids(&main_repo), ["fifth", "fourth", "sixth"]);
+}
+
 #[test]
 fn test_workspaces_add_colocated_at_revision() {
     let test_env = TestEnvironment::default();
@@ -2904,6 +3422,76 @@ fn test_workspaces_add_colocated_unborn_head() {
     let tertiary_repo = git::open(test_env.env_root().join("tertiary"));
     assert_eq!(git_head(&tertiary_repo), "refs/jj/root");
     assert!(!test_env.env_root().join("tertiary/file").exists());
+}
+
+/// A colocated workspace's Git worktree must be readable by every Git that can
+/// read the repository. Relative worktree paths make Git 2.48 and later set
+/// `extensions.relativeWorktrees` in the shared config, and older Git then
+/// refuses every command in the repository and all its worktrees. So jj leaves
+/// the choice to Git's own `worktree.useRelativePaths`, whose default is
+/// absolute paths.
+#[test]
+fn test_workspaces_add_colocated_absolute_worktree_paths() {
+    let test_env = TestEnvironment::default();
+    test_env.add_config("git.colocate = true");
+    test_env
+        .run_jj_in(".", ["git", "init", "--colocate", "main"])
+        .success();
+    let main_dir = test_env.work_dir("main");
+    main_dir.write_file("file", "contents");
+    main_dir.run_jj(["commit", "-m", "initial"]).success();
+
+    // A new directory: `git worktree add` makes the worktree in place.
+    main_dir
+        .run_jj(["workspace", "add", "-r", "@-", "../secondary"])
+        .success();
+    assert_absolute_worktree(test_env.env_root(), "secondary");
+
+    // A populated directory: the worktree is made in a temporary directory and
+    // its paths are fixed with `git worktree repair`.
+    main_dir
+        .run_jj([
+            "workspace",
+            "add",
+            "--no-colocate",
+            "-r",
+            "@-",
+            "../tertiary",
+        ])
+        .success();
+    test_env
+        .work_dir("tertiary")
+        .run_jj(["git", "colocation", "enable"])
+        .success();
+    assert_absolute_worktree(test_env.env_root(), "tertiary");
+}
+
+/// Asserts that the repository at `root/main` sets no
+/// `extensions.relativeWorktrees`, and that the worktree at `root/workspace`
+/// and its bookkeeping in that repository point at each other by absolute
+/// paths.
+fn assert_absolute_worktree(root: &std::path::Path, workspace: &str) {
+    let config = std::fs::read_to_string(root.join("main/.git/config")).unwrap();
+    assert!(
+        !config.to_lowercase().contains("relativeworktrees"),
+        "after adding {workspace}, the repository config sets \
+         extensions.relativeWorktrees:\n{config}"
+    );
+    let gitlink_path = root.join(workspace).join(".git");
+    let gitlink = std::fs::read_to_string(&gitlink_path).unwrap();
+    let admin_dir = std::path::PathBuf::from(gitlink.trim().strip_prefix("gitdir: ").unwrap());
+    assert!(
+        admin_dir.is_absolute(),
+        "{} names a relative gitdir: {gitlink}",
+        gitlink_path.display()
+    );
+    let back_link_path = admin_dir.join("gitdir");
+    let back_link = std::fs::read_to_string(&back_link_path).unwrap();
+    assert!(
+        std::path::Path::new(back_link.trim()).is_absolute(),
+        "{} names a relative path: {back_link}",
+        back_link_path.display()
+    );
 }
 
 /// Returns the repo's Git HEAD: the ref name if HEAD points at a ref, or the

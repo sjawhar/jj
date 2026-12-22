@@ -24,6 +24,7 @@ use std::io::ErrorKind;
 use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -87,6 +88,19 @@ pub struct SimpleOpStore {
     root_data: RootOperationData,
     root_operation_id: OperationId,
     root_view_id: ViewId,
+}
+
+/// What [`SimpleOpStore::trim_views()`] found and removed.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TrimViewsStats {
+    /// Operation files found.
+    pub operations: usize,
+    /// View files found.
+    pub views: usize,
+    /// Views removed, or that a dry run would remove.
+    pub removed_views: usize,
+    /// Size in bytes of the removed views.
+    pub removed_bytes: u64,
 }
 
 impl SimpleOpStore {
@@ -341,6 +355,148 @@ impl SimpleOpStore {
 
         Ok(())
     }
+
+    /// Removes the views of old operations, but keeps every operation.
+    ///
+    /// Keeps the views of the `keep_ops`, of the operations whose files are
+    /// newer than `keep_newer`, and of the parents of all these operations.
+    /// Removes the other view files that are not newer than `keep_newer`.
+    ///
+    /// An operation whose view is removed can still be walked as an ancestor,
+    /// but the repo cannot be loaded at it. Unlike abandoning operations, this
+    /// rewrites no operation, so other processes can commit operations at the
+    /// same time. The caller should hold the operation heads lock, so that no
+    /// operation is published during the trim, and should pass the current
+    /// operation heads in `keep_ops`. A transaction restores the views of its
+    /// own operation and of its base operation before it publishes (see
+    /// [`OpStore::restore_view()`]).
+    #[tracing::instrument(skip(self, keep_ops))]
+    pub fn trim_views(
+        &self,
+        keep_ops: &[OperationId],
+        keep_newer: SystemTime,
+        dry_run: bool,
+    ) -> OpStoreResult<TrimViewsStats> {
+        let mut stats = TrimViewsStats::default();
+        let to_other_err = |err: PathError| OpStoreError::Other(err.into());
+
+        // Keep the operations whose files are newer than `keep_newer`.
+        // Operations that are written later are newer too, and so are the
+        // views they write. Only the kept operations and their parents are
+        // read, so the trim reads the recent operations, not the whole
+        // history.
+        let mut kept_ops: Vec<OperationId> = keep_ops.to_vec();
+        let op_dir = self.operations_dir();
+        for entry in op_dir.read_dir().context(&op_dir).map_err(to_other_err)? {
+            let entry = entry.context(&op_dir).map_err(to_other_err)?;
+            let Some(id) = file_name_to_id(&entry, OperationId::try_from_hex) else {
+                continue;
+            };
+            stats.operations += 1;
+            let Some(mtime) = modified_time(&entry).map_err(to_other_err)? else {
+                continue;
+            };
+            if mtime > keep_newer {
+                kept_ops.push(id);
+            }
+        }
+
+        let read_op = |id: &OperationId| -> OpStoreResult<Option<Operation>> {
+            match self.read_operation(id) {
+                Ok(data) => Ok(Some(data)),
+                Err(OpStoreError::ObjectNotFound { .. }) => Ok(None),
+                Err(err) => Err(err),
+            }
+        };
+        let mut kept_views: HashSet<ViewId> = HashSet::new();
+        for id in &kept_ops {
+            let Some(data) = read_op(id)? else {
+                continue;
+            };
+            kept_views.insert(data.view_id.clone());
+            // Undoing or merging an operation reads its parent's view.
+            for parent_id in &data.parents {
+                if let Some(parent) = read_op(parent_id)? {
+                    kept_views.insert(parent.view_id);
+                }
+            }
+        }
+
+        let view_dir = self.views_dir();
+        let mut candidates = Vec::new();
+        for entry in view_dir
+            .read_dir()
+            .context(&view_dir)
+            .map_err(to_other_err)?
+        {
+            let entry = entry.context(&view_dir).map_err(to_other_err)?;
+            let Some(id) = file_name_to_id(&entry, ViewId::try_from_hex) else {
+                continue;
+            };
+            stats.views += 1;
+            if !kept_views.contains(&id) {
+                candidates.push(entry.path());
+            }
+        }
+
+        for path in candidates {
+            // Check the time just before removing: a process may have written
+            // the same view again since the directory was read. This check
+            // can miss a view written between it and the removal, or one
+            // whose file the store kept without renewing its time (on
+            // Windows); the transaction that wrote it restores it.
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => return Err(to_other_err(PathError { path, source: err })),
+            };
+            if let Some(len) =
+                remove_old_view_file(&path, &metadata, keep_newer, dry_run).map_err(to_other_err)?
+            {
+                stats.removed_views += 1;
+                stats.removed_bytes += len;
+            }
+        }
+        Ok(stats)
+    }
+
+    /// Returns whether the last view trim of this repo ended `interval` ago or
+    /// earlier, or no trim was recorded.
+    ///
+    /// Check again while holding the operation heads lock before trimming, as
+    /// another process may have trimmed in the meantime.
+    pub fn view_trim_due(&self, interval: Duration) -> OpStoreResult<bool> {
+        let path = self.views_trimmed_path();
+        match fs::metadata(&path) {
+            Ok(metadata) => {
+                let last = metadata.modified().expect("unsupported platform?");
+                Ok(!SystemTime::now()
+                    .duration_since(last)
+                    .is_ok_and(|elapsed| elapsed < interval))
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(true),
+            Err(err) => Err(OpStoreError::Other(PathError { path, source: err }.into())),
+        }
+    }
+
+    /// Records that a view trim of this repo ended now.
+    pub fn record_view_trim(&self) -> OpStoreResult<()> {
+        let path = self.views_trimmed_path();
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(SystemTime::now()).map(|()| file))
+            .context(&path)
+            .map_err(|err| OpStoreError::Other(err.into()))?;
+        drop(file);
+        Ok(())
+    }
+
+    fn views_trimmed_path(&self) -> PathBuf {
+        self.path.join("views-trimmed")
+    }
 }
 
 #[async_trait]
@@ -361,6 +517,23 @@ impl OpStore for SimpleOpStore {
         Self::write_view(self, view)
     }
 
+    async fn restore_view(&self, id: &ViewId, view: &View) -> OpStoreResult<()> {
+        if *id == self.root_view_id {
+            return Ok(());
+        }
+        let path = self.views_dir().join(id.hex());
+        match fs::symlink_metadata(&path) {
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let new_id = Self::write_view(self, view)?;
+                debug_assert_eq!(new_id, *id);
+                tracing::info!(?id, "restored a removed view");
+                Ok(())
+            }
+            Err(err) => Err(OpStoreError::Other(PathError { path, source: err }.into())),
+        }
+    }
+
     async fn read_operation(&self, id: &OperationId) -> OpStoreResult<Operation> {
         Self::read_operation(self, id)
     }
@@ -378,6 +551,52 @@ impl OpStore for SimpleOpStore {
 
     async fn gc(&self, head_ids: &[OperationId], keep_newer: SystemTime) -> OpStoreResult<()> {
         Self::gc(self, head_ids, keep_newer)
+    }
+}
+
+/// Removes the view file at `path`, unless `metadata`, read just before, shows
+/// it is newer than `keep_newer`. Returns its size if it was removed (or would
+/// be, in a dry run), and `None` if it is kept or another process removed it.
+fn remove_old_view_file(
+    path: &Path,
+    metadata: &fs::Metadata,
+    keep_newer: SystemTime,
+    dry_run: bool,
+) -> Result<Option<u64>, PathError> {
+    let mtime = metadata.modified().expect("unsupported platform?");
+    if mtime > keep_newer {
+        return Ok(None);
+    }
+    if !dry_run {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(PathError {
+                    path: path.to_owned(),
+                    source: err,
+                });
+            }
+        }
+    }
+    Ok(Some(metadata.len()))
+}
+
+/// Parses the name of a file in the operations or views directory as an id.
+fn file_name_to_id<T>(entry: &fs::DirEntry, parse: impl FnOnce(String) -> Option<T>) -> Option<T> {
+    parse(entry.file_name().into_string().ok()?)
+}
+
+/// Returns the modification time of a directory entry, or `None` if the file
+/// was removed since the directory was read.
+fn modified_time(entry: &fs::DirEntry) -> Result<Option<SystemTime>, PathError> {
+    match entry.metadata() {
+        Ok(metadata) => Ok(Some(metadata.modified().expect("unsupported platform?"))),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(PathError {
+            path: entry.path(),
+            source: err,
+        }),
     }
 }
 
@@ -999,6 +1218,7 @@ mod tests {
     use jj_core::hex_util;
     use maplit::btreemap;
     use maplit::hashset;
+    use pollster::FutureExt as _;
 
     use super::*;
     use crate::tests::TestResult;
@@ -1103,6 +1323,86 @@ mod tests {
                 ],
             }),
         }
+    }
+
+    #[test]
+    fn test_remove_old_view_file() -> TestResult {
+        let temp_dir = new_temp_dir();
+        let path = temp_dir.path().join("view");
+        let keep_newer = SystemTime::now() - Duration::from_secs(3600);
+        let write_old_file = || -> TestResult<fs::Metadata> {
+            fs::write(&path, b"view")?;
+            fs::File::options()
+                .write(true)
+                .open(&path)?
+                .set_modified(keep_newer - Duration::from_secs(3600))?;
+            Ok(fs::symlink_metadata(&path)?)
+        };
+
+        // An old file is removed. A dry run keeps it.
+        let metadata = write_old_file()?;
+        assert_eq!(
+            remove_old_view_file(&path, &metadata, keep_newer, true)?,
+            Some(4)
+        );
+        assert!(path.exists());
+        assert_eq!(
+            remove_old_view_file(&path, &metadata, keep_newer, false)?,
+            Some(4)
+        );
+        assert!(!path.exists());
+
+        // A file that another process removed after it was read is not an
+        // error, and is not counted.
+        let metadata = write_old_file()?;
+        fs::remove_file(&path)?;
+        assert_eq!(
+            remove_old_view_file(&path, &metadata, keep_newer, false)?,
+            None
+        );
+
+        // A new file is kept.
+        fs::write(&path, b"view")?;
+        let metadata = fs::symlink_metadata(&path)?;
+        assert_eq!(
+            remove_old_view_file(&path, &metadata, keep_newer, false)?,
+            None
+        );
+        assert!(path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn test_restore_view() -> TestResult {
+        let temp_dir = new_temp_dir();
+        let root_data = RootOperationData {
+            root_commit_id: CommitId::from_hex("000000"),
+        };
+        let store = SimpleOpStore::init(temp_dir.path(), root_data)?;
+        let view = create_view();
+        let view_id = store.write_view(&view)?;
+        let path = store.views_dir().join(view_id.hex());
+
+        // A removed view is written again.
+        fs::remove_file(&path)?;
+        OpStore::restore_view(&store, &view_id, &view).block_on()?;
+        assert_eq!(store.read_view(&view_id)?, view);
+
+        // A present view is left alone.
+        let old_time = SystemTime::now() - Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(old_time)?;
+        OpStore::restore_view(&store, &view_id, &view).block_on()?;
+        assert_eq!(fs::symlink_metadata(&path)?.modified()?, old_time);
+
+        // The root view has no file.
+        let view_count = || fs::read_dir(store.views_dir()).unwrap().count();
+        let root_view = View::make_root(CommitId::from_hex("000000"));
+        OpStore::restore_view(&store, &store.root_view_id, &root_view).block_on()?;
+        assert_eq!(view_count(), 1);
+        Ok(())
     }
 
     #[test]

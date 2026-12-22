@@ -24,6 +24,9 @@ disabled-branches = []
 [fileset-aliases]
 # no builtin aliases
 
+[gc]
+auto-trim-op-views-interval = "1h"
+
 [git]
 colocate = true
 object-hash = "sha1"

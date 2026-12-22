@@ -254,6 +254,48 @@ fn test_debug_reindex() {
 }
 
 #[test]
+fn test_debug_reindex_missing_view() {
+    let test_env = TestEnvironment::default();
+    test_env.run_jj_in(".", ["git", "init", "repo"]).success();
+    let work_dir = test_env.work_dir("repo");
+    work_dir.run_jj(["new"]).success();
+    let old_op_id = work_dir.current_operation_id();
+    work_dir.run_jj(["new"]).success();
+    work_dir.run_jj(["new"]).success();
+
+    // Delete the view of an old operation, which keeps the operation.
+    let output = work_dir
+        .run_jj(["debug", "object", "operation", &old_op_id])
+        .success();
+    let stdout = output.stdout.raw();
+    let after_view_id = &stdout[stdout.find("view_id").unwrap()..];
+    let view_id = after_view_id
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .find(|word| word.len() == 128)
+        .unwrap();
+    std::fs::remove_file(
+        work_dir
+            .root()
+            .join(".jj/repo/op_store/views")
+            .join(view_id),
+    )
+    .unwrap();
+
+    let output = work_dir.run_jj(["debug", "reindex"]).success();
+    let stderr = output.stderr.raw();
+    assert!(
+        stderr.contains(&format!(
+            "Warning: The views of 1 operations are missing, such as the view of operation {}.",
+            &old_op_id[..12]
+        )),
+        "{output}"
+    );
+    // The root, the initial working-copy commit and three new commits.
+    assert!(stderr.contains("Finished indexing 5 commits."), "{output}");
+    work_dir.run_jj(["log"]).success();
+}
+
+#[test]
 fn test_debug_stacked_table() {
     let test_env = TestEnvironment::default();
     test_env.run_jj_in(".", ["git", "init", "repo"]).success();
