@@ -86,6 +86,7 @@ use jj_lib::git::load_default_fetch_bookmarks;
 use jj_lib::repo::MutableRepo;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
+use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::signing_factory::signer_from_settings;
 use jj_lib::store_factories::StoreInitializers;
 use jj_lib::workspace::Workspace;
@@ -239,7 +240,15 @@ fn reset_head_from(
 ) -> Result<(), GitResetHeadError> {
     let workspace_name = workspace.workspace_name();
     let workspace_root = workspace.workspace_root();
-    git::reset_head(mut_repo, workspace_name, workspace_root, diff_wc_commit).block_on()
+    let sparse_patterns = workspace.working_copy().sparse_patterns().unwrap();
+    git::reset_head(
+        mut_repo,
+        workspace_name,
+        workspace_root,
+        diff_wc_commit,
+        sparse_patterns,
+    )
+    .block_on()
 }
 
 /// Fetches and imports all refs with the default configuration.
@@ -2885,8 +2894,9 @@ fn test_export_refs_worktree_head_changed() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn test_export_refs_worktree_no_detach() -> TestResult {
+#[test_case(false; "available object")]
+#[test_case(true; "missing object")]
+fn test_export_refs_worktree_no_detach(missing_object: bool) -> TestResult {
     let test_workspace = TestWorkspace::init_colocated_git();
     let repo = &test_workspace.repo;
     let git_repo = get_git_repo(repo);
@@ -2920,6 +2930,14 @@ fn test_export_refs_worktree_no_detach() -> TestResult {
         "other-branch".as_ref(),
         RefTarget::normal(new_commit.id().clone()),
     );
+    if missing_object {
+        // A change to another branch does not require peeling this HEAD's
+        // target. Leave the symbolic HEAD and the ref itself in place.
+        std::fs::write(
+            git_repo.common_dir().join("refs/heads/wt-branch"),
+            format!("{}\n", "1".repeat(commit1.as_bytes().len() * 2)),
+        )?;
+    }
     let stats = git::export_refs(mut_repo)?;
     assert!(stats.failed_bookmarks.is_empty());
     assert!(stats.failed_tags.is_empty());
@@ -3878,6 +3896,145 @@ fn test_reset_head_detached_out_of_sync() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn test_reset_head_does_not_move_head_when_index_reset_fails() -> TestResult {
+    let test_workspace = TestWorkspace::init_colocated_git();
+    let repo = &test_workspace.repo;
+    let git_repo = get_git_repo(repo);
+    let workspace_root = test_workspace.workspace.workspace_root().to_owned();
+
+    let mut tx = repo.start_transaction();
+    let commit1 = write_random_commit(tx.repo_mut());
+    let commit2 = write_random_commit_with_parents(tx.repo_mut(), &[&commit1]);
+    let commit3 = write_random_commit_with_parents(tx.repo_mut(), &[&commit2]);
+
+    // unborn -> commit1 (= commit2's parent)
+    reset_head(tx.repo_mut(), &test_workspace.workspace, &commit2)?;
+    assert_eq!(
+        tx.repo().git_head(WorkspaceName::DEFAULT),
+        &RefTarget::normal(commit1.id().clone())
+    );
+    assert_eq!(git_repo.head_id()?, git_id(&commit1));
+
+    // Another process holds the index lock, so writing the index fails. The
+    // caller's transaction is discarded on error, taking the view update with
+    // it, so HEAD must not have been written either: a moved HEAD with an
+    // unmoved view makes the next command import the new HEAD and replace the
+    // working-copy commit with a fresh one.
+    let index_lock = git_repo.path().join("index.lock");
+    std::fs::write(&index_lock, b"").unwrap();
+
+    assert_matches!(
+        reset_head(tx.repo_mut(), &test_workspace.workspace, &commit3),
+        Err(GitResetHeadError::Git(_))
+    );
+    assert_eq!(
+        tx.repo().git_head(WorkspaceName::DEFAULT),
+        &RefTarget::normal(commit1.id().clone()),
+        "view shouldn't be updated when the index reset fails"
+    );
+    assert_eq!(
+        gix::open(&workspace_root).unwrap().head_id()?,
+        git_id(&commit1),
+        "on-disk HEAD shouldn't move when the index reset fails"
+    );
+
+    // Once the lock is gone the move goes through as usual.
+    std::fs::remove_file(&index_lock).unwrap();
+    reset_head(tx.repo_mut(), &test_workspace.workspace, &commit3)?;
+    assert_eq!(
+        tx.repo().git_head(WorkspaceName::DEFAULT),
+        &RefTarget::normal(commit2.id().clone())
+    );
+    assert_eq!(
+        gix::open(&workspace_root).unwrap().head_id()?,
+        git_id(&commit2)
+    );
+    Ok(())
+}
+
+#[test]
+fn test_reset_head_leaves_git_state_alone_when_head_moved_externally() -> TestResult {
+    let test_workspace = TestWorkspace::init_colocated_git();
+    let repo = &test_workspace.repo;
+    let git_repo = get_git_repo(repo);
+    let workspace_root = test_workspace.workspace.workspace_root().to_owned();
+
+    let mut tx = repo.start_transaction();
+    let commit1 = write_random_commit(tx.repo_mut());
+    let commit2 = write_random_commit_with_parents(tx.repo_mut(), &[&commit1]);
+    let commit3 = write_random_commit_with_parents(tx.repo_mut(), &[&commit1]);
+    let commit4 = write_random_commit_with_parents(tx.repo_mut(), &[&commit3]);
+    let commit5 = write_random_commit(tx.repo_mut());
+
+    reset_head(tx.repo_mut(), &test_workspace.workspace, &commit2)?;
+
+    // A `git rebase` detaches HEAD at commit5 and stops on a conflict, leaving
+    // its state in `.git/rebase-merge`.
+    testutils::git::set_head_to_id(&git_repo, git_id(&commit5));
+    let rebase_state = git_repo.path().join("rebase-merge");
+    fs::create_dir(&rebase_state)?;
+    let index_before = get_index_state(&workspace_root);
+
+    assert_matches!(
+        reset_head(tx.repo_mut(), &test_workspace.workspace, &commit4),
+        Err(GitResetHeadError::UpdateHeadRef(_))
+    );
+    assert_eq!(
+        gix::open(&workspace_root).unwrap().head_id()?,
+        git_id(&commit5)
+    );
+    assert!(rebase_state.exists(), "rebase state shouldn't be removed");
+    assert_eq!(
+        get_index_state(&workspace_root),
+        index_before,
+        "index shouldn't be rewritten"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_reset_head_refuses_invalid_ref_lock_timeout() -> TestResult {
+    let test_workspace = TestWorkspace::init_colocated_git();
+    let repo = &test_workspace.repo;
+    let git_repo = get_git_repo(repo);
+    let workspace_root = test_workspace.workspace.workspace_root().to_owned();
+
+    let mut tx = repo.start_transaction();
+    let commit1 = write_random_commit(tx.repo_mut());
+    let commit2 = write_random_commit_with_parents(tx.repo_mut(), &[&commit1]);
+    let commit3 = write_random_commit_with_parents(tx.repo_mut(), &[&commit2]);
+
+    reset_head(tx.repo_mut(), &test_workspace.workspace, &commit2)?;
+    tx.commit("test").block_on()?;
+
+    // The repository is opened with strict config, so an invalid lock timeout
+    // is an error here as it is for other ref updates, not a silent default.
+    let config_path = git_repo.path().join("config");
+    let mut config = fs::read_to_string(&config_path)?;
+    config.push_str("[core]\n\tfilesRefLockTimeout = bogus\n");
+    fs::write(&config_path, config)?;
+    // Reload to pick up the config change.
+    let repo = &test_workspace
+        .env
+        .load_repo_at_head(&testutils::user_settings(), test_workspace.repo_path());
+
+    let mut tx = repo.start_transaction();
+    assert_matches!(
+        reset_head(tx.repo_mut(), &test_workspace.workspace, &commit3),
+        Err(GitResetHeadError::UpdateHeadRef(_))
+    );
+    assert_eq!(
+        tx.repo().git_head(WorkspaceName::DEFAULT),
+        &RefTarget::normal(commit1.id().clone())
+    );
+    assert_eq!(
+        gix::open(&workspace_root).unwrap().head_id()?,
+        git_id(&commit1)
+    );
+    Ok(())
+}
+
 fn get_index_state(workspace_root: &Path) -> String {
     let git_repo = gix::open(workspace_root).unwrap();
     let index = git_repo.index().unwrap();
@@ -4089,6 +4246,99 @@ fn test_reset_head_with_index_no_conflict() -> TestResult {
     Unconflicted some/dir/executable-file Mode(FILE | FILE_EXECUTABLE)
     Unconflicted some/dir/normal-file Mode(FILE)
     Unconflicted some/dir/symlink Mode(SYMLINK)
+    ");
+    Ok(())
+}
+
+/// Each index entry's path, prefixed `S ` when it is marked skip-worktree.
+fn get_index_skip_worktree(workspace_root: &Path) -> String {
+    let git_repo = gix::open(workspace_root).unwrap();
+    let index = git_repo.index().unwrap();
+    index
+        .entries()
+        .iter()
+        .map(|entry| {
+            let skip = entry
+                .flags
+                .contains(gix::index::entry::Flags::SKIP_WORKTREE);
+            format!(
+                "{} {}\n",
+                if skip { "S" } else { "-" },
+                entry.path_in(index.path_backing())
+            )
+        })
+        .join("")
+}
+
+#[test]
+fn test_reset_head_marks_paths_outside_sparse_patterns_skip_worktree() -> TestResult {
+    let test_workspace = TestWorkspace::init_colocated_git();
+    let repo = &test_workspace.repo;
+    let workspace_root = test_workspace.workspace.workspace_root();
+
+    let mut tx = repo.start_transaction();
+    let mut_repo = tx.repo_mut();
+    let tree = testutils::create_tree(
+        repo,
+        &[
+            (repo_path("kept/file"), "kept\n"),
+            (repo_path("left-out/file"), "left out\n"),
+            (repo_path("top"), "top\n"),
+        ],
+    );
+    let parent_commit = mut_repo
+        .new_commit(vec![repo.store().root_commit_id().clone()], tree.clone())
+        .write_unwrap();
+    let wc_commit = mut_repo
+        .new_commit(vec![parent_commit.id().clone()], tree)
+        .write_unwrap();
+
+    let patterns = [repo_path("kept").to_owned(), repo_path("top").to_owned()];
+    git::reset_head(
+        mut_repo,
+        test_workspace.workspace.workspace_name(),
+        workspace_root,
+        (None, &wc_commit),
+        &patterns,
+    )
+    .block_on()?;
+    insta::assert_snapshot!(get_index_skip_worktree(workspace_root), @"
+    - kept/file
+    S left-out/file
+    - top
+    ");
+
+    // Patterns that change after the reset update the marks in place.
+    git::update_index_sparse_patterns(repo.store(), workspace_root, &[RepoPathBuf::root()])?;
+    insta::assert_snapshot!(get_index_skip_worktree(workspace_root), @"
+    - kept/file
+    - left-out/file
+    - top
+    ");
+    git::update_index_sparse_patterns(
+        repo.store(),
+        workspace_root,
+        &[repo_path("kept").to_owned()],
+    )?;
+    insta::assert_snapshot!(get_index_skip_worktree(workspace_root), @"
+    - kept/file
+    S left-out/file
+    S top
+    ");
+
+    // With every path in the patterns, nothing is marked.
+    git::reset_head(
+        mut_repo,
+        test_workspace.workspace.workspace_name(),
+        workspace_root,
+        (None, &wc_commit),
+        &[RepoPathBuf::root()],
+    )
+    .block_on()?;
+    insta::assert_snapshot!(get_index_skip_worktree(workspace_root), @"
+    - kept/file
+    - left-out/file
+    - top
     ");
     Ok(())
 }

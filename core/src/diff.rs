@@ -651,7 +651,7 @@ impl<'input> ContentDiff<'input> {
         )
     }
 
-    fn with_inputs_and_token_ranges(
+    pub(crate) fn with_inputs_and_token_ranges(
         base_input: &'input BStr,
         other_inputs: SmallVec<[&'input BStr; 1]>,
         base_token_ranges: &[Range<usize>],

@@ -25,7 +25,9 @@ jj-local-util = { workspace = true }
 prost = { workspace = true }
 rand = { workspace = true }
 rand_chacha = { workspace = true }
+regex = { workspace = true }
 serde = { workspace = true }
+shlex = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 toml_edit = { workspace = true }
@@ -34,6 +36,7 @@ toml_edit = { workspace = true }
 eyre = { workspace = true }
 indoc = { workspace = true }
 insta = { workspace = true }
+maplit = { workspace = true }
 pretty_assertions = { workspace = true }
 test-case = { workspace = true }
 
