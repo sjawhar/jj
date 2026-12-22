@@ -51,6 +51,7 @@ use jj_core::ref_name::WorkspaceNameBuf;
 use jj_core::repo_path::RepoPath;
 use jj_core::revset_backend::Revset;
 use jj_core::revset_backend::RevsetEvaluationError;
+use jj_core::revset_backend::RevsetFilterExtension;
 use jj_core::revset_backend::RevsetFilterPredicate;
 use jj_core::signing::Signer;
 use jj_core::time_util;
@@ -86,6 +87,8 @@ use testutils::assert_rebased_onto;
 use testutils::create_random_commit;
 use testutils::create_tree;
 use testutils::create_tree_with;
+use testutils::prefetch_recording::Prefetch;
+use testutils::prefetch_recording::PrefetchRecordingRepo;
 use testutils::rebase_descendants_with_options_return_map;
 use testutils::repo_path;
 use testutils::write_random_commit;
@@ -147,6 +150,130 @@ fn build_changed_path_index(repo: &ReadonlyRepo) -> Arc<ReadonlyRepo> {
         .block_on()
         .unwrap();
     repo.reload_at(repo.operation()).block_on().unwrap()
+}
+
+#[test]
+fn test_rebase_without_roots_does_not_read_immutable_heads() -> TestResult {
+    #[derive(Debug, Default)]
+    struct CountEvaluations(AtomicUsize);
+
+    impl RevsetFilterExtension for CountEvaluations {
+        fn matches_commit(&self, _commit: &Commit) -> bool {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
+    let test_repo = TestRepo::init();
+    let mut tx = test_repo.repo.start_transaction();
+    let parent = write_random_commit(tx.repo_mut());
+    let child = write_random_commit_with_parents(tx.repo_mut(), &[&parent]);
+    let counter = Arc::new(CountEvaluations::default());
+    let immutable =
+        RevsetExpression::filter(RevsetFilterPredicate::Extension(counter.clone())).ancestors();
+
+    let descendants = tx
+        .repo()
+        .find_descendants_for_rebase(Vec::new(), &immutable)
+        .block_on()?;
+    assert!(descendants.is_empty());
+    assert_eq!(
+        counter.0.load(Ordering::Relaxed),
+        0,
+        "immutable heads were evaluated without rebase roots"
+    );
+
+    let descendants = tx
+        .repo()
+        .find_descendants_for_rebase(vec![parent.id().clone()], &immutable)
+        .block_on()?;
+    assert!(descendants.iter().any(|commit| commit.id() == child.id()));
+    assert!(counter.0.load(Ordering::Relaxed) > 0);
+    Ok(())
+}
+
+#[test]
+fn test_contains_descendant_of_only_filters_descendants() -> TestResult {
+    #[derive(Debug)]
+    struct RecordFilter {
+        unrelated: CommitId,
+        matched: CommitId,
+        unrelated_reads: AtomicUsize,
+    }
+
+    impl RevsetFilterExtension for RecordFilter {
+        fn matches_commit(&self, commit: &Commit) -> bool {
+            if commit.id() == &self.unrelated {
+                self.unrelated_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            commit.id() == &self.matched
+        }
+    }
+
+    let test_repo = TestRepo::init();
+    let mut tx = test_repo.repo.start_transaction();
+    let target = write_random_commit(tx.repo_mut());
+    let descendant = write_random_commit_with_parents(tx.repo_mut(), &[&target]);
+    let unrelated = write_random_commit(tx.repo_mut());
+    let filter = Arc::new(RecordFilter {
+        unrelated: unrelated.id().clone(),
+        matched: descendant.id().clone(),
+        unrelated_reads: AtomicUsize::new(0),
+    });
+    let heads = RevsetExpression::filter(RevsetFilterPredicate::Extension(filter.clone()));
+    assert!(
+        !heads
+            .ancestors()
+            .intersection(&RevsetExpression::commit(target.id().clone()))
+            .evaluate(tx.repo())?
+            .is_empty()
+            .block_on()?
+    );
+    assert!(filter.unrelated_reads.swap(0, Ordering::Relaxed) > 0);
+    assert!(
+        heads
+            .contains_descendant_of(tx.repo(), target.id())
+            .block_on()?
+    );
+    assert_eq!(filter.unrelated_reads.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[test]
+fn test_contains_descendant_of_includes_hidden_heads() -> TestResult {
+    let test_repo = TestRepo::init();
+    let mut tx = test_repo.repo.start_transaction();
+    let target = write_random_commit(tx.repo_mut());
+    let descendant = write_random_commit_with_parents(tx.repo_mut(), &[&target]);
+    tx.repo_mut().remove_head(descendant.id());
+    assert!(!tx.repo().view().heads().contains(descendant.id()));
+
+    let heads = RevsetExpression::commit(descendant.id().clone());
+    assert!(
+        heads
+            .contains_descendant_of(tx.repo(), target.id())
+            .block_on()?
+    );
+    assert!(
+        heads
+            .contains_descendant_of(tx.repo(), descendant.id())
+            .block_on()?
+    );
+    let unrelated = write_random_commit(tx.repo_mut());
+    assert!(
+        !heads
+            .contains_descendant_of(tx.repo(), unrelated.id())
+            .block_on()?
+    );
+    // This predicate would match the hidden commit if the search candidates
+    // incorrectly made that commit visible to the heads expression.
+    let visible_children = RevsetExpression::filter(RevsetFilterPredicate::ParentCount(1..2));
+    assert!(
+        !visible_children
+            .contains_descendant_of(tx.repo(), descendant.id())
+            .block_on()?
+    );
+    Ok(())
 }
 
 #[test]
@@ -675,6 +802,126 @@ fn test_resolve_symbols_concurrently_populates_id_prefix_index_once() -> TestRes
 }
 
 #[test]
+fn test_resolve_prefetches_prefixes_in_one_call() -> TestResult {
+    let test_repo = TestRepo::init();
+    let repo = &test_repo.repo;
+
+    let mut tx = repo.start_transaction();
+    let commit1 = write_random_commit(tx.repo_mut());
+    let commit2 = write_random_commit(tx.repo_mut());
+    let commit3 = write_random_commit(tx.repo_mut());
+    let commit4 = write_random_commit(tx.repo_mut());
+    let repo = tx.commit("test").block_on()?;
+    let recording_repo = PrefetchRecordingRepo::new(repo.as_ref());
+
+    let commit_prefix = |commit: &Commit| commit.id().hex()[..12].to_owned();
+    let change_prefix = |commit: &Commit| commit.change_id().reverse_hex()[..12].to_owned();
+    let sorted_ids = |commits: &[&Commit]| {
+        commits
+            .iter()
+            .map(|c| c.id().clone())
+            .sorted()
+            .collect_vec()
+    };
+    let resolve = |aliases_map: &RevsetAliasesMap, revset_str: &str| -> TestResult<Vec<CommitId>> {
+        let ids = try_resolve_commit_ids_with_aliases(&recording_repo, aliases_map, revset_str)?;
+        Ok(ids.into_iter().sorted().collect())
+    };
+
+    // Symbols and commit_id()/change_id() arguments, each prefix once.
+    let revset_str = format!(
+        "{c1} | {ch2} | commit_id({c3}) | change_id({ch4}) | commit_id({c1})",
+        c1 = commit_prefix(&commit1),
+        ch2 = change_prefix(&commit2),
+        c3 = commit_prefix(&commit3),
+        ch4 = change_prefix(&commit4),
+    );
+    assert_eq!(
+        resolve(&RevsetAliasesMap::new(), &revset_str)?,
+        sorted_ids(&[&commit1, &commit2, &commit3, &commit4])
+    );
+    assert_eq!(
+        recording_repo.take_prefetches(),
+        vec![Prefetch {
+            commit_prefixes: [commit_prefix(&commit1), commit_prefix(&commit3)]
+                .into_iter()
+                .sorted()
+                .collect(),
+            change_prefixes: [change_prefix(&commit2), change_prefix(&commit4)]
+                .into_iter()
+                .sorted()
+                .collect(),
+        }]
+    );
+
+    // An alias's prefixes are passed after the alias is expanded.
+    let mut aliases_map = RevsetAliasesMap::new();
+    aliases_map.insert(
+        "several",
+        format!("{} | {}", commit_prefix(&commit2), change_prefix(&commit3)),
+        None,
+    )?;
+    let revset_str = format!("several | {}", change_prefix(&commit4));
+    assert_eq!(
+        resolve(&aliases_map, &revset_str)?,
+        sorted_ids(&[&commit2, &commit3, &commit4])
+    );
+    assert_eq!(
+        recording_repo.take_prefetches(),
+        vec![Prefetch {
+            commit_prefixes: vec![commit_prefix(&commit2)],
+            change_prefixes: [change_prefix(&commit3), change_prefix(&commit4)]
+                .into_iter()
+                .sorted()
+                .collect(),
+        }]
+    );
+
+    // Prefixes inside at_operation() are resolved in, and passed to, the
+    // index of that operation's repo.
+    let revset_str = format!(
+        "{} | at_operation(@, {})",
+        commit_prefix(&commit1),
+        commit_prefix(&commit2)
+    );
+    assert_eq!(
+        resolve(&RevsetAliasesMap::new(), &revset_str)?,
+        sorted_ids(&[&commit1, &commit2])
+    );
+    assert_eq!(
+        recording_repo.take_prefetches(),
+        vec![Prefetch {
+            commit_prefixes: vec![commit_prefix(&commit1)],
+            change_prefixes: vec![],
+        }]
+    );
+
+    // An expression that names no prefix makes no call.
+    resolve(&RevsetAliasesMap::new(), "root() | visible_heads()")?;
+    assert_eq!(recording_repo.take_prefetches(), vec![]);
+    Ok(())
+}
+
+#[test]
+fn test_resolve_fails_when_prefetch_fails() -> TestResult {
+    let test_repo = TestRepo::init();
+    let repo = &test_repo.repo;
+
+    let mut tx = repo.start_transaction();
+    let commit1 = write_random_commit(tx.repo_mut());
+    let repo = tx.commit("test").block_on()?;
+    let failing_repo = PrefetchRecordingRepo::failing(repo.as_ref(), "index unavailable");
+
+    // present() doesn't suppress an index error.
+    let revset_str = format!("present({})", commit1.id().hex());
+    assert_matches!(
+        try_resolve_expression(&failing_repo, &revset_str),
+        Err(RevsetResolutionError::Other(err)) if err.to_string() == "index unavailable"
+    );
+    Ok(())
+}
+
+#[test]
 fn test_resolve_working_copy() -> TestResult {
     let test_repo = TestRepo::init();
     let repo = &test_repo.repo;
@@ -1170,9 +1417,17 @@ fn try_resolve_expression<'a>(
     repo: &'a dyn Repo,
     revset_str: &str,
 ) -> Result<ResolvedRevset<'a>, RevsetResolutionError> {
+    try_resolve_expression_with_aliases(repo, &RevsetAliasesMap::default(), revset_str)
+}
+
+fn try_resolve_expression_with_aliases<'a>(
+    repo: &'a dyn Repo,
+    aliases_map: &RevsetAliasesMap,
+    revset_str: &str,
+) -> Result<ResolvedRevset<'a>, RevsetResolutionError> {
     let settings = testutils::user_settings();
     let context = RevsetParseContext {
-        aliases_map: &RevsetAliasesMap::default(),
+        aliases_map,
         local_variables: HashMap::new(),
         user_email: settings.user_email(),
         current_time: jiff::Timestamp::UNIX_EPOCH.to_zoned_datetime(tz::TimeZone::UTC),
@@ -1192,13 +1447,23 @@ fn try_resolve_commit_ids(
     repo: &dyn Repo,
     revset_str: &str,
 ) -> Result<Vec<CommitId>, RevsetResolutionError> {
-    Ok(try_resolve_expression(repo, revset_str)?
-        .evaluate()
-        .unwrap()
-        .stream()
-        .map(Result::unwrap)
-        .collect()
-        .block_on())
+    try_resolve_commit_ids_with_aliases(repo, &RevsetAliasesMap::default(), revset_str)
+}
+
+fn try_resolve_commit_ids_with_aliases(
+    repo: &dyn Repo,
+    aliases_map: &RevsetAliasesMap,
+    revset_str: &str,
+) -> Result<Vec<CommitId>, RevsetResolutionError> {
+    Ok(
+        try_resolve_expression_with_aliases(repo, aliases_map, revset_str)?
+            .evaluate()
+            .unwrap()
+            .stream()
+            .map(Result::unwrap)
+            .collect()
+            .block_on(),
+    )
 }
 
 fn try_evaluate_expression(
