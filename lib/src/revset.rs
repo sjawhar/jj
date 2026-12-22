@@ -31,6 +31,7 @@ use jiff::ZonedDateTime;
 use jj_core::backend::BackendError;
 use jj_core::backend::CommitId;
 use jj_core::fileset_backend::FilesetExpression;
+use jj_core::index::IndexError;
 use jj_core::index::MutableIndex;
 use jj_core::index::ResolvedChangeTargets;
 use jj_core::object_id::HexPrefix;
@@ -156,6 +157,8 @@ pub enum RevsetCommitRef {
     Symbol(String),
     /// Remote bookmark or tag symbol (`name@remote`).
     RemoteSymbol(RemoteRefSymbolBuf),
+    /// Remote bookmark symbol, as in `remote_bookmark(name@remote)`.
+    RemoteBookmark(RemoteRefSymbolBuf),
     /// Change ID prefix, as in `change_id(prefix)`.
     ChangeId(HexPrefix),
     /// Commit ID prefix, as in `commit_id(prefix)`.
@@ -726,7 +729,7 @@ impl UserRevsetExpression {
     ) -> Result<ResolvedRevset<'a>, RevsetResolutionError> {
         let symbols = ReferencedSymbols::collect(self)
             .resolve(repo, symbol_resolver)
-            .await;
+            .await?;
         let mut resolver = ExpressionSymbolResolver::new(repo, symbols);
         let expression = resolver.fold_expression(self)?;
         Ok(ResolvedRevset {
@@ -821,6 +824,31 @@ impl ResolvedRevsetExpression {
     ) -> Result<Box<dyn Revset>, RevsetEvaluationError> {
         let expr = optimize(self).to_backend_expression(repo);
         repo.index().evaluate_revset(&expr, repo.store())
+    }
+
+    /// Tests whether the set contains `commit` or one of its descendants.
+    ///
+    /// The candidate range includes hidden commits, so restricting the
+    /// expensive predicates to this range does not change the answer.
+    pub async fn contains_descendant_of(
+        self: &Arc<Self>,
+        repo: &dyn Repo,
+        commit: &CommitId,
+    ) -> Result<bool, RevsetEvaluationError> {
+        let candidate = Self::commit(commit.clone());
+        // Search candidates are not references from the heads expression.
+        // Keep them from making hidden commits visible inside its filters.
+        let scoped = self.within_visibility(repo);
+        let expression = match repo.index().all_heads_for_gc() {
+            Ok(heads) => candidate
+                .dag_range_to(&Self::commits(heads.collect()))
+                .intersection(&Arc::new(Self::AsFilter(scoped))),
+            Err(IndexError::AllHeadsForGcUnsupported) => {
+                scoped.ancestors().intersection(&candidate)
+            }
+            Err(err) => return Err(RevsetEvaluationError::Other(Box::new(err))),
+        };
+        Ok(!expression.evaluate(repo)?.is_empty().await?)
     }
 
     /// Evaluates this expression without optimizing it.
@@ -1315,6 +1343,7 @@ pub fn expect_string_expression(
                 Ok(StringExpression::pattern(pattern))
             }
             ExpressionKind::RemoteSymbol(_)
+            | ExpressionKind::RemoteBookmark(_)
             | ExpressionKind::AtWorkspace(_)
             | ExpressionKind::AtCurrentWorkspace
             | ExpressionKind::DagRangeAll
@@ -1431,6 +1460,9 @@ pub fn lower_expression(
             node.span,
         )),
         ExpressionKind::RemoteSymbol(symbol) => Ok(RevsetExpression::remote_symbol(symbol.clone())),
+        ExpressionKind::RemoteBookmark(symbol) => Ok(Arc::new(RevsetExpression::CommitRef(
+            RevsetCommitRef::RemoteBookmark(symbol.clone()),
+        ))),
         ExpressionKind::AtWorkspace(name) => Ok(RevsetExpression::working_copy(name.into())),
         ExpressionKind::AtCurrentWorkspace => {
             let ctx = context.workspace.as_ref().ok_or_else(|| {
@@ -2692,11 +2724,16 @@ fn resolve_remote_symbol(
     if let Some(id) = to_resolved_ref("remote_tag", symbol, &remote_ref.target)? {
         return Ok(id);
     }
+    try_resolve_remote_bookmark(repo, symbol)?
+        .ok_or_else(|| make_no_such_symbol_error(repo, symbol.to_string()))
+}
+
+fn try_resolve_remote_bookmark(
+    repo: &dyn Repo,
+    symbol: RemoteRefSymbol<'_>,
+) -> Result<Option<CommitId>, RevsetResolutionError> {
     let remote_ref = repo.view().get_remote_bookmark(symbol);
-    if let Some(id) = to_resolved_ref("remote_bookmark", symbol, &remote_ref.target)? {
-        return Ok(id);
-    }
-    Err(make_no_such_symbol_error(repo, symbol.to_string()))
+    to_resolved_ref("remote_bookmark", symbol, &remote_ref.target)
 }
 
 fn to_resolved_ref(
@@ -2876,18 +2913,7 @@ impl PartialSymbolResolver for ChangePrefixResolver<'_> {
         repo: &dyn Repo,
         symbol: &str,
     ) -> Result<Option<CommitId>, RevsetResolutionError> {
-        let (change_id, offset) = if let Some((prefix, suffix)) = symbol.split_once('/') {
-            if prefix.is_empty() || suffix.is_empty() {
-                return Ok(None);
-            }
-            let Ok(offset) = suffix.parse() else {
-                return Ok(None);
-            };
-            (prefix, Some(offset))
-        } else {
-            (symbol, None)
-        };
-        let Some(prefix) = HexPrefix::try_from_reverse_hex(change_id) else {
+        let Some((change_id, prefix, offset)) = parse_change_symbol(symbol) else {
             return Ok(None);
         };
         let Some(targets) = self.try_resolve(repo, &prefix).await? else {
@@ -2906,6 +2932,21 @@ impl PartialSymbolResolver for ChangePrefixResolver<'_> {
             }),
         }
     }
+}
+
+/// Splits a change symbol such as `xyz` or `xyz/1` into its change ID part,
+/// the prefix that part decodes to, and the offset.
+fn parse_change_symbol(symbol: &str) -> Option<(&str, HexPrefix, Option<usize>)> {
+    let (change_id, offset) = if let Some((prefix, suffix)) = symbol.split_once('/') {
+        if prefix.is_empty() || suffix.is_empty() {
+            return None;
+        }
+        (prefix, Some(suffix.parse().ok()?))
+    } else {
+        (symbol, None)
+    };
+    let prefix = HexPrefix::try_from_reverse_hex(change_id)?;
+    Some((change_id, prefix, offset))
 }
 
 /// An extension of the [`SymbolResolver`].
@@ -3011,10 +3052,31 @@ impl SymbolKey {
             RevsetCommitRef::WorkingCopy(_)
             | RevsetCommitRef::WorkingCopies
             | RevsetCommitRef::RemoteSymbol(_)
+            | RevsetCommitRef::RemoteBookmark(_)
             | RevsetCommitRef::Bookmarks(_)
             | RevsetCommitRef::RemoteBookmarks { .. }
             | RevsetCommitRef::Tags(_)
             | RevsetCommitRef::RemoteTags { .. } => None,
+        }
+    }
+
+    /// Returns the commit ID prefix that resolving this key looks up, if any.
+    fn commit_id_prefix(&self) -> Option<HexPrefix> {
+        match self {
+            Self::Symbol(symbol) if symbol.is_empty() => None,
+            Self::Symbol(symbol) => HexPrefix::try_from_hex(symbol),
+            Self::ChangeId(_) => None,
+            Self::CommitId(prefix) => Some(prefix.clone()),
+        }
+    }
+
+    /// Returns the change ID prefix that resolving this key looks up, if any.
+    fn change_id_prefix(&self) -> Option<HexPrefix> {
+        match self {
+            Self::Symbol(symbol) if symbol.is_empty() => None,
+            Self::Symbol(symbol) => parse_change_symbol(symbol).map(|(_, prefix, _)| prefix),
+            Self::ChangeId(prefix) => Some(prefix.clone()),
+            Self::CommitId(_) => None,
         }
     }
 
@@ -3060,6 +3122,16 @@ fn resolve_commit_ref(
         }
         RevsetCommitRef::RemoteSymbol(symbol) => {
             let commit_id = resolve_remote_symbol(repo, symbol.as_ref())?;
+            Ok(vec![commit_id])
+        }
+        RevsetCommitRef::RemoteBookmark(symbol) => {
+            let commit_id =
+                try_resolve_remote_bookmark(repo, symbol.as_ref())?.ok_or_else(|| {
+                    RevsetResolutionError::NoSuchRevision {
+                        name: symbol.to_string(),
+                        candidates: vec![],
+                    }
+                })?;
             Ok(vec![commit_id])
         }
         RevsetCommitRef::WorkingCopy(name) => {
@@ -3242,7 +3314,7 @@ impl ReferencedSymbols {
         self,
         base_repo: &dyn Repo,
         symbol_resolver: &SymbolResolver<'_>,
-    ) -> ResolvedSymbols {
+    ) -> Result<ResolvedSymbols, RevsetResolutionError> {
         let mut nested_repos: Vec<Option<Arc<ReadonlyRepo>>> = vec![None; self.scopes.len()];
         let mut scopes = Vec::with_capacity(self.scopes.len());
         for (index, scope) in self.scopes.into_iter().enumerate() {
@@ -3255,6 +3327,26 @@ impl ReferencedSymbols {
                 scopes.push(ResolvedScope::default());
                 continue;
             };
+            let commit_prefixes = scope
+                .symbols
+                .iter()
+                .filter_map(SymbolKey::commit_id_prefix)
+                .unique()
+                .collect_vec();
+            let change_prefixes = scope
+                .symbols
+                .iter()
+                .filter_map(SymbolKey::change_id_prefix)
+                .unique()
+                .collect_vec();
+            // Lets an index whose lookups are remote fetch them in one request.
+            if !commit_prefixes.is_empty() || !change_prefixes.is_empty() {
+                scope_repo
+                    .index()
+                    .prefetch_prefixes(&commit_prefixes, &change_prefixes)
+                    .await
+                    .map_err(|err| RevsetResolutionError::Other(err.into()))?;
+            }
             let symbol_resolutions = scope.symbols.into_iter().map(async |key| {
                 let resolution = key.resolve(scope_repo, symbol_resolver).await.map_err(Some);
                 (key, resolution)
@@ -3286,7 +3378,7 @@ impl ReferencedSymbols {
                 symbols: symbols.into_iter().collect(),
             });
         }
-        ResolvedSymbols { scopes }
+        Ok(ResolvedSymbols { scopes })
     }
 }
 
