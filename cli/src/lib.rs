@@ -15,6 +15,7 @@
 #![deny(unused_must_use)]
 
 pub mod cleanup_guard;
+pub mod cli_args;
 pub mod cli_util;
 pub mod command_error;
 pub mod commands;
@@ -25,7 +26,6 @@ pub mod config;
 pub mod description_util;
 pub mod diff_util;
 pub mod formatter;
-pub mod generic_templater;
 #[cfg(feature = "git")]
 pub mod git_util;
 pub mod graphlog;
@@ -36,7 +36,7 @@ mod progress;
 pub mod revset_util;
 mod source_symbol;
 pub mod template_builder;
-pub mod template_parser;
+pub mod template_value;
 pub mod templater;
 pub mod text_util;
 pub mod time_util;

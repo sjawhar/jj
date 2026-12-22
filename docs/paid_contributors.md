@@ -8,27 +8,29 @@ The purpose of this list is to make it easy to spot conflicts of interest, such
 as when an employee approves changes from another employee of the same company.
 See [contribution docs](contributing.md#code-reviews) for details on this policy.
 
-## East River Source Control
+## [East River Source Control](https://ersc.io)
 
 * benbrittain
 * bts
 * ConnerPetzold
 * davidbarsky
 * ilyagr
-* martinvonz
 * steveklabnik
 * thoughtpolice
 
-## Alphabet/Google
+## [Alphabet/Google](https://about.google.com)
 
 * 06393993
+* 10ne1
 * 2079884FDavid
 * aabmass
 * ajaspers
 * algmyr
 * AM5800
 * aspotashev
+* axelrasmussen
 * brychanrobot
+* Capstan
 * daehyeok
 * drieber
 * durin42
@@ -45,6 +47,7 @@ See [contribution docs](contributing.md#code-reviews) for details on this policy
 * kevincliao
 * kiranani
 * lukegb
+* martinvonz
 * matts1
 * matttproud
 * michaelchirico
@@ -56,14 +59,20 @@ See [contribution docs](contributing.md#code-reviews) for details on this policy
 * Ralith
 * rdamazio
 * sbarfurth
+* SergejSalnikov
 * solson
 * spectral54
 * steadmon
 * tbodt
 * vaghinak-vardanyan
+* vslashg
 * zygoloid
 
-## IMC Trading
+## [IMC Trading](https://imc.com)
 
 * freundTech
 * HoelzelJon
+
+## [Jujubi](https://juju.bi)
+
+* pksunkara

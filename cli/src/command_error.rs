@@ -14,12 +14,17 @@
 
 use std::error;
 use std::error::Error;
+use std::fmt;
 use std::io;
 use std::io::Write as _;
 use std::iter;
 use std::sync::Arc;
 
 use itertools::Itertools as _;
+use jj_frontend::runner::RunnerError;
+use jj_frontend::runner::StaleWorkingCopyError;
+use jj_frontend::runner::WorkingCopyNotWritableReason;
+use jj_frontend::workspace_env::WorkspaceEnvironmentError;
 use jj_lib::absorb::AbsorbError;
 use jj_lib::backend::BackendError;
 use jj_lib::backend::CommitId;
@@ -30,6 +35,7 @@ use jj_lib::config::ConfigLoadError;
 use jj_lib::config::ConfigMigrateError;
 use jj_lib::converge::ConvergeError;
 use jj_lib::dsl_util::Diagnostics;
+use jj_lib::dsl_util::take_most_similar;
 use jj_lib::evolution::WalkPredecessorsError;
 use jj_lib::fileset::FilePatternParseError;
 use jj_lib::fileset::FilesetParseError;
@@ -42,6 +48,7 @@ use jj_lib::op_heads_store::OpHeadsStoreError;
 use jj_lib::op_store::OpStoreError;
 use jj_lib::op_walk::OpsetEvaluationError;
 use jj_lib::op_walk::OpsetResolutionError;
+use jj_lib::ref_name::RemoteRefSymbolBuf;
 use jj_lib::repo::CheckOutCommitError;
 use jj_lib::repo::EditCommitError;
 use jj_lib::repo::RepoLoaderError;
@@ -54,6 +61,8 @@ use jj_lib::revset::RevsetParseErrorKind;
 use jj_lib::revset::RevsetResolutionError;
 use jj_lib::secure_config::SecureConfigError;
 use jj_lib::str_util::StringPatternParseError;
+use jj_lib::template_parser::TemplateParseError;
+use jj_lib::template_parser::TemplateParseErrorKind;
 use jj_lib::trailer::TrailerParseError;
 use jj_lib::transaction::TransactionCommitError;
 use jj_lib::ui_path::RepoPathUiConverter;
@@ -61,14 +70,15 @@ use jj_lib::ui_path::UiPathParseError;
 use jj_lib::view::RenameWorkspaceError;
 use jj_lib::working_copy::CheckoutError;
 use jj_lib::working_copy::FilterIgnoreReason;
-use jj_lib::working_copy::RecoverWorkspaceError;
 use jj_lib::working_copy::ResetError;
 use jj_lib::working_copy::SnapshotError;
 use jj_lib::working_copy::WorkingCopyStateError;
+use jj_lib::workspace::RecoverWorkspaceError;
 use jj_lib::workspace::WorkspaceInitError;
 use jj_lib::workspace_store::WorkspaceStoreError;
 use thiserror::Error;
 
+use crate::cli_util::CliEventHandlerError;
 use crate::cli_util::short_operation_hash;
 use crate::description_util::ParseBulkEditMessageError;
 use crate::description_util::TempTextEditError;
@@ -84,8 +94,6 @@ use crate::merge_tools::MergeToolPartialResolutionError;
 use crate::revset_util::BookmarkNameParseError;
 use crate::revset_util::TagNameParseError;
 use crate::revset_util::UserRevsetEvaluationError;
-use crate::template_parser::TemplateParseError;
-use crate::template_parser::TemplateParseErrorKind;
 use crate::ui::Ui;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -162,25 +170,31 @@ impl CommandError {
         commit_id: &CommitId,
         path_converter: &RepoPathUiConverter,
     ) -> Self {
-        let err = match Self::try_into_conversion_error(err, path_converter) {
-            Ok(err) => return err,
-            Err(err) => err,
-        };
-        internal_error_with_message(
-            format!("Failed to check out commit {}", commit_id.hex()),
-            err,
-        )
+        Self::try_into_conversion_error(err, Some(path_converter)).unwrap_or_else(|err| {
+            internal_error_with_message(
+                format!("Failed to check out commit {}", commit_id.hex()),
+                err,
+            )
+        })
     }
 
     pub fn from_snapshot_error(err: SnapshotError, path_converter: &RepoPathUiConverter) -> Self {
-        let err = match Self::try_into_conversion_error(err, path_converter) {
-            Ok(err) => return err,
-            Err(err) => err,
-        };
-        internal_error_with_message("Failed to snapshot the working copy", err)
+        Self::snapshot_error(err, Some(path_converter))
     }
 
-    fn try_into_conversion_error<E>(err: E, path_converter: &RepoPathUiConverter) -> Result<Self, E>
+    fn snapshot_error(err: SnapshotError, path_converter: Option<&RepoPathUiConverter>) -> Self {
+        Self::try_into_conversion_error(err, path_converter).unwrap_or_else(|err| {
+            internal_error_with_message("Failed to snapshot the working copy", err)
+        })
+    }
+
+    /// Makes a user error of a failed filter command in the source chain of
+    /// `err`, naming the file through `path_converter` if given, else by its
+    /// repository path.
+    fn try_into_conversion_error<E>(
+        err: E,
+        path_converter: Option<&RepoPathUiConverter>,
+    ) -> Result<Self, E>
     where
         E: std::error::Error + Send + Sync + 'static,
     {
@@ -191,10 +205,12 @@ impl CommandError {
                 path, filter_name, ..
             }) = err.downcast_ref::<FilterIgnoreReason>()
             {
+                let path = match path_converter {
+                    Some(path_converter) => path_converter.format_file_path(path),
+                    None => path.as_internal_file_string().to_owned(),
+                };
                 return Ok(user_error(format!(
-                    "Failed to call the {} filter to convert the {} file.",
-                    filter_name,
-                    path_converter.format_file_path(path)
+                    "Failed to call the {filter_name} filter to convert the {path} file."
                 )));
             }
             maybe_err = err.source();
@@ -273,13 +289,160 @@ pub fn internal_error_with_message(
     CommandError::with_message(CommandErrorKind::Internal, message, source)
 }
 
-fn format_similarity_hint<S: AsRef<str>>(candidates: &[S]) -> Option<String> {
+/// Number of similar names to list before summarizing the rest.
+const MAX_SIMILAR_NAMES: usize = 5;
+
+fn format_similarity_hint<S: AsRef<str> + fmt::Display>(
+    name: &str,
+    candidates: &[S],
+    max: Option<usize>,
+) -> Option<String> {
     match candidates {
         [] => None,
         names => {
-            let quoted_names = names.iter().map(|s| format!("`{}`", s.as_ref())).join(", ");
-            Some(format!("Did you mean {quoted_names}?"))
+            let similar_names = match max {
+                Some(max) => take_most_similar(name, names, max),
+                None => names.iter().collect(),
+            };
+            let quoted_names = similar_names.iter().map(|s| format!("`{s}`")).join(", ");
+            match names.len() - similar_names.len() {
+                0 => Some(format!("Did you mean {quoted_names}?")),
+                n => Some(format!("Did you mean {quoted_names}, or {n} others?")),
+            }
         }
+    }
+}
+
+impl From<WorkspaceEnvironmentError> for CommandError {
+    fn from(err: WorkspaceEnvironmentError) -> Self {
+        match err {
+            WorkspaceEnvironmentError::Config(err) => err.into(),
+            WorkspaceEnvironmentError::InvalidImmutableHeads(_)
+            | WorkspaceEnvironmentError::InvalidShortPrefixes(_) => config_error(err),
+            #[cfg(feature = "git")]
+            WorkspaceEnvironmentError::GitRepoAtWorkdir(err) => err.into(),
+        }
+    }
+}
+
+impl From<RunnerError> for CommandError {
+    fn from(err: RunnerError) -> Self {
+        match err {
+            RunnerError::WorkingCopyNotWritable(reason) => {
+                let hint = match reason {
+                    WorkingCopyNotWritableReason::IgnoringWorkingCopy => {
+                        "Don't use --ignore-working-copy."
+                    }
+                    WorkingCopyNotWritableReason::NotIntegratingOperations => {
+                        "Don't use --no-integrate-operation."
+                    }
+                    WorkingCopyNotWritableReason::NotAtHeadOperation => "Don't use --at-op.",
+                };
+                user_error("This command must be able to update the working copy.").hinted(hint)
+            }
+            RunnerError::NothingCheckedOut | RunnerError::ConcurrentWorkingCopyOperation => {
+                user_error(err)
+            }
+            RunnerError::GitImportExportLock(_) => user_error(err),
+            RunnerError::InvalidImmutableHeads(_) => config_error(err),
+            RunnerError::CheckOut { .. } => {
+                Self::try_into_conversion_error(err, None).unwrap_or_else(internal_error)
+            }
+            RunnerError::StaleWorkingCopy(err) => match err {
+                StaleWorkingCopyError::Stale { wc_op_id } => user_error(format!(
+                    "The working copy is stale (not updated since operation {}).",
+                    short_operation_hash(&wc_op_id)
+                ))
+                .hinted(
+                    "Run `jj workspace update-stale` to update it.
+See https://docs.jj-vcs.dev/latest/working-copy/#stale-working-copy \
+                     for more information.",
+                ),
+                StaleWorkingCopyError::SiblingOperation {
+                    repo_op_id,
+                    wc_op_id,
+                } => internal_error(format!(
+                    "The repo was loaded at operation {}, which seems to be a sibling of the \
+                     working copy's operation {}",
+                    short_operation_hash(&repo_op_id),
+                    short_operation_hash(&wc_op_id)
+                ))
+                .hinted(format!(
+                    "Run `jj op integrate {}` to add the working copy's operation to the \
+                     operation log.",
+                    short_operation_hash(&wc_op_id)
+                )),
+                StaleWorkingCopyError::OperationNotFound(_) => {
+                    user_error("Could not read working copy's operation.").hinted(
+                        "Run `jj workspace update-stale` to recover.
+See https://docs.jj-vcs.dev/latest/working-copy/#stale-working-copy \
+                         for more information.",
+                    )
+                }
+            },
+            RunnerError::Environment(err) => err.into(),
+            RunnerError::Backend(err) => err.into(),
+            RunnerError::OpStore(err) => err.into(),
+            RunnerError::RepoLoader(err) => err.into(),
+            RunnerError::Snapshot(err) => err.into(),
+            RunnerError::WorkingCopyState(err) => err.into(),
+            RunnerError::RevsetEvaluation(err) => err.into(),
+            RunnerError::RewriteRootCommit(err) => err.into(),
+            RunnerError::CheckOutCommit(err) => err.into(),
+            RunnerError::Reset(err) => err.into(),
+            RunnerError::TransactionCommit(err) => err.into(),
+            #[cfg(feature = "git")]
+            RunnerError::GitImport(err) => err.into(),
+            #[cfg(feature = "git")]
+            RunnerError::GitExport(err) => err.into(),
+            #[cfg(feature = "git")]
+            RunnerError::GitResetHead(err) => err.into(),
+            RunnerError::EventHandling(err) => match err.downcast::<CliEventHandlerError>() {
+                Ok(err) => err.0,
+                Err(err) => internal_error(err),
+            },
+        }
+    }
+}
+
+/// Formatted symbol compared by the name it refers to, ignoring quotes and escapes.
+struct SimilarSymbol<'a> {
+    key: String,
+    symbol: &'a str,
+}
+
+impl<'a> SimilarSymbol<'a> {
+    fn new(symbol: &'a str) -> Self {
+        let key = similarity_key(symbol);
+        SimilarSymbol { key, symbol }
+    }
+}
+
+impl AsRef<str> for SimilarSymbol<'_> {
+    fn as_ref(&self) -> &str {
+        &self.key
+    }
+}
+
+impl fmt::Display for SimilarSymbol<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.symbol)
+    }
+}
+
+/// Returns the string a formatted symbol is compared by.
+///
+/// A remote symbol's name and remote are joined by NUL, which Git doesn't allow
+/// in a ref name, so the local `"a@b"` isn't taken for `a@b`.
+fn similarity_key(symbol: &str) -> String {
+    use revset::ExpressionKind;
+    match revset::parse_program(symbol).map(|node| node.kind) {
+        Ok(ExpressionKind::Identifier(name)) => name.to_owned(),
+        Ok(ExpressionKind::String(name)) => name,
+        Ok(ExpressionKind::RemoteSymbol(RemoteRefSymbolBuf { name, remote })) => {
+            format!("{}\0{}", name.as_str(), remote.as_str())
+        }
+        _ => symbol.to_owned(),
     }
 }
 
@@ -437,6 +600,12 @@ impl From<OpsetEvaluationError> for CommandError {
     }
 }
 
+impl From<SnapshotError> for CommandError {
+    fn from(err: SnapshotError) -> Self {
+        Self::snapshot_error(err, None)
+    }
+}
+
 impl From<OpStoreError> for CommandError {
     fn from(err: OpStoreError) -> Self {
         internal_error_with_message("Failed to load an operation", err)
@@ -509,9 +678,11 @@ impl From<ConflictResolveError> for CommandError {
             ConflictResolveError::Io(err) => err.into(),
             _ => {
                 let hint = match &err {
-                    ConflictResolveError::ConflictTooComplicated { .. } => {
-                        Some("Edit the conflict markers manually to resolve this.".to_owned())
-                    }
+                    ConflictResolveError::ConflictTooComplicated { .. } => Some(
+                        "Edit the conflict markers to resolve this, e.g. with `jj resolve --tool \
+                         :editor`."
+                            .to_owned(),
+                    ),
                     ConflictResolveError::ExecutableConflict { .. } => {
                         Some("Use `jj file chmod` to update the executable bit.".to_owned())
                     }
@@ -588,10 +759,15 @@ mod git {
     use jj_lib::git::GitRemoteManagementError;
     use jj_lib::git::GitResetHeadError;
     use jj_lib::git::UnexpectedGitBackendError;
+    use jj_lib::git_backend::GitRepoAtWorkdirError;
 
     use super::CommandError;
     use super::user_error;
     use super::user_error_with_message;
+
+    const OBJECT_FORMAT_MISMATCH_HINT: &str = "jj cannot convert between object formats. To use \
+                                               this remote, clone it into a new repository with \
+                                               `jj git clone`.";
 
     impl From<GitImportError> for CommandError {
         fn from(err: GitImportError) -> Self {
@@ -608,6 +784,7 @@ jj does not fetch missing commit objects on demand. If this Git repository has i
                 GitImportError::Index(_) => None,
                 GitImportError::RevsetEvaluation(_) => None,
                 GitImportError::Git(_) => None,
+                GitImportError::GitRepoAtWorkdir(_) => None,
                 GitImportError::UnexpectedBackend(_) => None,
             };
             let mut cmd_err =
@@ -630,7 +807,13 @@ jj does not fetch missing commit objects on demand. If this Git repository has i
                 GitFetchError::RemoteName(_) => {
                     user_error(err).hinted("Run `jj git remote rename` to give a different name.")
                 }
-                GitFetchError::RejectedUpdates(_) | GitFetchError::Subprocess(_) => user_error(err),
+                GitFetchError::RefExpansion(err) => err.into(),
+                GitFetchError::Subprocess(_) if err.is_object_format_mismatch() => {
+                    user_error(err).hinted(OBJECT_FORMAT_MISMATCH_HINT)
+                }
+                GitFetchError::RejectedUpdates(_)
+                | GitFetchError::FailedToPrune(_)
+                | GitFetchError::Subprocess(_) => user_error(err),
             }
         }
     }
@@ -661,6 +844,9 @@ jj does not fetch missing commit objects on demand. If this Git repository has i
                 GitPushError::RemoteName(_) => {
                     user_error(err).hinted("Run `jj git remote rename` to give a different name.")
                 }
+                GitPushError::Subprocess(_) if err.is_object_format_mismatch() => {
+                    user_error(err).hinted(OBJECT_FORMAT_MISMATCH_HINT)
+                }
                 GitPushError::Subprocess(_) => user_error(err),
                 GitPushError::UnexpectedBackend(_) => user_error(err),
             }
@@ -687,6 +873,12 @@ jj does not fetch missing commit objects on demand. If this Git repository has i
 
     impl From<UnexpectedGitBackendError> for CommandError {
         fn from(err: UnexpectedGitBackendError) -> Self {
+            user_error(err)
+        }
+    }
+
+    impl From<GitRepoAtWorkdirError> for CommandError {
+        fn from(err: GitRepoAtWorkdirError) -> Self {
             user_error(err)
         }
     }
@@ -903,10 +1095,9 @@ fn fileset_parse_error_hint(err: &FilesetParseError) -> Option<String> {
             "See https://docs.jj-vcs.dev/latest/filesets/ or use `jj help -k filesets` for \
              filesets syntax and how to match file paths.",
         )),
-        FilesetParseErrorKind::NoSuchFunction {
-            name: _,
-            candidates,
-        } => format_similarity_hint(candidates),
+        FilesetParseErrorKind::NoSuchFunction { name, candidates } => {
+            format_similarity_hint(name, candidates, Some(MAX_SIMILAR_NAMES))
+        }
         FilesetParseErrorKind::InvalidArguments { .. } => find_source_parse_error_hint(&err),
         FilesetParseErrorKind::RedefinedFunctionParameter => None,
         FilesetParseErrorKind::Expression(_) => find_source_parse_error_hint(&err),
@@ -941,12 +1132,7 @@ pub(crate) fn revset_parse_error_hint(err: &RevsetParseError) -> Option<String> 
              syntax and how to quote symbols."
                 .into(),
         ),
-        RevsetParseErrorKind::NotPrefixOperator {
-            op: _,
-            similar_op,
-            description,
-        }
-        | RevsetParseErrorKind::NotPostfixOperator {
+        RevsetParseErrorKind::NotPostfixOperator {
             op: _,
             similar_op,
             description,
@@ -956,10 +1142,9 @@ pub(crate) fn revset_parse_error_hint(err: &RevsetParseError) -> Option<String> 
             similar_op,
             description,
         } => Some(format!("Did you mean `{similar_op}` for {description}?")),
-        RevsetParseErrorKind::NoSuchFunction {
-            name: _,
-            candidates,
-        } => format_similarity_hint(candidates),
+        RevsetParseErrorKind::NoSuchFunction { name, candidates } => {
+            format_similarity_hint(name, candidates, Some(MAX_SIMILAR_NAMES))
+        }
         RevsetParseErrorKind::InvalidFunctionArguments { .. }
         | RevsetParseErrorKind::Expression(_) => find_source_parse_error_hint(bottom_err),
         _ => None,
@@ -974,10 +1159,15 @@ fn revset_resolution_error_hints(err: &RevsetResolutionError) -> Vec<String> {
         )
     };
     match err {
-        RevsetResolutionError::NoSuchRevision {
-            name: _,
-            candidates,
-        } => format_similarity_hint(candidates).into_iter().collect(),
+        RevsetResolutionError::NoSuchRevision { name, candidates } => {
+            let symbols = candidates
+                .iter()
+                .map(|symbol| SimilarSymbol::new(symbol))
+                .collect_vec();
+            format_similarity_hint(&similarity_key(name), &symbols, Some(MAX_SIMILAR_NAMES))
+                .into_iter()
+                .collect()
+        }
         RevsetResolutionError::DivergentChangeId {
             symbol,
             visible_targets,
@@ -1039,11 +1229,18 @@ fn template_parse_error_hint(err: &TemplateParseError) -> Option<String> {
     // Only for the bottom error, which is usually the root cause
     let bottom_err = iter::successors(Some(err), |e| e.origin()).last().unwrap();
     match bottom_err.kind() {
-        TemplateParseErrorKind::NoSuchKeyword { candidates, .. }
-        | TemplateParseErrorKind::NoSuchFunction { candidates, .. }
-        | TemplateParseErrorKind::NoSuchMethod { candidates, .. } => {
-            format_similarity_hint(candidates)
+        // Keyword hints aren't capped or reordered. `-Tbuiltin` uses this to
+        // list every builtin_* alias, and template-aliases share the list, so a
+        // large alias set isn't truncated here either. (#9811)
+        TemplateParseErrorKind::NoSuchKeyword {
+            name, candidates, ..
+        } => format_similarity_hint(name, candidates, None),
+        TemplateParseErrorKind::NoSuchFunction {
+            name, candidates, ..
         }
+        | TemplateParseErrorKind::NoSuchMethod {
+            name, candidates, ..
+        } => format_similarity_hint(name, candidates, Some(MAX_SIMILAR_NAMES)),
         TemplateParseErrorKind::InvalidArguments { .. } | TemplateParseErrorKind::Expression(_) => {
             find_source_parse_error_hint(bottom_err)
         }
@@ -1104,6 +1301,14 @@ fn print_error(
     writeln!(ui.error_with_heading(heading), "{err}")?;
     print_error_sources(ui, err.source())?;
     print_error_hints(ui, hints)?;
+    Ok(())
+}
+
+/// Prints a non-fatal command error as a warning, including its sources and hints.
+pub(crate) fn print_command_warning(ui: &Ui, error: &CommandError) -> io::Result<()> {
+    writeln!(ui.warning_default(), "{}", error.error)?;
+    print_error_sources(ui, error.error.source())?;
+    print_error_hints(ui, &error.hints)?;
     Ok(())
 }
 

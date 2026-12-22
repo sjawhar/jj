@@ -19,36 +19,34 @@ jobs:
     strategy:
       fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
-        build: [linux-x86_64-gnu, linux-aarch64-gnu, macos-x86_64, macos-aarch64, windows-x86_64, windows-aarch64]
+        build: [linux-x86_64-gnu, linux-x86_64-gnu-sha256, linux-aarch64-gnu, macos-x86_64, macos-aarch64, windows-x86_64, windows-aarch64]
         include:
         - build: linux-x86_64-gnu
           os: ubuntu-24.04
           cargo_flags: "--all-features"
-          extra_targets: ""
+        # Run the jj-lib tests again with SHA-256 Git repositories.
+        - build: linux-x86_64-gnu-sha256
+          os: ubuntu-24.04
+          cargo_flags: "--all-features"
+          test_scope: "--package jj-lib"
+          git_object_hash: sha256
         - build: linux-aarch64-gnu
           os: ubuntu-24.04-arm
           cargo_flags: "--all-features"
-          extra_targets: ""
         - build: macos-x86_64
           os: macos-26
           cargo_flags: "--target x86_64-apple-darwin"
           extra_targets: "x86_64-apple-darwin"
         - build: macos-aarch64
           os: macos-15
-          cargo_flags: ""
-          extra_targets: ""
         - build: windows-x86_64
           os: windows-2022
-          cargo_flags: ""
-          extra_targets: ""
         - build: windows-aarch64
           os: windows-11-arm
-          cargo_flags: ""
-          extra_targets: ""
     runs-on: ${{ matrix.os }}
 
     # macos-x86_64 runners are inconsistent and prone to hitting the timeout
-    continue-on-error: ${{ matrix.os == 'macos-x86_64' }}
+    continue-on-error: ${{ matrix.build == 'macos-x86_64' }}
 
     # TODO FIXME (aseipp): keep the timeout limit to ~20 minutes. this is long
     # enough to give us runway for the future, but also once we hit it, we're at
@@ -70,7 +68,7 @@ jobs:
     #   and 27.9m (arm windows) to pass, and x86 macos hit 30m on 4 of 33 runs, the
     #   longest canceled one at 30.4m; bump 30m -> 65m, over twice the longest
     #
-    # The "nix flake" jobs below have their own timeout, measured the same way.
+    # The "nix flake" jobs in `nix.yml` have their own timeout, measured the same way.
     timeout-minutes: 65
 
     steps:
@@ -81,23 +79,23 @@ jobs:
       if: startswith(matrix.build, 'windows-x86_64') # FIXME: aarch64 doesn't have D:\ yet
       uses: ./.github/actions/setup-windows
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+      uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
       with:
         toolchain: 1.97.1
         # comma-separated list of extra targets to install
         targets: ${{ matrix.extra_targets }}
-    - uses: taiki-e/install-action@67729d5c413db75907f0ad1e39bb04b9c868ff60
+    - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c
       with:
         tool: nextest
     - name: Install mold
-      uses: rui314/setup-mold@9c9c13bf4c3f1adef0cc596abc155580bcb04444
+      uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36
       with:
         make-default: false
     - name: Build
       run: >-
         cargo build
         --config .cargo/config-ci.toml
-        --workspace
+        ${{ matrix.test_scope || '--workspace' }}
         --all-targets
         --verbose
         ${{ matrix.cargo_flags }}
@@ -105,14 +103,31 @@ jobs:
       run: >-
         cargo nextest run
         --config .cargo/config-ci.toml
-        --workspace
+        ${{ matrix.test_scope || '--workspace' }}
         --all-targets
         --verbose
         --profile ci
         ${{ matrix.cargo_flags }}
       env:
+        JJ_TEST_GIT_OBJECT_HASH: ${{ matrix.git_object_hash }}
         RUST_BACKTRACE: 1
         CARGO_TERM_COLOR: always
+
+  check-wasi:
+    name: check (wasm32-wasip2)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+      with:
+        toolchain: 1.97.1
+        targets: wasm32-wasip2
+    - name: Check
+      run: cargo check -p jj-lib --no-default-features --target wasm32-wasip2 --verbose
 
   no-git:
     name: build (no git)
@@ -122,30 +137,11 @@ jobs:
       with:
         persist-credentials: false
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+      uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
       with:
         toolchain: 1.97.1
     - name: Build
       run: cargo build -p jj-cli --no-default-features --verbose
-
-  build-nix:
-    name: nix flake
-    strategy:
-      fail-fast: ${{ github.event_name == 'merge_group' }}
-      matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
-    runs-on: ${{ matrix.os }}
-    # The fork's macos-15 runner took 25.0m to pass and was canceled at its old
-    # 25m bound after 25.4m (2026-11-27); 55m is over twice the longer of the two.
-    timeout-minutes: 55
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: cachix/install-nix-action@630ae543ea3a38a9a4166f03376c02c50f408342
-      - run: nix flake check -L --show-trace
 
   check-protos:
     name: check (protos)
@@ -154,7 +150,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: stable
       - run: sudo apt update && sudo apt-get -y install protobuf-compiler
@@ -170,11 +166,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: nightly
           components: rustfmt
       - run: cargo +nightly fmt --all -- --check
+
+  check-markdown:
+    name: check (rumdl)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Keep the version in sync with mise and the Nix development shell.
+      - uses: rvben/rumdl@ba563d6780c6119bd526c869a730b492c1ad54e5 # v0.3.5
+        with:
+          version: "0.2.78"
+          config: .config/rumdl.toml
+          path: "."
+          report-type: annotations
 
   check-clippy:
     name: check (clippy)
@@ -185,7 +196,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: stable
           components: clippy
@@ -209,7 +220,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         persist-credentials: false
-    - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25
+    - uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd
       with:
         command: check ${{ matrix.checks }}
 
@@ -220,17 +231,38 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: 3.11
       - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
         with:
           # If you bump the version, also update docs/contributing.md
           # and all other workflows that install uv
-          version: "0.5.1"
+          version: "0.8.13"
       - name: Run Codespell
         run: uv run -- codespell && echo Codespell exited successfully
+
+  check-changelog:
+    name: check (changelog notes)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: 3.11
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          # If you bump the version, also update docs/contributing.md
+          # and all other workflows that install uv
+          version: "0.8.13"
+      - name: Test the changelog tool
+        run: uv run python changelog/test_changelog.py
+      - name: Check changelog notes and CHANGELOG.md
+        run: uv run changelog check
 
   check-doctests:
     name: check (doctests)
@@ -239,7 +271,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.97.1
       # NOTE: We need to run `cargo test --doc` separately from normal tests:
@@ -261,15 +293,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: 3.11
       - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
         with:
           # If you bump the version, also update docs/contributing.md
           # and all other workflows that install uv
-          version: "0.5.1"
+          version: "0.8.13"
       - name: Check that `mkdocs` can build the docs
         run: uv run -- mkdocs build --strict
 
@@ -282,36 +314,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
       # 'only-managed' means that uv will always download Python, even
       # if the runner happens to provide a compatible version
       - name: Check that `mkdocs` can build the docs
         run: uv run --python-preference=only-managed -- mkdocs build --strict
-
-  check-zizmor:
-    name: check (zizmor)
-    runs-on: ubuntu-latest
-    permissions:
-      security-events: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-
-      - name: Install the latest version of uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
-
-      - name: Run zizmor
-        run: uvx zizmor --format sarif . > results.sarif
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Upload SARIF file
-        uses: github/codeql-action/upload-sarif@d1ba80a13dd99fba24a470575428917156a28b43
-        with:
-          sarif_file: results.sarif
-          category: zizmor
 
   # Count the (very approximate) number of dependencies in Cargo.lock and bail at a certain limit.
   check-cargo-lock-bloat:
@@ -345,17 +352,18 @@ jobs:
     if: ${{ always() && github.event_name == 'merge_group' }}
     needs:
     - test
+    - check-wasi
     - no-git
-    - build-nix
     - check-protos
     - check-rustfmt
+    - check-markdown
     - check-clippy
     - check-cargo-deny
+    - check-changelog
     - check-codespell
     - check-doctests
     - check-mkdocs
     # - check-mkdocs-latest
-    # - check-zizmor
     - check-cargo-lock-bloat
     runs-on: ubuntu-latest
     steps:

@@ -1,6 +1,7 @@
+use gix_error::Result;
 use std::io::Write;
 
-use gix_error::{ExnResult, ResultExt, message};
+use gix_error::{ResultExt, message};
 
 use crate::{data::output, exact_vec};
 
@@ -30,14 +31,14 @@ pub struct FromEntriesIter<I, W> {
 
 impl<I, W> FromEntriesIter<I, W>
 where
-    I: Iterator<Item = ExnResult<Vec<output::Entry>>>,
+    I: Iterator<Item = Result<Vec<output::Entry>>>,
     W: std::io::Write,
 {
     /// Create a new instance reading [entries][output::Entry] from an `input` iterator and write pack data bytes to
     /// `output` writer, resembling a pack of `version` with exactly `num_entries` amount of objects contained in it.
     /// `object_hash` is the kind of hash to use for the pack checksum and maybe other places, depending on the version.
     ///
-    /// The input chunks are expected to be sorted already. You can use the [`InOrderIter`][gix_features::parallel::InOrderIter] to assure
+    /// The input chunks are expected to be sorted already. You can use the [`InOrderIter`][gix_parallel::InOrderIter] to assure
     /// this happens on the fly holding entire chunks in memory as long as needed for them to be dispensed in order.
     pub fn new(
         input: I,
@@ -71,7 +72,7 @@ where
         self.trailer
     }
 
-    fn next_inner(&mut self) -> ExnResult<u64> {
+    fn next_inner(&mut self) -> Result<u64> {
         let previous_written = self.written;
         if let Some((version, num_entries)) = self.header_info.take() {
             let header_bytes = crate::data::header::encode(version, num_entries);
@@ -82,7 +83,7 @@ where
         }
         match self.input.next() {
             Some(entries) => {
-                for entry in entries.or_raise_erased(|| message("Pack entry input iterator failed"))? {
+                for entry in entries.or_raise(|| message("Pack entry input iterator failed"))? {
                     if entry.is_invalid() {
                         self.pack_offsets_and_validity.push((0, false));
                         continue;
@@ -103,12 +104,7 @@ where
                 }
             }
             None => {
-                let digest = self
-                    .output
-                    .hash
-                    .clone()
-                    .try_finalize()
-                    .map_err(gix_hash::io::from_hasher)?;
+                let digest = self.output.hash.clone().try_finalize()?;
                 self.output
                     .inner
                     .write_all(digest.as_slice())
@@ -125,11 +121,11 @@ where
 
 impl<I, W> Iterator for FromEntriesIter<I, W>
 where
-    I: Iterator<Item = ExnResult<Vec<output::Entry>>>,
+    I: Iterator<Item = Result<Vec<output::Entry>>>,
     W: std::io::Write,
 {
     /// The amount of bytes written to `out` if `Ok` or the error `E` received from the input.
-    type Item = ExnResult<u64>;
+    type Item = Result<u64>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.is_done {

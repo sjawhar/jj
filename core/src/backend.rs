@@ -22,11 +22,14 @@ use std::fmt::Write as _;
 use std::iter::zip;
 use std::pin::Pin;
 use std::slice;
+use std::time::SystemTime;
 
 use async_trait::async_trait;
-use chrono::TimeZone as _;
 use futures::AsyncRead;
 use futures::stream::BoxStream;
+use jiff::ZonedDateTime;
+use jiff::tz::Offset;
+use jiff::tz::TimeZone;
 use smallvec::SmallVec;
 use thiserror::Error;
 
@@ -93,7 +96,7 @@ impl CopyId {
     }
 }
 
-/// Error that may occur when converting a `Timestamp` to a `Datetime``.
+/// Error that may occur when converting a `Timestamp` to a `Zoned`.
 #[derive(Debug, Error)]
 #[error("Out-of-range date")]
 pub struct TimestampOutOfRange;
@@ -114,38 +117,25 @@ pub struct Timestamp {
 impl Timestamp {
     /// Returns the current local time as a `Timestamp`.
     pub fn now() -> Self {
-        Self::from_datetime(chrono::offset::Local::now())
+        Self::from_zoned(ZonedDateTime::now())
     }
 
-    /// Creates a `Timestamp` from the given `DateTime`.
-    pub fn from_datetime<Tz: chrono::TimeZone<Offset = chrono::offset::FixedOffset>>(
-        datetime: chrono::DateTime<Tz>,
-    ) -> Self {
+    /// Creates a `Timestamp` from the given `Zoned`.
+    pub fn from_zoned(zoned: ZonedDateTime) -> Self {
         Self {
-            timestamp: MillisSinceEpoch(datetime.timestamp_millis()),
-            tz_offset: datetime.offset().local_minus_utc() / 60,
+            timestamp: MillisSinceEpoch(zoned.timestamp().as_millisecond()),
+            tz_offset: zoned.offset().seconds() / 60,
         }
     }
 
-    /// Converts this `Timestamp` to a `DateTime`.
-    pub fn to_datetime(
-        &self,
-    ) -> Result<chrono::DateTime<chrono::FixedOffset>, TimestampOutOfRange> {
-        let utc = match chrono::Utc.timestamp_opt(
-            self.timestamp.0.div_euclid(1000),
-            (self.timestamp.0.rem_euclid(1000)) as u32 * 1000000,
-        ) {
-            chrono::LocalResult::None => {
-                return Err(TimestampOutOfRange);
-            }
-            chrono::LocalResult::Single(x) => x,
-            chrono::LocalResult::Ambiguous(y, _z) => y,
-        };
-
-        Ok(utc.with_timezone(
-            &chrono::FixedOffset::east_opt(self.tz_offset * 60)
-                .unwrap_or_else(|| chrono::FixedOffset::east_opt(0).unwrap()),
-        ))
+    /// Converts this `Timestamp` to a `Zoned`.
+    pub fn to_zoned(&self) -> Result<ZonedDateTime, TimestampOutOfRange> {
+        let timestamp =
+            jiff::Timestamp::from_millisecond(self.timestamp.0).map_err(|_| TimestampOutOfRange)?;
+        let offset = Offset::from_seconds(self.tz_offset * 60)
+            .unwrap_or_else(|_| Offset::from_seconds(0).unwrap());
+        let tz = TimeZone::fixed(offset);
+        Ok(timestamp.to_zoned_datetime(tz))
     }
 }
 
@@ -155,8 +145,10 @@ impl serde::Serialize for Timestamp {
         S: serde::Serializer,
     {
         // TODO: test is_human_readable() to use raw format?
-        let t = self.to_datetime().map_err(serde::ser::Error::custom)?;
-        t.serialize(serializer)
+        let t = self.to_zoned().map_err(serde::ser::Error::custom)?;
+        // Format as RFC 3339 without the timezone annotation in square brackets
+        let rfc3339 = t.strftime("%Y-%m-%dT%H:%M:%S%.f%:z").to_string();
+        rfc3339.serialize(serializer)
     }
 }
 
@@ -282,10 +274,24 @@ pub struct RelatedCopy {
 #[error(transparent)]
 pub struct BackendInitError(pub Box<dyn std::error::Error + Send + Sync>);
 
+impl BackendInitError {
+    /// Wraps an error that occurred during backend initialization.
+    pub fn new(err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self(err.into())
+    }
+}
+
 /// Error that may occur during backend loading.
 #[derive(Debug, Error)]
 #[error(transparent)]
 pub struct BackendLoadError(pub Box<dyn std::error::Error + Send + Sync>);
+
+impl BackendLoadError {
+    /// Wraps an error that occurred during backend loading.
+    pub fn new(err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self(err.into())
+    }
+}
 
 /// Commit-backend error that may occur after the backend is loaded.
 #[derive(Debug, Error)]
@@ -442,18 +448,29 @@ pub trait MergedTreeValueExt {
     /// Whether this merge is present and not a tree
     fn is_file_like(&self) -> bool;
 
-    /// If this merge contains only files or absent entries, returns a merge of
-    /// the `FileId`s. The executable bits and copy IDs will be ignored. Use
+    /// If this merge is a tree merge as defined by [`Self::is_tree()`], returns
+    /// a merge of the `TreeId`s, with `None` in place of absent terms. If the
+    /// merge contains non-tree terms that cancel out, all canceled terms are
+    /// replaced by `None`.
+    fn to_tree_id_merge(&self) -> Option<Merge<Option<TreeId>>>;
+
+    /// If this merge contains only files or absent entries, ignoring non-file
+    /// terms that cancel out against each other, returns a merge of the
+    /// `FileId`s, with `None` in place of absent terms and canceled terms. The
+    /// executable bits and copy IDs will be ignored. Use
     /// `Merge::with_new_file_ids()` to produce a new merge with the original
     /// executable bits preserved.
-    fn to_file_merge(&self) -> Option<Merge<Option<FileId>>>;
+    fn to_file_id_merge(&self) -> Option<Merge<Option<FileId>>>;
 
-    /// If this merge contains only files or absent entries, returns a merge of
-    /// the files' executable bits.
+    /// If this merge contains only files or absent entries, ignoring non-file
+    /// terms that cancel out against each other, returns a merge of the files'
+    /// executable bits, with `None` in place of absent terms and canceled
+    /// terms.
     fn to_executable_merge(&self) -> Option<Merge<Option<bool>>>;
 
-    /// If this merge contains only files or absent entries, returns a merge of
-    /// the files' copy IDs.
+    /// If this merge contains only files or absent entries, ignoring non-file
+    /// terms that cancel out against each other, returns a merge of the files'
+    /// copy IDs, with `None` in place of absent terms and canceled terms.
     fn to_copy_id_merge(&self) -> Option<Merge<Option<CopyId>>>;
 
     /// Creates a new merge with the file ids from the given merge. In other
@@ -472,59 +489,48 @@ where
     T: Borrow<TreeValue>,
 {
     fn is_tree(&self) -> bool {
-        self.is_present()
-            && self.iter().all(|value| {
-                matches!(
-                    borrow_tree_value(value.as_ref()),
-                    Some(TreeValue::Tree(_)) | None
-                )
-            })
+        self.is_present() && borrow_tree_id_merge(self).is_some()
     }
 
     fn is_file_like(&self) -> bool {
         self.is_present() && !self.is_tree()
     }
 
-    fn to_file_merge(&self) -> Option<Merge<Option<FileId>>> {
-        let file_ids = self
-            .try_map(|term| match borrow_tree_value(term.as_ref()) {
-                None => Ok(None),
-                Some(TreeValue::File {
-                    id,
-                    executable: _,
-                    copy_id: _,
-                }) => Ok(Some(id.clone())),
-                _ => Err(()),
-            })
-            .ok()?;
+    fn to_tree_id_merge(&self) -> Option<Merge<Option<TreeId>>> {
+        borrow_tree_id_merge(self).map(|ids| ids.map(|id| id.cloned()))
+    }
 
-        Some(file_ids)
+    fn to_file_id_merge(&self) -> Option<Merge<Option<FileId>>> {
+        convert_terms_ignoring_canceled(self, |value| match value {
+            TreeValue::File {
+                id,
+                executable: _,
+                copy_id: _,
+            } => Some(id.clone()),
+            _ => None,
+        })
     }
 
     fn to_executable_merge(&self) -> Option<Merge<Option<bool>>> {
-        self.try_map(|term| match borrow_tree_value(term.as_ref()) {
-            None => Ok(None),
-            Some(TreeValue::File {
+        convert_terms_ignoring_canceled(self, |value| match value {
+            TreeValue::File {
                 id: _,
                 executable,
                 copy_id: _,
-            }) => Ok(Some(*executable)),
-            _ => Err(()),
+            } => Some(*executable),
+            _ => None,
         })
-        .ok()
     }
 
     fn to_copy_id_merge(&self) -> Option<Merge<Option<CopyId>>> {
-        self.try_map(|term| match borrow_tree_value(term.as_ref()) {
-            None => Ok(None),
-            Some(TreeValue::File {
+        convert_terms_ignoring_canceled(self, |value| match value {
+            TreeValue::File {
                 id: _,
                 executable: _,
                 copy_id,
-            }) => Ok(Some(copy_id.clone())),
-            _ => Err(()),
+            } => Some(copy_id.clone()),
+            _ => None,
         })
-        .ok()
     }
 
     fn with_new_file_ids(&self, file_ids: &Merge<Option<FileId>>) -> Merge<Option<TreeValue>> {
@@ -545,6 +551,8 @@ where
                         copy_id: copy_id.clone(),
                     }),
                     (None, None) => None,
+                    // Non-file terms that cancel out have no file ID.
+                    (Some(old), None) if !matches!(old, TreeValue::File { .. }) => None,
                     // New files are populated to preserve the materialized conflict. The file won't
                     // be checked out to the disk. So the metadata is not important, and we will
                     // just use the default values.
@@ -587,6 +595,49 @@ where
         }
         buf
     }
+}
+
+/// Like [`MergedTreeValueExt::to_tree_id_merge()`], but borrows the tree IDs.
+fn borrow_tree_id_merge<T: Borrow<TreeValue>>(
+    merge: &Merge<Option<T>>,
+) -> Option<Merge<Option<&TreeId>>> {
+    convert_terms_ignoring_canceled(merge, |value| match value {
+        TreeValue::Tree(id) => Some(id),
+        _ => None,
+    })
+}
+
+/// Converts the present terms of `merge` using `convert`, with `None` in place
+/// of absent terms. If some terms can't be converted, but they cancel out,
+/// all canceled terms are replaced by `None`, which preserves the meaning of
+/// the merge as well as its arity. Returns `None` if there are terms that
+/// can't be converted and don't cancel out, or if no term can be converted.
+fn convert_terms_ignoring_canceled<'a, T: Borrow<TreeValue>, U>(
+    merge: &'a Merge<Option<T>>,
+    convert: impl Fn(&'a TreeValue) -> Option<U>,
+) -> Option<Merge<Option<U>>> {
+    let convert_term = |value: &Option<&'a TreeValue>| match value {
+        None => Ok(None),
+        Some(value) => convert(value).map(Some).ok_or(()),
+    };
+
+    let values = merge.map(|term| borrow_tree_value(term.as_ref()));
+    if let Ok(converted) = values.try_map(convert_term) {
+        return Some(converted);
+    }
+    // Only a mix of convertible and non-convertible terms can become
+    // convertible by canceling out terms.
+    if !values
+        .iter()
+        .flatten()
+        .any(|value| convert(value).is_some())
+    {
+        return None;
+    }
+    values
+        .replace_canceled_terms(None)
+        .try_map(convert_term)
+        .ok()
 }
 
 /// Borrow the Option's `TreeValue` if it exists.
@@ -848,6 +899,11 @@ pub trait Backend: Any + Send + Sync + Debug {
     async fn get_related_copies(&self, copy_id: &CopyId) -> BackendResult<Vec<RelatedCopy>>;
 
     /// Reads the tree at the given path with the given ID.
+    ///
+    /// The returned future may be polled by a different task than the one that
+    /// called this method, since `Store` shares the read between concurrent
+    /// callers. It must therefore not depend on the caller's context, such as
+    /// task-locals or the presence of a particular async runtime.
     async fn read_tree(&self, path: &RepoPath, id: &TreeId) -> BackendResult<Tree>;
 
     /// Writes the given tree at the given path to the backend and returns its
@@ -855,6 +911,11 @@ pub trait Backend: Any + Send + Sync + Debug {
     async fn write_tree(&self, path: &RepoPath, contents: &Tree) -> BackendResult<TreeId>;
 
     /// Reads the commit with the given ID.
+    ///
+    /// The returned future may be polled by a different task than the one that
+    /// called this method, since `Store` shares the read between concurrent
+    /// callers. It must therefore not depend on the caller's context, such as
+    /// task-locals or the presence of a particular async runtime.
     async fn read_commit(&self, id: &CommitId) -> BackendResult<Commit>;
 
     /// Writes a commit and returns its ID and the commit itself. The commit
@@ -894,6 +955,13 @@ pub trait Backend: Any + Send + Sync + Debug {
         root: &CommitId,
         head: &CommitId,
     ) -> BackendResult<BoxStream<'_, BackendResult<CopyRecord>>>;
+
+    /// Perform garbage collection.
+    ///
+    /// All commits reachable from `heads` won't be removed. In addition to that,
+    /// objects created after `keep_newer` will be preserved. This mitigates a
+    /// risk of deleting new commits created concurrently by another process.
+    async fn gc(&self, heads: &[CommitId], keep_newer: SystemTime) -> BackendResult<()>;
 }
 
 impl dyn Backend {
@@ -916,5 +984,56 @@ mod tests {
         let change_id = ChangeId::from_hex("deadbeef0123");
         assert_eq!(format!("{change_id}"), "mlpmollkzyxw");
         assert_eq!(format!("{change_id:.6}"), "mlpmol");
+    }
+
+    #[test]
+    fn test_to_tree_id_merge() {
+        let tree_id = |hex| Some(TreeId::from_hex(hex));
+        let tree = |hex| Some(TreeValue::Tree(TreeId::from_hex(hex)));
+        let file = |hex| {
+            Some(TreeValue::File {
+                id: FileId::from_hex(hex),
+                executable: false,
+                copy_id: CopyId::placeholder(),
+            })
+        };
+
+        // Trees and absent terms
+        let merge = Merge::from_vec(vec![tree("01"), None, tree("02")]);
+        assert!(merge.is_tree());
+        assert_eq!(
+            merge.to_tree_id_merge(),
+            Some(Merge::from_vec(vec![tree_id("01"), None, tree_id("02"),]))
+        );
+
+        // Only files
+        let merge = Merge::from_vec(vec![file("01"), None, file("02")]);
+        assert!(!merge.is_tree());
+        assert_eq!(merge.to_tree_id_merge(), None);
+
+        // A file that doesn't cancel out
+        let merge = Merge::from_vec(vec![tree("01"), None, file("02")]);
+        assert!(!merge.is_tree());
+        assert_eq!(merge.to_tree_id_merge(), None);
+
+        // Files that cancel out are replaced by `None`
+        let merge = Merge::from_vec(vec![tree("01"), file("02"), file("02"), None, tree("03")]);
+        assert!(merge.is_tree());
+        assert_eq!(
+            merge.to_tree_id_merge(),
+            Some(Merge::from_vec(vec![
+                tree_id("01"),
+                None,
+                None,
+                None,
+                tree_id("03"),
+            ]))
+        );
+
+        // Files that are equal but don't cancel out because they have the same
+        // sign
+        let merge = Merge::from_vec(vec![tree("01"), None, file("02"), None, file("02")]);
+        assert!(!merge.is_tree());
+        assert_eq!(merge.to_tree_id_merge(), None);
     }
 }

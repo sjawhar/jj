@@ -37,7 +37,7 @@ use tracing::instrument;
 use crate::cli_util::CommandHelper;
 use crate::cli_util::LogContentFormat;
 use crate::cli_util::RevisionArg;
-use crate::cli_util::format_template;
+use crate::cli_util::check_json_word_wrap_mangling;
 use crate::command_error::CommandError;
 use crate::complete;
 use crate::diff_util::DiffFormatArgs;
@@ -103,6 +103,8 @@ pub(crate) struct LogArgs {
     ///
     /// Run `jj log -T` to list the built-in templates.
     ///
+    /// For shareable bug reports, use `jj log -T builtin_log_redacted`.
+    ///
     /// All 0-argument methods of the [`Commit` type][Commit] are available as
     /// keywords in the template expression. See
     /// [`jj help -k templates`][templates] for more information.
@@ -158,10 +160,10 @@ pub(crate) async fn cmd_log(
         expression
     };
 
-    let revset = revset_expression.evaluate()?;
+    let revset = revset_expression.evaluate().await?;
 
     if args.count {
-        let (lower, upper) = revset.count_estimate()?;
+        let (lower, upper) = revset.count_estimate().await?;
         let limit = args.limit.unwrap_or(usize::MAX);
         let count = if limit <= lower {
             limit
@@ -216,6 +218,9 @@ pub(crate) async fn cmd_log(
         node_template = workspace_command
             .parse_template(ui, &language, &settings.get_string("templates.log_node")?)?
             .labeled(["log", "commit", "node"]);
+        if with_content_format.word_wrap() {
+            check_json_word_wrap_mangling(ui, workspace_command.env(), &template_string)?;
+        }
     }
 
     let mut unmatched_explicit_paths = fileset_expression.explicit_paths().collect_vec();
@@ -242,12 +247,11 @@ pub(crate) async fn cmd_log(
         let formatter = formatter.as_mut();
 
         if !args.no_graph {
-            let mut raw_output = formatter.raw()?;
-            let mut graph = get_graphlog(graph_style, raw_output.as_mut());
-            let mut stream: LocalBoxStream<_> = {
+            let mut graph = get_graphlog(ui, graph_style, formatter);
+            let stream: LocalBoxStream<_> = {
                 let mut topo_order = TopoGroupedGraph::new(revset.stream_graph(), |id| id);
 
-                let mut prio_stream = prio_revset.evaluate_to_commit_ids()?;
+                let mut prio_stream = prio_revset.evaluate_to_commit_ids().await?;
                 while let Some(prio) = prio_stream.try_next().await? {
                     topo_order.prioritize_branch(prio);
                 }
@@ -264,7 +268,14 @@ pub(crate) async fn cmd_log(
                     forward_stream.boxed_local()
                 }
             };
-            while let Some((commit_id, edges)) = stream.try_next().await? {
+            let mut stream = stream
+                .map(async |result| {
+                    let (commit_id, edges) = result?;
+                    let commit = store.get_commit_async(&commit_id).await?;
+                    Ok::<_, CommandError>((commit, edges))
+                })
+                .buffered(store.concurrency());
+            while let Some((commit, edges)) = stream.try_next().await? {
                 // The graph is keyed by (CommitId, is_synthetic)
                 let mut graphlog_edges = vec![];
                 // TODO: Should we update revset.stream_graph() to yield a `has_missing` flag
@@ -294,8 +305,7 @@ pub(crate) async fn cmd_log(
                     graphlog_edges.push(GraphEdge::missing((missing_edge_id, false)));
                 }
                 let mut buffer = vec![];
-                let key = (commit_id, false);
-                let commit = store.get_commit_async(&key.0).await?;
+                let key = (commit.id().clone(), false);
                 update_unmatched_explicit_paths(&commit).await?;
                 let within_graph =
                     with_content_format.sub_width(graph.width(&key, &graphlog_edges));
@@ -318,11 +328,10 @@ pub(crate) async fn cmd_log(
                 }
 
                 let commit = Some(commit);
-                let node_symbol = format_template(ui, &commit, &node_template);
                 graph.add_node(
                     &key,
                     &graphlog_edges,
-                    &node_symbol,
+                    &|formatter| node_template.format(&commit, formatter),
                     &String::from_utf8_lossy(&buffer),
                 )?;
 
@@ -338,11 +347,10 @@ pub(crate) async fn cmd_log(
                             writeln!(formatter.labeled("elided"), "(elided revisions)")
                         })
                         .await?;
-                    let node_symbol = format_template(ui, &None, &node_template);
                     graph.add_node(
                         &elided_key,
                         &edges,
-                        &node_symbol,
+                        &|formatter| node_template.format(&None, formatter),
                         &String::from_utf8_lossy(&buffer),
                     )?;
                 }
@@ -397,7 +405,7 @@ pub(crate) async fn cmd_log(
                  this is often not useful because all non-empty commits touch '.'. If you meant \
                  to show the working copy commit, pass -r '@' instead."
             )?;
-        } else if revset.is_empty()?
+        } else if revset.is_empty().await?
             && workspace_command
                 .parse_revset(ui, &RevisionArg::from(only_path.to_owned()))
                 .is_ok()

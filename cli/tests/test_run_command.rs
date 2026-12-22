@@ -547,6 +547,62 @@ fn test_run_ignore_errors_all_fail() {
     assert_eq!(get_log_output(&work_dir), log_before);
 }
 
+#[test]
+fn test_run_keep_changes() {
+    let mut test_env = TestEnvironment::default();
+    test_env.run_jj_in(".", ["git", "init", "repo"]).success();
+    let fake_formatter = assert_cmd::cargo::cargo_bin("fake-formatter");
+    assert!(fake_formatter.is_file());
+    let fake_formatter_path = fake_formatter.to_string_lossy().into_owned();
+    test_env.add_paths_to_normalize(fake_formatter.clone(), "$FAKE_FORMATTER_PATH");
+    let work_dir = test_env.work_dir("repo");
+    work_dir.write_file("A.txt", "AB");
+    work_dir.run_jj(&["commit", "-m", "A"]).success();
+
+    let log_before = get_log_output(&work_dir);
+
+    let output = work_dir.run_jj(&[
+        "run",
+        "--keep-changes",
+        "-r",
+        "@-",
+        "--",
+        &fake_formatter_path,
+        "--fail",
+        "--stdout",
+        "foo",
+        "--tee",
+        "A",
+    ]);
+
+    insta::with_settings!({
+        filters => [
+            ("exit code", "exit status"), // Windows
+        ],
+    }, {
+        insta::assert_snapshot!(output, @"
+        foo[EOF]
+        ------- stderr -------
+        Warning: the command '$FAKE_FORMATTER_PATH --fail --stdout foo --tee A' failed with exit status: 1
+        Hint: Failed revision: qpvuntsm f8092578 A
+        Rewrote 1 commits.
+        Rebased 1 descendant commits.
+        Working copy  (@) now at: rlvkpnrz 9585832d (empty) (no description set)
+        Parent commit (@-)      : qpvuntsm 053eefff A
+        Added 1 files, modified 0 files, removed 0 files
+        Error: the command '$FAKE_FORMATTER_PATH --fail --stdout foo --tee A' failed 1 time(s).
+        [EOF]
+        [exit status: 1]
+        "
+
+    );});
+
+    // Rewriting the commit preserves its change ID, and the command's changes are
+    // retained despite its failure.
+    assert_eq!(get_log_output(&work_dir), log_before);
+    assert_eq!(work_dir.read_file("A"), "foo");
+}
+
 /// `jj run --passthrough` must fail fast: once a command exits non-zero it
 /// should stop, not keep running the command against every remaining revision.
 /// `--passthrough` forces a single job, so the revisions run sequentially and
@@ -1475,7 +1531,7 @@ fn test_run_restore_descendants_preserves_content() {
     index 7898192261..6178079822 100644
     --- a/file
     +++ b/file
-    @@ -1,1 +1,1 @@
+    @@ -1,1 +1,1 @@ b
     -a
     +b
     diff --git a/ran-rlvkpnrzqnoowoytxnquwvuryrwnrmlp.txt b/ran-rlvkpnrzqnoowoytxnquwvuryrwnrmlp.txt
@@ -1494,7 +1550,7 @@ fn test_run_restore_descendants_preserves_content() {
     index 6178079822..f2ad6c76f0 100644
     --- a/file
     +++ b/file
-    @@ -1,1 +1,1 @@
+    @@ -1,1 +1,1 @@ c
     -b
     +c
     diff --git a/ran-zsuskulnrvyrovkzqrwmxqlsskqntxvp.txt b/ran-zsuskulnrvyrovkzqrwmxqlsskqntxvp.txt
@@ -1985,6 +2041,45 @@ fn test_run_on_conflicted_commit() {
 }
 
 #[test]
+fn test_run_conflict_marker_style() {
+    let mut test_env = TestEnvironment::default();
+    let edit_script = test_env.set_up_fake_editor();
+    test_env.add_config(r#"ui.conflict-marker-style = "git""#);
+    test_env.run_jj_in(".", ["git", "init", "repo"]).success();
+    let work_dir = test_env.work_dir("repo");
+
+    create_commit_with_files(&work_dir, "base", &[], &[("file", "base\n")]);
+    create_commit_with_files(&work_dir, "a", &["base"], &[("file", "a\n")]);
+    create_commit_with_files(&work_dir, "b", &["base"], &[("file", "b\n")]);
+    create_commit_with_files(&work_dir, "conflict", &["a", "b"], &[]);
+
+    fs::write(&edit_script, "dump materialized\0write\nresolved\n").unwrap();
+    work_dir
+        .run_jj(&["run", "-r", "conflict", "--", &fake_editor_path(), "file"])
+        .success();
+    insta::assert_snapshot!(
+        fs::read_to_string(test_env.env_root().join("materialized")).unwrap(), @r#"
+    <<<<<<< zsuskuln 45537d53 "a"
+    a
+    ||||||| rlvkpnrz 1792382a "base"
+    base
+    =======
+    b
+    >>>>>>> royxmykx 89d1b299 "b"
+    "#);
+    insta::assert_snapshot!(work_dir.run_jj(&["resolve", "--list", "-r", "conflict"]), @"
+    ------- stderr -------
+    Error: No conflicts found at this revision
+    [EOF]
+    [exit status: 2]
+    ");
+    insta::assert_snapshot!(work_dir.run_jj(&["file", "show", "-r", "conflict", "file"]), @"
+    resolved
+    [EOF]
+    ");
+}
+
+#[test]
 fn test_run_touches_file_without_diff() {
     let mut test_env = TestEnvironment::default();
     let edit_script = test_env.set_up_fake_editor();
@@ -2095,7 +2190,7 @@ fn test_run_sparse() {
     work_dir.run_jj(&["commit", "-m", "B"]).success();
     work_dir.write_file("c", "");
     work_dir.run_jj(&["commit", "-m", "C"]).success();
-    insta::assert_snapshot!(get_log_output(&work_dir), @r"
+    insta::assert_snapshot!(get_log_output(&work_dir), @"
     @  zsuskulnrvyrovkzqrwmxqlsskqntxvp
     ○  kkmpptxzrspxrzommnulwmwkkqwworplC
     │
@@ -2110,18 +2205,18 @@ fn test_run_sparse() {
         .run_jj(&["run", "-r", "..@", "--", "ls"])
         .success()
         .stdout;
-    insta::assert_snapshot!(stdout, @r"
-        a
-        a
-        b
-        a
-        b
-        c
-        a
-        b
-        c
-        [EOF]
-        ");
+    insta::assert_snapshot!(stdout, @"
+    a
+    a
+    b
+    a
+    b
+    c
+    a
+    b
+    c
+    [EOF]
+    ");
 
     work_dir
         .run_jj(&["sparse", "set", "--clear", "--add", "a", "--add", "b"])
@@ -2131,31 +2226,31 @@ fn test_run_sparse() {
         .run_jj(&["run", "-r", "..@", "--", "ls"])
         .success()
         .stdout;
-    insta::assert_snapshot!(stdout, @r"
-        a
-        a
-        b
-        a
-        b
-        a
-        b
-        [EOF]
-        ");
+    insta::assert_snapshot!(stdout, @"
+    a
+    a
+    b
+    a
+    b
+    a
+    b
+    [EOF]
+    ");
 
     let stdout = work_dir
         .run_jj(&["run", "-r", "..@", "--sparse-patterns", "copy", "--", "ls"])
         .success()
         .stdout;
-    insta::assert_snapshot!(stdout, @r"
-        a
-        a
-        b
-        a
-        b
-        a
-        b
-        [EOF]
-        ");
+    insta::assert_snapshot!(stdout, @"
+    a
+    a
+    b
+    a
+    b
+    a
+    b
+    [EOF]
+    ");
 
     let stdout = work_dir
         .run_jj(&["run", "-r", "..@", "--sparse-patterns", "empty", "--", "ls"])
@@ -2167,16 +2262,16 @@ fn test_run_sparse() {
         .run_jj(&["run", "-r", "..@", "--sparse-patterns", "full", "--", "ls"])
         .success()
         .stdout;
-    insta::assert_snapshot!(stdout, @r"
-        a
-        a
-        b
-        a
-        b
-        c
-        a
-        b
-        c
-        [EOF]
-        ");
+    insta::assert_snapshot!(stdout, @"
+    a
+    a
+    b
+    a
+    b
+    c
+    a
+    b
+    c
+    [EOF]
+    ");
 }

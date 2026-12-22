@@ -119,11 +119,19 @@ The following functions are defined.
 * `json(value: Serialize) -> String`: Serialize `value` in JSON format. To
   serialize multiple values as a JSON object, use `json({key => value, ..})`.
   For example, `json({"commit_id" => commit_id, "tags" => tags})`.
-* `if(condition: Boolean, then: Any, [else: Any]) -> Any`:
-  Conditionally evaluates to `then` / `else` content.
-* `try(expr: Any, fallback: Any...) -> Any`: Evaluates each expression in order
-  and returns the first successful result. Suppresses preceding runtime errors,
-  but lets parsing errors (such as type errors) pass through.
+* `if(condition: Boolean, then, [else])`: Conditionally evaluates to `then` or
+  `else`. If `then` and `else` share the same type, the expression evaluates to
+  that type. Otherwise, the returned type is `Any`.
+* `try(expr, fallback...)`: Evaluates each expression in order and returns the
+  first successful result. Suppresses preceding runtime errors, but lets parsing
+  errors (such as type errors) pass through. If all arguments share the same
+  type, the expression evaluates to that type. Otherwise, the returned type is
+  `Any`.
+* `with(values..., |names...| body)`: Binds each value expression to its
+  respective lambda parameter, returning the lambda evaluated with the new name
+  bindings. The expressions are re-evaluated at every use of bound names, so
+  this is effectively the same as defining temporary template aliases with local
+  scoping rules.
 * `coalesce(content: Template...) -> Template`: Returns the first **non-empty**
   content.
 * `concat(content: Template...) -> Template`:
@@ -136,6 +144,11 @@ The following functions are defined.
   Surround **non-empty** content with texts such as parentheses.
 * `config(name: Stringify) -> Option<ConfigValue>`: Look up configuration
    value by `name`.
+* `revset(revset: Stringify) -> List<Commit>`: Evaluates [a revset](revsets.md).
+
+  The revset is evaluated once during template parsing if its value evaluates to
+  a constant string. Queries built from values that aren't yet known during
+  parsing, for example `self.change_id()`, are evaluated per call at runtime.
 * `git_web_url([remote: String]) -> String`: Best-effort conversion of a git
   remote URL to an HTTPS web URL. Defaults to the "origin" remote. Returns an
   empty string on failure. SSH host alias resolution is currently unsupported.
@@ -154,6 +167,9 @@ The following methods are defined.
 * `.original_line_number() -> Integer`: 1-based line number in the original commit.
 * `.first_line_in_hunk() -> Boolean`: False when the directly preceding line
   references the same commit.
+* `.hunk_index() -> Integer`: 0-based hunk index, incremented whenever the
+  directly preceding line references a different commit. Useful for things like
+  alternating colors per hunk using `hunk_index % 2 == 0`.
 
 ### `Any` type
 
@@ -238,10 +254,14 @@ _Conversion: `Boolean`: no, `Serialize`: yes, `Template`: yes_
 
 The following methods are defined.
 
-* `.normal_hex() -> String`: Normal hex representation (0-9a-f) instead of the
-  canonical "reversed" (z-k) representation.
-* `.short([len: Integer]) -> String`
-* `.shortest([min_len: Integer]) -> ShortestIdPrefix`: Shortest unique prefix.
+* `.normal_hex() -> String`: Returns the normal hex representation (`0-9a-f`)
+  instead of the canonical "reversed" (`z-k`) representation.
+* `.short([len: Integer]) -> String`: Returns a prefix of length `len`
+  (default 12) of the change ID. This is a plain string, so unique prefixes are
+  not labeled with colors; see `.shortest()`.
+* `.shortest([min_len: Integer]) -> ShortestIdPrefix`: Returns a prefix of
+  length `min_len` of the change ID, with the shortest unique prefix labeled.
+  If `min_len` is not given, defaults to only the shortest unique prefix.
 
 ### `Commit` type
 
@@ -287,7 +307,7 @@ This type cannot be printed. The following methods are defined.
   of this commit. May not be available for some commits.
 * `.immutable() -> Boolean`: True if the commit is included in [the set of
   immutable commits](config.md#set-of-immutable-commits).
-* `.contained_in(revset: StringLiteral) -> Boolean`: True if the commit is included in
+* `.contained_in(revset: Stringify) -> Boolean`: True if the commit is included in
   [the provided revset](revsets.md).
 * `.conflict() -> Boolean`: True if the commit contains merge conflicts.
 * `.empty() -> Boolean`: True if the commit modifies no files.
@@ -320,8 +340,12 @@ _Conversion: `Boolean`: no, `Serialize`: yes, `Template`: yes_
 
 The following methods are defined.
 
-* `.short([len: Integer]) -> String`
-* `.shortest([min_len: Integer]) -> ShortestIdPrefix`: Shortest unique prefix.
+* `.short([len: Integer]) -> String`: Returns a prefix of length `len`
+  (default 12) of the commit ID. This is a plain string, so unique prefixes are
+  not labeled with colors; see `.shortest()`.
+* `.shortest([min_len: Integer]) -> ShortestIdPrefix`: Returns a prefix of
+  length `min_len` of the commit ID, with the shortest unique prefix labeled.
+  If `min_len` is not given, defaults to only the shortest unique prefix.
 
 ### `CommitRef` type
 
@@ -336,9 +360,10 @@ The following methods are defined.
   conflicted](bookmarks.md#conflicts).
 * `.normal_target() -> Option<Commit>`: Target commit if the ref is not
   conflicted and points to a commit.
-* `.removed_targets() -> List<Commit>`: Old target commits if conflicted.
-* `.added_targets() -> List<Commit>`: New target commits. The list usually
-  contains one "normal" target.
+* `.removed_targets() -> List<Option<Commit>>`: Old target commits if
+  conflicted.
+* `.added_targets() -> List<Option<Commit>>`: New target commits. The list
+  usually contains one "normal" target.
 * `.tracked() -> Boolean`: True if the ref is tracked by a local ref. The local
   ref might have been deleted (but not pushed yet.)
 * `.tracking_present() -> Boolean`: True if the ref is tracked by a local ref,
@@ -693,8 +718,7 @@ A single-quoted string literal has no escape syntax. `'` can't be expressed
 inside a single-quoted string literal.
 
 String literals have their own type so that the value can be validated at parse
-time. For example, `contained_in(revset)` requires a literal so the revset can
-be parsed and checked before the template is evaluated.
+time.
 
 ### `StringPattern` type
 
@@ -725,7 +749,7 @@ The following methods are defined.
 
 * `.ago() -> String`: Format as relative timestamp.
 * `.format(format: Stringify) -> String`: Format with [the specified strftime-like
-  format string](https://docs.rs/chrono/latest/chrono/format/strftime/).
+  format string](https://docs.rs/jiff/latest/jiff/fmt/strtime/index.html).
 * `.utc() -> Timestamp`: Convert timestamp into UTC timezone.
 * `.local() -> Timestamp`: Convert timestamp into local timezone.
 * `.after(date: StringLiteral) -> Boolean`: True if the timestamp is exactly at or
@@ -801,6 +825,10 @@ This type cannot be printed. The following methods are defined.
 * `.normal_value() -> Option<TreeValue>`: The resolved value of the entry, or none
   if the entry is absent or conflicted. Here, "normal" means resolved, not just a
   regular file: symlinks, trees, and Git submodules are also included.
+* `.removed_values() -> List<Option<TreeValue>>`: Negative (`removes`) terms of
+  the entry if conflicted. Absent terms are `none`.
+* `.added_values() -> List<Option<TreeValue>>`: Positive (`adds`) terms of the
+  entry. The list usually contains one resolved value. Absent terms are `none`.
 * `.conflict() -> Boolean`: True if the entry is a merge conflict.
 * `.conflict_side_count() -> Integer`: Number of sides in the merge conflict (1 if not
   conflicted, 2 or more for multi-way merges).
@@ -814,7 +842,13 @@ _Conversion: `Boolean`: no, `Serialize`: no, `Template`: yes_
 
 A file, symlink, tree, or Git submodule value. Its default formatting is
 its full hexadecimal object ID. For a Git submodule, this is the recorded commit
-ID. No methods are defined.
+ID. The following methods are defined.
+
+* `.object_id() -> String`: Full hexadecimal object ID for files (`file_id`),
+  symlinks (`symlink_id`), trees (`tree_id`), or Git submodules (`commit_id`).
+* `.file_type() -> String`: One of `"file"`, `"symlink"`, `"tree"`, or
+  `"git-submodule"`.
+* `.executable() -> Boolean`: True if the value is an executable file.
 
 ### `WorkspaceRef` type
 
@@ -823,12 +857,36 @@ _Conversion: `Boolean`: no, `Serialize`: yes, `Template`: yes_
 The following methods are defined.
 
 * `.name() -> RefSymbol`: Returns the workspace name as a symbol.
+* `.current_workspace() -> Boolean`: Returns whether this is the current
+  workspace. This is slightly different than
+  `self.target().current_working_copy()` because multiple workspaces can point
+  to the same commit.
 * `.target() -> Commit`: Returns the working-copy commit of this workspace.
 * `.root() -> Option<FsPath>`: Returns the workspace root path, if the root path
   is recorded.
 
   This is optional because workspaces created before jj 0.38.0 did not record
   workspace root paths.
+
+## Redacted log output for bug reports
+
+Two built-in templates are useful for sharing log output in bug reports or
+support requests:
+
+```sh
+jj log -T builtin_log_redacted
+jj op log -T builtin_op_log_redacted
+```
+
+`builtin_log_redacted` keeps the commit graph, change IDs, commit IDs,
+timestamps, and structural labels such as empty, immutable, or conflicted, but
+replaces commit descriptions with `(redacted)`. User, bookmark, tag, and
+workspace names are replaced with stable hashed labels such as `user-0a1b` or
+`workspace-0a1b@`.
+
+`builtin_op_log_redacted` keeps the operation graph, operation IDs, operation
+descriptions, and timestamps. User and workspace names are replaced with stable
+hashed labels, and operation attributes are replaced with `(redacted)`.
 
 ## Color labels
 
@@ -854,6 +912,14 @@ jj op log -T 'self.id().short()' --color=debug
 This can be useful if you are trying to figure out whether or not a label is
 present or which labels you should define or override colors for to get the
 output that you want.
+
+When a function returns a value from one of its arguments, the selected value
+can retain that argument's automatic labels. For example, `if(condition,
+author.name(), committer.name())` retains the labels of the selected branch.
+Calling a method on the returned value drops those labels and adds the new
+method's label. For example, `if(condition, author.name(),
+committer.name()).upper()` has the "upper" label, but not the selected branch's
+"author name" or "committer name" labels.
 
 Additionally, you can **manually** insert arbitrary labels using the
 `label(label, content)` function. For example,

@@ -27,37 +27,37 @@ use std::sync::Mutex;
 
 use futures::StreamExt as _;
 use futures::TryStreamExt as _;
-use futures::executor::block_on_stream;
 use futures::future::try_join_all;
 use itertools::Itertools as _;
+use jj_core::backend::BackendError;
+use jj_core::backend::BackendResult;
+use jj_core::backend::ChangeId;
+use jj_core::backend::CommitId;
+use jj_core::backend::Signature;
+use jj_core::backend::Timestamp;
+use jj_core::backend::TreeId;
+use jj_core::commit::Commit;
+use jj_core::conflict_labels::ConflictLabels;
+use jj_core::index::IndexError;
+use jj_core::merge::Merge;
+use jj_core::merge::MergeBuilder;
+use jj_core::merge::SameChange;
+use jj_core::merged_tree::MergedTree;
+use jj_core::revset_backend::RevsetEvaluationError;
+use jj_core::store::Store;
 use thiserror::Error;
 
-use crate::backend::BackendError;
-use crate::backend::BackendResult;
-use crate::backend::ChangeId;
-use crate::backend::CommitId;
-use crate::backend::Signature;
-use crate::backend::TreeId;
-use crate::commit::Commit;
-use crate::conflict_labels::ConflictLabels;
 use crate::evolution::WalkPredecessorsError;
 use crate::evolution::walk_predecessors;
 use crate::graph_dominators::FlowGraph;
 use crate::graph_dominators::SimpleDirectedGraph;
 use crate::graph_dominators::ValueCache;
-use crate::index::IndexError;
-use crate::merge::Merge;
-use crate::merge::MergeBuilder;
-use crate::merge::SameChange;
-use crate::merged_tree::MergedTree;
 use crate::repo::MutableRepo;
 use crate::repo::ReadonlyRepo;
 use crate::repo::Repo as _;
 use crate::revset::ResolvedRevsetExpression;
-use crate::revset::RevsetEvaluationError;
 use crate::revset::RevsetExpression;
 use crate::rewrite::merge_commit_trees_no_resolve;
-use crate::store::Store;
 
 /// Maps change-ids to commits with that change-id.
 pub type CommitsByChangeId = BTreeMap<ChangeId, Vec<Commit>>;
@@ -270,17 +270,15 @@ impl TruncatedEvolutionGraph {
         let mut to_visit = HashSet::with_capacity(divergent_commit_ids.len());
         to_visit.extend(divergent_commit_ids.iter().cloned());
 
-        let evolution_nodes = block_on_stream(
-            walk_predecessors(&repo, divergent_commit_ids.as_slice()).boxed_local(),
-        );
+        let mut evolution_nodes =
+            walk_predecessors(&repo, divergent_commit_ids.as_slice()).boxed_local();
 
         // These are the commits in the graph that have no predecessors. Typically
         // there is exactly one entry in initial_nodes (the first commit for the
         // change-id).
         let mut initial_nodes = vec![];
 
-        for node in evolution_nodes {
-            let entry = node?;
+        while let Some(entry) = evolution_nodes.try_next().await? {
             let commit_id = entry.commit.id();
             if *entry.commit.change_id() != divergent_change_id {
                 // Skip commits with unrelated change ids.
@@ -321,6 +319,7 @@ impl TruncatedEvolutionGraph {
                 to_visit.extend(predecessors);
             }
         }
+        drop(evolution_nodes);
 
         validate(
             !initial_nodes.is_empty(),
@@ -379,7 +378,18 @@ async fn converge_author(
     let excluded_divergent_commits = HashSet::default();
     let (value_merge, base_commit) =
         create_value_merge(graph, &excluded_divergent_commits, value_fn).await?;
+    // Keep this resolution so a one-sided timestamp edit, and the same new
+    // timestamp written on every side, still win before the projection below.
     if let Some(value) = value_merge.resolve_trivial(SameChange::Accept) {
+        return Ok(ConvergedAttribute::Solved(value.clone()));
+    }
+
+    // `Signature` equality includes the timestamp, so two rewrites of the same
+    // name and email stay conflicted. Project each term onto the earliest
+    // timestamp for that name and email and try again. A real name or email
+    // conflict is still unsolved.
+    let projected = project_author_to_earliest_timestamp(&value_merge);
+    if let Some(value) = projected.resolve_trivial(SameChange::Accept) {
         Ok(ConvergedAttribute::Solved(value.clone()))
     } else {
         Ok(ConvergedAttribute::Unsolved {
@@ -387,6 +397,23 @@ async fn converge_author(
             excluded_divergent_commits: HashSet::default(),
         })
     }
+}
+
+// Projects each signature onto the earliest timestamp of its name and email.
+fn project_author_to_earliest_timestamp(merge: &Merge<Signature>) -> Merge<Signature> {
+    let mut earliest_by_identity = HashMap::<(&str, &str), Timestamp>::new();
+    for signature in merge {
+        earliest_by_identity
+            .entry((&signature.name, &signature.email))
+            .and_modify(|earliest| *earliest = std::cmp::min(*earliest, signature.timestamp))
+            .or_insert(signature.timestamp);
+    }
+
+    merge.map(|signature| Signature {
+        timestamp: earliest_by_identity[&(signature.name.as_str(), signature.email.as_str())],
+        name: signature.name.clone(),
+        email: signature.email.clone(),
+    })
 }
 
 async fn converge_description(
@@ -712,7 +739,7 @@ async fn rebase_tree_onto_solution_parents(
     ));
     // Remove
     terms.push((
-        c.parent_tree_no_resolve(repo.as_ref()).await?,
+        c.parent_tree_no_resolve(repo.index()).await?,
         c.parents_conflict_label().await?,
     ));
     // Add

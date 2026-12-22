@@ -91,11 +91,16 @@ y) | z` or `x & (y | z)`.
    * `..x`: Ancestors of `x`, including the commits in `x` itself, but excluding
      the root commit. Shorthand for `root()..x`. Equivalent to `::x ~ root()`.
    * `x::y`: Descendants of `x` that are also ancestors of `y`. Equivalent
-      to `x:: & ::y`. This is what `git log` calls `--ancestry-path x..y`.
+     to `x:: & ::y`. For single commits `x` and `y`, this is similar to
+     `git log --ancestry-path x..y`, except that Git excludes `x` itself.
+
+     This is called the DAG (directed acyclic graph) range operator.
    * `x..y`: Ancestors of `y` that are not also ancestors of `x`. Equivalent to
      `::y ~ ::x`. This is what `git log` calls `x..y` (i.e. the same as we call it).
      Note that this is *not* a "path" between `x` and `y` in the commit graph -- `x`
      and `y` do not need to be related by ancestry.
+
+     This is called the range operator.
    * `::`: All visible commits in the repo. Equivalent to `all()`, and
      `root()::visible_heads()` if no hidden revisions are mentioned.
    * `..`: All visible commits in the repo, but excluding the root commit.
@@ -293,6 +298,11 @@ revsets (expressions) as arguments.
   bookmarks `push-123` and `repushed` but not the bookmark `main`. If a bookmark
   is in a conflicted state, all its possible targets are included.
 
+* `remote_bookmark(name@remote)`: The target of a single remote bookmark.
+  Unlike `name@remote`, this never matches a tag. It is an error if the
+  bookmark does not exist or is conflicted. The literal `name@remote` form
+  inside `remote_bookmark()` is not subject to alias expansion.
+
 * `remote_bookmarks([name_pattern], [[remote=]remote_pattern])`: All remote
   bookmarks targets across all remotes. If just the `name_pattern` is specified,
   the bookmarks whose names match the given [string pattern](#string-patterns)
@@ -356,6 +366,10 @@ revsets (expressions) as arguments.
   that are also common ancestors of all commits in `x`. It is equivalent to
   the revset `heads(::x_1 & ::x_2 & ... & ::x_N)`, where `x_{1..N}` are commits
   in `x`. If `x` resolves to a single commit, `fork_point(x)` resolves to `x`.
+
+  `fork_point(x | y)` is what `git merge-base x y` calculates (but unlike `git
+  merge-base --fork-point`, the `fork_point()` function does *not* take a
+  bookmark's history into account).
 
 * `merge_point(x)`: The merge point of all commits in `x`. Similar to the fork
   point, the merge point is the common descendant(s) of all commits in `x` which

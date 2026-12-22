@@ -311,7 +311,7 @@ fn test_git_init_external_import_trunk(bare: bool) -> TestResult {
     insta::assert_snapshot!(output, @r#"
     ------- stderr -------
     Done importing changes from the underlying Git repo.
-    Setting the revset alias `trunk()` to `trunk@origin`.
+    Setting the revset alias `trunk()` to `remote_bookmark(trunk@origin)`.
     Working copy  (@) now at: sqpuoqvx ed6b5138 (empty) (no description set)
     Parent commit (@-)      : nntyzxmz e80a42cc my-bookmark trunk@origin | My commit message
     Added 1 files, modified 0 files, removed 0 files
@@ -325,7 +325,7 @@ fn test_git_init_external_import_trunk(bare: bool) -> TestResult {
     let output = work_dir.run_jj(["config", "list", "--repo", "revset-aliases.\"trunk()\""]);
     insta::allow_duplicates! {
         insta::assert_snapshot!(output, @r#"
-        revset-aliases."trunk()" = "trunk@origin"
+        revset-aliases."trunk()" = "remote_bookmark(trunk@origin)"
         [EOF]
         "#);
     }
@@ -387,7 +387,7 @@ fn test_git_init_external_import_trunk_upstream_takes_precedence() -> TestResult
     insta::assert_snapshot!(output, @r#"
     ------- stderr -------
     Done importing changes from the underlying Git repo.
-    Setting the revset alias `trunk()` to `develop@upstream`.
+    Setting the revset alias `trunk()` to `remote_bookmark(develop@upstream)`.
     Working copy  (@) now at: sqpuoqvx ed6b5138 (empty) (no description set)
     Parent commit (@-)      : nntyzxmz e80a42cc develop@upstream my-bookmark trunk@origin | My commit message
     Added 1 files, modified 0 files, removed 0 files
@@ -401,7 +401,7 @@ fn test_git_init_external_import_trunk_upstream_takes_precedence() -> TestResult
     let output = work_dir.run_jj(["config", "list", "--repo", "revset-aliases.\"trunk()\""]);
     insta::allow_duplicates! {
         insta::assert_snapshot!(output, @r#"
-        revset-aliases."trunk()" = "develop@upstream"
+        revset-aliases."trunk()" = "remote_bookmark(develop@upstream)"
         [EOF]
         "#);
     }
@@ -435,7 +435,7 @@ fn test_git_init_external_non_existent_git_directory() {
     Caused by:
     1: Failed to open git repository
     2: "$TEST_ENV/repo" does not appear to be a git repository
-    3: Missing HEAD at '.git/HEAD'
+    3: Missing HEAD at ".git/HEAD"
     [EOF]
     [exit status: 1]
     "#);
@@ -979,6 +979,57 @@ fn test_git_init_colocated_via_flag_git_dir_exists() {
 }
 
 #[test]
+fn test_git_init_colocated_unsupported_ref_storage_reftable() {
+    let test_env = TestEnvironment::default();
+    let work_dir = test_env.work_dir("repo");
+    init_git_repo(work_dir.root(), false);
+    // Simulate unsupported ref storage backend (e.g. reftable writes "ref: refs/heads/.invalid\n")
+    work_dir.write_file(".git/HEAD", "ref: refs/heads/.invalid\n");
+
+    let output = test_env.run_jj_in(".", ["git", "init", "--colocate", "repo"]);
+    insta::assert_snapshot!(output, @r#"
+    ------- stderr -------
+    Error: Failed to open git repository
+    Caused by:
+    1: The reference at "HEAD" could not be decoded
+    2: Could not decode reference, input="ref: refs/heads/.invalid\n"
+    3: This reference uses an unsupported storage backend, such as reftable
+    [EOF]
+    [exit status: 1]
+    "#);
+
+    assert!(!work_dir.root().join(".jj").exists());
+}
+
+#[test]
+fn test_git_import_colocated_unsupported_ref_storage_reftable() {
+    let test_env = TestEnvironment::default();
+    let work_dir = test_env.work_dir("repo");
+    init_git_repo(work_dir.root(), false);
+    work_dir.run_jj(["git", "init", "--colocate"]).success();
+
+    // Simulate backend migration to reftable (e.g. `git refs migrate --ref-format=reftable`)
+    work_dir.write_file(".git/HEAD", "ref: refs/heads/.invalid\n");
+
+    // Loading the repo without importing git refs succeeds.
+    work_dir
+        .run_jj(["status", "--ignore-working-copy"])
+        .success();
+
+    let output = work_dir.run_jj(["status"]);
+    insta::assert_snapshot!(output, @r#"
+    ------- stderr -------
+    Error: Failed to import refs from underlying Git repo
+    Caused by:
+    1: The reference at "HEAD" could not be decoded
+    2: Could not decode reference, input="ref: refs/heads/.invalid\n"
+    3: This reference uses an unsupported storage backend, such as reftable
+    [EOF]
+    [exit status: 1]
+    "#);
+}
+
+#[test]
 fn test_git_init_colocated_via_config_git_dir_exists() {
     let test_env = TestEnvironment::default();
     let work_dir = test_env.work_dir("repo");
@@ -1231,7 +1282,7 @@ fn test_git_init_with_invalid_gitlink() {
     Caused by:
     1: Failed to open git repository
     2: "$TEST_ENV/repo/.git" does not appear to be a git repository
-    3: Format should be 'gitdir: <path>', but got, "input"="invalid"
+    3: Format should be 'gitdir: <path>', but got, input="invalid"
     [EOF]
     [exit status: 1]
     "#);
@@ -1243,7 +1294,7 @@ fn test_git_init_with_invalid_gitlink() {
     Caused by:
     1: Failed to open git repository
     2: "$TEST_ENV/repo/.git" does not appear to be a git repository
-    3: Format should be 'gitdir: <path>', but got, "input"="invalid"
+    3: Format should be 'gitdir: <path>', but got, input="invalid"
     [EOF]
     [exit status: 1]
     "#);

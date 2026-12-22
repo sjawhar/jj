@@ -1,14 +1,14 @@
-use jj_lib::backend::MillisSinceEpoch;
-use jj_lib::backend::Signature;
-use jj_lib::backend::Timestamp;
-use jj_lib::config::ConfigLayer;
-use jj_lib::config::ConfigSource;
+use jj_config::config::ConfigLayer;
+use jj_config::config::ConfigSource;
+use jj_config::settings::SignBehavior;
+use jj_config::settings::UserSettings;
+use jj_core::backend::MillisSinceEpoch;
+use jj_core::backend::Signature;
+use jj_core::backend::Timestamp;
+use jj_core::signing::SigStatus;
+use jj_core::signing::Signer;
+use jj_core::signing::Verification;
 use jj_lib::repo::Repo as _;
-use jj_lib::settings::SignBehavior;
-use jj_lib::settings::UserSettings;
-use jj_lib::signing::SigStatus;
-use jj_lib::signing::Signer;
-use jj_lib::signing::Verification;
 use jj_lib::test_signing_backend::TestSigningBackend;
 use pollster::FutureExt as _;
 use test_case::test_case;
@@ -108,7 +108,7 @@ fn keep_on_rewrite(backend: TestRepoBackend) -> TestResult {
 
     let mut tx = repo.start_transaction();
     let mut_repo = tx.repo_mut();
-    let rewritten = mut_repo.rewrite_commit(&commit).write_unwrap();
+    let rewritten = mut_repo.rewrite_commit(&commit).block_on().write_unwrap();
 
     let commit = repo.store().get_commit(rewritten.id())?;
     assert_eq!(commit.verification()?, good_verification());
@@ -135,6 +135,7 @@ fn manual_drop_on_rewrite(backend: TestRepoBackend) -> TestResult {
     let mut_repo = tx.repo_mut();
     let rewritten = mut_repo
         .rewrite_commit(&commit)
+        .block_on()
         .set_sign_behavior(SignBehavior::Drop)
         .write_unwrap();
 
@@ -204,7 +205,10 @@ fn drop_behavior(backend: TestRepoBackend) -> TestResult {
 
     let mut tx = repo.start_transaction();
     let mut_repo = tx.repo_mut();
-    let rewritten = mut_repo.rewrite_commit(&original_commit).write_unwrap();
+    let rewritten = mut_repo
+        .rewrite_commit(&original_commit)
+        .block_on()
+        .write_unwrap();
 
     let rewritten_commit = repo.store().get_commit(rewritten.id())?;
     assert_eq!(rewritten_commit.verification()?, None);

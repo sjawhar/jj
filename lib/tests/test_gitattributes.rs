@@ -17,7 +17,7 @@ use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPath;
 use jj_lib::repo_path::RepoPathComponent;
 use jj_lib::tree::Tree;
-use jj_lib::working_copy::WorkingCopyFreshness;
+use jj_lib::workspace::WorkingCopyFreshness;
 use pollster::FutureExt as _;
 use test_case::test_case;
 use testutils::TestRepo;
@@ -685,7 +685,7 @@ fn test_gitattr_filter_snapshot() {
         .path_value(file_repo_path)
         .block_on()
         .unwrap()
-        .to_file_merge()
+        .to_file_id_merge()
         .unwrap()
         .into_resolved()
         .unwrap()
@@ -750,7 +750,7 @@ fn test_gitattr_filter_snapshot_optional_filter_failed() {
         .path_value(file_repo_path)
         .block_on()
         .unwrap()
-        .to_file_merge()
+        .to_file_id_merge()
         .unwrap()
         .into_resolved()
         .unwrap()

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::io::Write as _;
 use std::sync::Arc;
@@ -28,9 +29,12 @@ use jj_lib::git::GitSubprocessOptions;
 use jj_lib::merge::Diff;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
+use jj_lib::revset::RemoteRefSymbolExpression;
 use jj_lib::revset::RevsetExpression;
+use jj_lib::settings::SignBehavior;
 use jj_lib::settings::UserSettings;
 use jj_lib::store::Store;
+use jj_lib::str_util::StringExpression;
 use jj_lib::trailer::Trailer;
 use jj_lib::trailer::parse_description_trailers;
 use percent_encoding::NON_ALPHANUMERIC;
@@ -50,8 +54,9 @@ use crate::ui::Ui;
 /// Upload changes to Gerrit for code review, or update existing changes
 ///
 /// Uploading a set of revisions to Gerrit creates a single "change" for each
-/// revision included in the revset and all their mutable ancestors. These
-/// changes will then be available for review on your Gerrit instance.
+/// revision included in the revset and all their ancestors that are not
+/// already on the remote. These changes will then be available for review on
+/// your Gerrit instance. All of the uploaded revisions must be mutable.
 ///
 /// If a change already exists for a given revision (i.e. it contains the
 /// same `Change-Id`), this command will update the contents of the existing
@@ -454,7 +459,7 @@ pub async fn cmd_gerrit_upload(
             }
             // This distinguishes between the "squash workflow" and "edit workflow".
             Some(commit) => {
-                let revisions = if commit.description().is_empty() {
+                if commit.description().is_empty() {
                     let parents = commit.parent_ids();
                     if parents.len() != 1 {
                         return Err(user_error(
@@ -471,43 +476,64 @@ pub async fn cmd_gerrit_upload(
                 } else {
                     writeln!(ui.status(), "No revision provided. Defaulting to @")?;
                     vec![commit.id().clone()]
-                };
-
-                workspace_command.check_rewritable(&revisions).await?;
-                revisions
+                }
             }
         }
     } else {
-        let target_expr = workspace_command
-            .parse_union_revsets(ui, &args.revisions)?
-            .resolve()?;
         workspace_command
-            .check_rewritable_expr(&target_expr)
-            .await?;
-        target_expr
+            .parse_union_revsets(ui, &args.revisions)?
+            .resolve()
+            .await?
             .evaluate(workspace_command.repo().as_ref())?
             .stream()
             .try_collect()
             .await?
     };
-    if revisions.is_empty() {
-        writeln!(ui.status(), "No revisions to upload.")?;
-        return Ok(());
-    }
+    let remote = calculate_push_remote(
+        workspace_command.repo().store(),
+        command.settings(),
+        args.remote.as_deref(),
+    )?;
 
     // If you have the changes main -> A -> B, then `jj gerrit upload -r B`
     // uploads both A and B. Thus, we need to ensure that A also has a
-    // `Change-Id` trailer.
-    // We make an assumption here that all immutable commits already have a
-    // `Change-Id` trailer.
+    // `Change-Id` trailer. Commits that are already on the remote don't need
+    // one.
+    let on_remote = RevsetExpression::remote_bookmarks(
+        RemoteRefSymbolExpression {
+            name: StringExpression::all(),
+            remote: StringExpression::exact(&remote),
+        },
+        None,
+    )
+    .union(&RevsetExpression::root());
     let to_upload: Vec<Commit> = workspace_command
-        .attach_revset_evaluator(
-            workspace_command
-                .env()
-                .immutable_expression()
-                .range(&RevsetExpression::commits(revisions.clone())),
-        )
-        .evaluate_to_commits()?
+        .attach_revset_evaluator(on_remote.range(&RevsetExpression::commits(revisions.clone())))
+        .evaluate_to_commits()
+        .await?
+        .try_collect()
+        .await?;
+    if to_upload.is_empty() {
+        writeln!(ui.status(), "No revisions to upload.")?;
+        return Ok(());
+    }
+    workspace_command
+        .check_rewritable(to_upload.iter().map(|commit| commit.id()))
+        .await?;
+
+    // Evaluate against local commits before adding trailers or rewriting parents.
+    let sign_on_upload = workspace_command.parse_revset(
+        ui,
+        &RevisionArg::from(command.settings().get_string("revsets.git-sign-on-push")?),
+    )?;
+    let commits_to_sign: HashSet<CommitId> = workspace_command
+        .attach_revset_evaluator(sign_on_upload.expression().intersection(
+            &RevsetExpression::commits(
+                to_upload.iter().map(|commit| commit.id().clone()).collect(),
+            ),
+        ))
+        .evaluate_to_commit_ids()
+        .await?
         .try_collect()
         .await?;
 
@@ -527,12 +553,11 @@ pub async fn cmd_gerrit_upload(
         .map_err(internal_error)?;
 
     let subprocess_options = GitSubprocessOptions::from_settings(command.settings())?;
-    let remote = calculate_push_remote(&store, command.settings(), args.remote.as_deref())?;
     let remote_branch = calculate_push_ref(command.settings(), args.remote_branch.clone())?;
 
     // Immediately error and reject any commits that shouldn't be uploaded.
     for commit in &to_upload {
-        if commit.is_empty(tx.repo_mut()).await? {
+        if commit.parent_ids().len() == 1 && commit.is_empty(tx.repo_mut().index()).await? {
             return Err(user_error(format!(
                 "Refusing to upload revision {} because it is empty",
                 short_change_hash(commit.change_id())
@@ -623,7 +648,9 @@ pub async fn cmd_gerrit_upload(
             .map(|id| old_to_new.get(id).map_or(id, |p| p.id()).clone())
             .collect();
 
-        if new_description == original_commit.description()
+        let sign_commit = !args.dry_run && commits_to_sign.contains(original_commit.id());
+        if !sign_commit
+            && new_description == original_commit.description()
             && new_parents == original_commit.parent_ids()
         {
             // map the old commit to itself
@@ -633,19 +660,23 @@ pub async fn cmd_gerrit_upload(
 
         // rewrite the set of parents to point to the commits that were
         // previously rewritten in toposort order
-        let new_commit = tx
+        let mut commit_builder = tx
             .repo_mut()
             .rewrite_commit(&original_commit)
+            .await
             .set_description(new_description)
             .set_parents(new_parents)
             // Set the timestamp back to the timestamp of the original commit.
             // Otherwise, `jj gerrit upload @ && jj gerrit upload @` will upload
             // two patch sets with the only difference being the timestamp.
             .set_committer(original_commit.committer().clone())
-            .set_author(original_commit.author().clone())
-            .write()
-            .await?;
-
+            .set_author(original_commit.author().clone());
+        if sign_commit {
+            commit_builder = commit_builder.set_sign_behavior(SignBehavior::Force);
+        }
+        // Signing can reproduce the original commit ID. These upload-only commits
+        // don't need rewrite tracking, which requires a new commit ID.
+        let new_commit = commit_builder.detach().write_hidden().await?;
         old_to_new.insert(original_commit.id().clone(), new_commit);
     }
 
@@ -713,6 +744,7 @@ pub async fn cmd_gerrit_upload(
             git::GitPushError::NoSuchRemote(_)
             | git::GitPushError::RemoteName(_)
             | git::GitPushError::UnexpectedBackend(_) => user_error(err),
+            git::GitPushError::Subprocess(_) if err.is_object_format_mismatch() => err.into(),
             git::GitPushError::Subprocess(_) => {
                 user_error_with_message("Internal git error while pushing to gerrit", err)
             }

@@ -96,6 +96,13 @@ impl Mmap {
             let file = std::fs::File::open(path)?;
             // SAFETY: as for gix-pack's own mapping, nothing writes into a pack
             // or an index file once it exists.
+            // On Windows, a copy-on-write view is charged against the system
+            // commit limit in full when it is created, so a pack larger than
+            // the available commit fails to map; a plain read-only view costs
+            // no commit (gix-pack 0.77 maps the same way).
+            #[cfg(windows)]
+            let map = unsafe { memmap2::MmapOptions::new().map(&file)? };
+            #[cfg(not(windows))]
             let map = unsafe { memmap2::MmapOptions::new().map_copy_read_only(&file)? };
             Ok(Self { map })
         }

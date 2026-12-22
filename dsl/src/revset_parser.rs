@@ -42,6 +42,7 @@ use crate::dsl_util::AliasExpandError;
 use crate::dsl_util::AliasExpandableExpression;
 use crate::dsl_util::AliasId;
 use crate::dsl_util::AliasesMap;
+use crate::dsl_util::DepthRole;
 use crate::dsl_util::Diagnostics;
 use crate::dsl_util::ExpressionFolder;
 use crate::dsl_util::FoldableExpression;
@@ -59,6 +60,8 @@ mod private {
     pub struct RevsetParser;
 }
 
+const MAX_TREE_DEPTH: usize = 256;
+
 const STRING_LITERAL_PARSER: StringLiteralParser<Rule> = StringLiteralParser {
     content_rule: Rule::string_content,
     escape_rule: Rule::string_escape,
@@ -66,7 +69,7 @@ const STRING_LITERAL_PARSER: StringLiteralParser<Rule> = StringLiteralParser {
 const FUNCTION_CALL_PARSER: FunctionCallParser<Rule> = FunctionCallParser {
     function_name_rule: Rule::function_name,
     function_arguments_rule: Rule::function_arguments,
-    keyword_argument_rule: Rule::keyword_argument,
+    argument_rule: Rule::argument,
     argument_name_rule: Rule::strict_identifier,
     argument_value_rule: Rule::expression,
 };
@@ -77,13 +80,68 @@ impl Rule {
     fn is_compat(&self) -> bool {
         matches!(
             self,
-            Self::compat_parents_op
-                | Self::compat_dag_range_op
-                | Self::compat_dag_range_pre_op
-                | Self::compat_dag_range_post_op
-                | Self::compat_add_op
-                | Self::compat_sub_op
+            Self::compat_parents_op | Self::compat_add_op | Self::compat_sub_op
         )
+    }
+
+    /// How this rule contributes to the estimated AST depth.
+    fn depth_role(self) -> DepthRole {
+        match self {
+            Self::EOI => DepthRole::Ignore,
+            Self::whitespace => DepthRole::Ignore,
+            Self::identifier_part => DepthRole::Ignore,
+            Self::identifier => DepthRole::Ignore,
+            Self::strict_identifier_part => DepthRole::Ignore,
+            Self::strict_identifier => DepthRole::Ignore,
+            Self::symbol => DepthRole::Ignore,
+            Self::string_escape => DepthRole::Ignore,
+            Self::string_content_char => DepthRole::Ignore,
+            Self::string_content => DepthRole::Ignore,
+            Self::string_literal => DepthRole::Ignore,
+            Self::raw_string_content => DepthRole::Ignore,
+            Self::raw_string_literal => DepthRole::Ignore,
+            Self::at_op => DepthRole::Ignore, // "@", "<name>@", or "<name>@<remote>" symbol
+            Self::pattern_kind_op => DepthRole::Nest,
+            Self::parents_op => DepthRole::Nest,
+            Self::children_op => DepthRole::Nest,
+            Self::compat_parents_op => DepthRole::Nest,
+            Self::dag_range_op => DepthRole::Nest,
+            Self::dag_range_pre_op => DepthRole::Nest,
+            Self::dag_range_post_op => DepthRole::Nest,
+            Self::dag_range_all_op => DepthRole::Ignore, // nullary "::"
+            Self::range_op => DepthRole::Nest,
+            Self::range_pre_op => DepthRole::Nest,
+            Self::range_post_op => DepthRole::Nest,
+            Self::range_all_op => DepthRole::Ignore, // nullary ".."
+            Self::range_ops => DepthRole::Ignore,
+            Self::range_pre_ops => DepthRole::Ignore,
+            Self::range_post_ops => DepthRole::Ignore,
+            Self::range_all_ops => DepthRole::Ignore,
+            Self::negate_op => DepthRole::Nest,
+            Self::union_op => DepthRole::Separate, // chained unions are flattened
+            Self::intersection_op => DepthRole::Nest,
+            Self::difference_op => DepthRole::Nest,
+            Self::compat_add_op => DepthRole::Nest,
+            Self::compat_sub_op => DepthRole::Nest,
+            Self::infix_op => DepthRole::Ignore, // silent grouping rule
+            Self::function => DepthRole::Ignore,
+            Self::function_name => DepthRole::Ignore,
+            Self::argument => DepthRole::Ignore,
+            Self::function_arguments => DepthRole::Ignore,
+            Self::formal_parameters => DepthRole::Ignore,
+            Self::pattern => DepthRole::Ignore,
+            Self::pattern_value_expression => DepthRole::Ignore,
+            Self::remote_bookmark => DepthRole::Ignore,
+            Self::primary => DepthRole::Ignore,
+            Self::neighbors_expression => DepthRole::Ignore,
+            Self::range_expression => DepthRole::Ignore,
+            Self::expression => DepthRole::Nest, // ( expression )
+            Self::program => DepthRole::Ignore,
+            Self::symbol_name => DepthRole::Ignore,
+            Self::function_alias_declaration => DepthRole::Ignore,
+            Self::pattern_alias_declaration => DepthRole::Ignore,
+            Self::alias_declaration => DepthRole::Ignore,
+        }
     }
 
     fn to_symbol(self) -> Option<&'static str> {
@@ -110,9 +168,6 @@ impl Rule {
             | Self::dag_range_pre_op
             | Self::dag_range_post_op
             | Self::dag_range_all_op => Some("::"),
-            Self::compat_dag_range_op
-            | Self::compat_dag_range_pre_op
-            | Self::compat_dag_range_post_op => Some(":"),
             Self::range_op => Some(".."),
             Self::range_pre_op | Self::range_post_op | Self::range_all_op => Some(".."),
             Self::range_ops => None,
@@ -128,12 +183,12 @@ impl Rule {
             Self::infix_op => None,
             Self::function => None,
             Self::function_name => None,
-            Self::keyword_argument => None,
             Self::argument => None,
             Self::function_arguments => None,
             Self::formal_parameters => None,
             Self::pattern => None,
             Self::pattern_value_expression => None,
+            Self::remote_bookmark => None,
             Self::primary => None,
             Self::neighbors_expression => None,
             Self::range_expression => None,
@@ -165,12 +220,6 @@ pub struct RevsetParseError {
 pub enum RevsetParseErrorKind {
     #[error("Syntax error")]
     SyntaxError,
-    #[error("`{op}` is not a prefix operator")]
-    NotPrefixOperator {
-        op: String,
-        similar_op: String,
-        description: String,
-    },
     #[error("`{op}` is not a postfix operator")]
     NotPostfixOperator {
         op: String,
@@ -334,6 +383,8 @@ pub enum ExpressionKind<'i> {
     Pattern(Box<PatternNode<'i>>),
     /// `<name>@<remote>`
     RemoteSymbol(RemoteRefSymbolBuf),
+    /// `remote_bookmark(<name>@<remote>)`
+    RemoteBookmark(RemoteRefSymbolBuf),
     /// `<name>@`
     AtWorkspace(String),
     /// `@`
@@ -364,6 +415,7 @@ impl<'i> FoldableExpression<'i> for ExpressionKind<'i> {
             Self::String(_) => Ok(self),
             Self::Pattern(pattern) => folder.fold_pattern(pattern, span),
             Self::RemoteSymbol(_)
+            | Self::RemoteBookmark(_)
             | ExpressionKind::AtWorkspace(_)
             | Self::AtCurrentWorkspace
             | Self::DagRangeAll
@@ -466,25 +518,13 @@ pub fn parse_program(revset_str: &str) -> Result<ExpressionNode<'_>, RevsetParse
     let mut pairs = RevsetParser::parse(Rule::program, revset_str)?;
     let first = pairs.next().unwrap();
     assert_eq!(first.as_rule(), Rule::expression);
+    dsl_util::validate_tree_depth(first.clone(), MAX_TREE_DEPTH, Rule::depth_role).map_err(
+        |pair| RevsetParseError::expression("Expression nesting limit exceeded", pair.as_span()),
+    )?;
     parse_expression_node(first)
 }
 
 fn parse_expression_node(pair: Pair<Rule>) -> Result<ExpressionNode, RevsetParseError> {
-    fn not_prefix_op(
-        op: &Pair<Rule>,
-        similar_op: impl Into<String>,
-        description: impl Into<String>,
-    ) -> RevsetParseError {
-        RevsetParseError::with_span(
-            RevsetParseErrorKind::NotPrefixOperator {
-                op: op.as_str().to_owned(),
-                similar_op: similar_op.into(),
-                description: description.into(),
-            },
-            op.as_span(),
-        )
-    }
-
     fn not_postfix_op(
         op: &Pair<Rule>,
         similar_op: impl Into<String>,
@@ -524,15 +564,9 @@ fn parse_expression_node(pair: Pair<Rule>) -> Result<ExpressionNode, RevsetParse
                 | Op::infix(Rule::compat_sub_op, Assoc::Left))
             .op(Op::prefix(Rule::negate_op))
             // Ranges can't be nested without parentheses. Associativity doesn't matter.
-            .op(Op::infix(Rule::dag_range_op, Assoc::Left)
-                | Op::infix(Rule::compat_dag_range_op, Assoc::Left)
-                | Op::infix(Rule::range_op, Assoc::Left))
-            .op(Op::prefix(Rule::dag_range_pre_op)
-                | Op::prefix(Rule::compat_dag_range_pre_op)
-                | Op::prefix(Rule::range_pre_op))
-            .op(Op::postfix(Rule::dag_range_post_op)
-                | Op::postfix(Rule::compat_dag_range_post_op)
-                | Op::postfix(Rule::range_post_op))
+            .op(Op::infix(Rule::dag_range_op, Assoc::Left) | Op::infix(Rule::range_op, Assoc::Left))
+            .op(Op::prefix(Rule::dag_range_pre_op) | Op::prefix(Rule::range_pre_op))
+            .op(Op::postfix(Rule::dag_range_post_op) | Op::postfix(Rule::range_post_op))
             // Neighbors
             .op(Op::postfix(Rule::parents_op)
                 | Op::postfix(Rule::children_op)
@@ -552,7 +586,6 @@ fn parse_expression_node(pair: Pair<Rule>) -> Result<ExpressionNode, RevsetParse
             let op_kind = match op.as_rule() {
                 Rule::negate_op => UnaryOp::Negate,
                 Rule::dag_range_pre_op => UnaryOp::DagRangePre,
-                Rule::compat_dag_range_pre_op => Err(not_prefix_op(&op, "::", "ancestors"))?,
                 Rule::range_pre_op => UnaryOp::RangePre,
                 r => panic!("unexpected prefix operator rule {r:?}"),
             };
@@ -564,7 +597,6 @@ fn parse_expression_node(pair: Pair<Rule>) -> Result<ExpressionNode, RevsetParse
         .map_postfix(|lhs, op| {
             let op_kind = match op.as_rule() {
                 Rule::dag_range_post_op => UnaryOp::DagRangePost,
-                Rule::compat_dag_range_post_op => Err(not_postfix_op(&op, "::", "descendants"))?,
                 Rule::range_post_op => UnaryOp::RangePost,
                 Rule::parents_op => UnaryOp::Parents,
                 Rule::children_op => UnaryOp::Children,
@@ -584,7 +616,6 @@ fn parse_expression_node(pair: Pair<Rule>) -> Result<ExpressionNode, RevsetParse
                 Rule::difference_op => BinaryOp::Difference,
                 Rule::compat_sub_op => Err(not_infix_op(&op, "~", "difference"))?,
                 Rule::dag_range_op => BinaryOp::DagRange,
-                Rule::compat_dag_range_op => Err(not_infix_op(&op, "::", "DAG range"))?,
                 Rule::range_op => BinaryOp::Range,
                 r => panic!("unexpected infix operator rule {r:?}"),
             };
@@ -604,6 +635,13 @@ fn parse_primary_node(pair: Pair<Rule>) -> Result<ExpressionNode, RevsetParseErr
     let expr = match first.as_rule() {
         // Ignore inner span to preserve parenthesized expression as such.
         Rule::expression => parse_expression_node(first)?.kind,
+        Rule::remote_bookmark => {
+            let [name, _, remote] = first.into_inner().collect_array().unwrap();
+            ExpressionKind::RemoteBookmark(RemoteRefSymbolBuf {
+                name: parse_as_string_literal(name).into(),
+                remote: parse_as_string_literal(remote).into(),
+            })
+        }
         Rule::function => {
             let function = Box::new(FUNCTION_CALL_PARSER.parse(
                 first,
@@ -879,6 +917,7 @@ fn attach_aliases_err(
 mod tests {
     use std::assert_matches;
     use std::collections::HashMap;
+    use std::iter;
 
     use super::*;
     use crate::dsl_util::KeywordArgument;
@@ -968,6 +1007,7 @@ mod tests {
                 ExpressionKind::Pattern(pattern)
             }
             ExpressionKind::RemoteSymbol(_)
+            | ExpressionKind::RemoteBookmark(_)
             | ExpressionKind::AtWorkspace(_)
             | ExpressionKind::AtCurrentWorkspace
             | ExpressionKind::DagRangeAll
@@ -1321,7 +1361,7 @@ mod tests {
         assert_eq!(parse_normalized("x:y&z"), parse_normalized("(x:y)&(z)"));
         assert_matches!(
             parse_into_kind("x:~y"), // (x:) ~ (y)
-            Err(RevsetParseErrorKind::NotPostfixOperator { .. })
+            Err(RevsetParseErrorKind::SyntaxError)
         );
 
         // Pattern prefix is like (type)x cast, so is evaluated from right
@@ -1571,14 +1611,6 @@ mod tests {
     #[test]
     fn test_parse_revset_compat_operator() {
         assert_eq!(
-            parse_into_kind(":foo"),
-            Err(RevsetParseErrorKind::NotPrefixOperator {
-                op: ":".to_owned(),
-                similar_op: "::".to_owned(),
-                description: "ancestors".to_owned(),
-            })
-        );
-        assert_eq!(
             parse_into_kind("foo^"),
             Err(RevsetParseErrorKind::NotPostfixOperator {
                 op: "^".to_owned(),
@@ -1729,6 +1761,89 @@ mod tests {
         assert_eq!(
             parse_into_kind("parents(foo"),
             Err(RevsetParseErrorKind::SyntaxError)
+        );
+    }
+
+    #[test]
+    fn test_parse_tree_depth() {
+        let depth = |text: &str| {
+            let mut pairs = RevsetParser::parse(Rule::program, text).unwrap();
+            dsl_util::estimate_tree_depth(pairs.next().unwrap(), Rule::depth_role)
+        };
+
+        assert_eq!(depth("a"), 1);
+        assert_eq!(depth("@"), 1);
+        assert_eq!(depth("a@b"), 1);
+        assert_eq!(depth("::"), 1);
+        assert_eq!(depth(".."), 1);
+        assert_eq!(depth("'~~~a&(b)'"), 1); // string literal
+
+        assert_eq!(depth("~~~a"), 4);
+        assert_eq!(depth("a++++"), 5);
+        assert_eq!(depth("a|b|c|d|e"), 2);
+        assert_eq!(depth("a&b&c&d&e"), 5);
+        assert_eq!(depth("a~b~c~d~e"), 5);
+        assert_eq!(depth("a:b:c:d:e"), 5);
+        assert_eq!(depth("~::"), 2);
+        assert_eq!(depth("::|.."), 2);
+        assert_eq!(depth("::a"), 2);
+        assert_eq!(depth("a::"), 2);
+        assert_eq!(depth("a::b"), 2);
+        assert_eq!(depth("..a"), 2);
+        assert_eq!(depth("a.."), 2);
+        assert_eq!(depth("a..b"), 2);
+
+        assert_eq!(depth("(((a)))"), 4);
+        assert_eq!(depth("((a|b)&c)|(d&e)"), 6); // actual: 4
+        assert_eq!(depth("a|(b|c)"), 4); // actual: 3
+        assert_eq!(depth("(a&b&c&d&e)&f&g"), 8);
+        assert_eq!(depth("(a&b&c)&d"), 5);
+        assert_eq!(depth("d&(a&b&c)"), 5);
+        assert_eq!(depth("((a&b&c)&d&e)&f&g"), 9); // actual: 7
+        assert_eq!(depth("a+&b-"), 4); // actual: 3
+        assert_eq!(depth("a+|b+|c+|d+|e+"), 3);
+        assert_eq!(depth("a+++|b+"), 5);
+        assert_eq!(depth("a&b|c&d&e"), 4);
+        assert_eq!(depth("a::b|c::d|e::f"), 3);
+        assert_eq!(depth("(a::b)|(c::d)|(e::f)"), 4); // actual: 3
+        assert_eq!(depth("~~~a::b+++"), 8); // ~~~(a::b+++)
+
+        assert_eq!(depth("f()"), 1);
+        assert_eq!(depth("f(a)"), 2);
+        assert_eq!(depth("f(g(a))"), 3);
+        assert_eq!(depth("f(g(h(i(a))))"), 5);
+        assert_eq!(depth("f(a, b, c)"), 2);
+        assert_eq!(depth("f(g(a), h(b))"), 3);
+        assert_eq!(depth("f(x=a, y=b)"), 2);
+        assert_eq!(depth("f(x=g(a))"), 3);
+        assert_eq!(depth("f(a|b)|c"), 4);
+
+        assert_matches!(
+            parse_into_kind(&format!("{}a", "~".repeat(MAX_TREE_DEPTH - 1))),
+            Ok(_)
+        );
+        assert_matches!(
+            parse_into_kind(&format!("{}a", "~".repeat(MAX_TREE_DEPTH))),
+            Err(RevsetParseErrorKind::Expression(_))
+        );
+        // Should never crash
+        assert_matches!(
+            parse_into_kind(&format!("{}a", "~".repeat(1000))),
+            Err(RevsetParseErrorKind::Expression(_))
+        );
+        assert_matches!(
+            parse_into_kind(&format!("a{}", "+".repeat(1000))),
+            Err(RevsetParseErrorKind::Expression(_))
+        );
+
+        // Flat unions stay shallow
+        assert_matches!(
+            parse_into_kind(&iter::repeat_n("a::b", MAX_TREE_DEPTH).join("|")),
+            Ok(_)
+        );
+        assert_matches!(
+            parse_into_kind(&iter::repeat_n("(a::b)", MAX_TREE_DEPTH).join("|")),
+            Ok(_)
         );
     }
 

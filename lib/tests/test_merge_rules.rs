@@ -46,6 +46,7 @@ use std::sync::Arc;
 
 use blake2::Blake2b512;
 use digest::Digest as _;
+use futures::StreamExt as _;
 use itertools::Itertools as _;
 use jj_lib::backend::CommitId;
 use jj_lib::backend::CopyId;
@@ -63,12 +64,12 @@ use jj_lib::conflicts::extract_as_single_hunk;
 use jj_lib::conflicts::materialize_merge_result_to_bytes;
 use jj_lib::conflicts::update_from_content;
 use jj_lib::files;
+use jj_lib::files::MergeOptions;
 use jj_lib::merge::Merge;
 use jj_lib::merge::SameChange;
 use jj_lib::merge_contributions::MemberToken;
 use jj_lib::merge_rule::merge_parent_values;
 use jj_lib::merged_tree::MergedTree;
-use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPath;
@@ -84,11 +85,11 @@ use jj_lib::rewrite::squash_commits;
 use jj_lib::settings::UserSettings;
 use jj_lib::store::Store;
 use jj_lib::transaction::Transaction;
-use jj_lib::tree_merge::MergeOptions;
 use jj_lib::virtual_base::virtual_base_terms;
 use jj_lib::virtual_base::virtual_merge_base;
 use pollster::FutureExt as _;
 use testutils::CommitBuilderExt as _;
+use testutils::PaddedTreeBuilder;
 use testutils::TestRepo;
 use testutils::TestResult;
 use testutils::TestTreeBuilder;
@@ -175,7 +176,7 @@ impl Case {
     }
 
     fn root(&self) -> Commit {
-        self.store().root_commit()
+        self.store().root_commit().block_on()
     }
 
     /// The merge of the parents' trees, as `jj new <parents>` makes it.
@@ -269,7 +270,7 @@ impl Case {
     ) -> TestResult<Commit> {
         let written: HashSet<&RepoPath> = values.iter().map(|(path, _)| path.as_ref()).collect();
         for parent in parents {
-            for (path, _) in parent.tree().entries() {
+            for (path, _) in parent.tree().entries().collect::<Vec<_>>().block_on() {
                 assert!(written.contains(path.as_ref()), "{path:?} is not written");
             }
         }
@@ -287,12 +288,12 @@ impl Case {
         values: Vec<(RepoPathBuf, MergedTreeValue)>,
     ) -> TestResult<Commit> {
         let num_sides = base.tree_ids().num_sides();
-        let mut builder = MergedTreeBuilder::new(base);
+        let mut builder = PaddedTreeBuilder::new(base);
         for (path, mut value) in values {
             if !value.is_resolved() {
                 value.pad_to(num_sides, &None);
             }
-            builder.set_or_remove(path, value);
+            builder.set_or_remove_merge(path, value);
         }
         let tree = builder.write_tree().block_on()?;
         let parent_ids = parents.iter().map(|commit| commit.id().clone()).collect();
@@ -1261,7 +1262,7 @@ fn abandon_p2((history, d): (TwoBases, Commit)) -> TestResult<Merged> {
 /// computes it: P1's tree with d's change from d's parent tree.
 fn squash_into_p1((history, d): (TwoBases, Commit)) -> TestResult<Merged> {
     let TwoBases { case, p1, .. } = history;
-    let parent_tree = d.parent_tree(case.tx.repo()).block_on()?;
+    let parent_tree = d.parent_tree(case.tx.repo().index()).block_on()?;
     let tree = MergedTree::merge(Merge::from_vec(vec![
         (p1.tree(), "P1".to_owned()),
         (parent_tree, "parents of d".to_owned()),
@@ -1697,12 +1698,12 @@ fn conflict_labels_name_each_parent() -> TestResult {
     for (name, merged) in cases {
         let file_ids = merged
             .value()?
-            .to_file_merge()
+            .to_file_id_merge()
             .unwrap_or_else(|| panic!("{name}: expected files at f"));
         let (labels, file_ids) = merged.tree.labels().simplify_with(&file_ids);
         for parent in &merged.parents {
             let parent_ids = value_at(&parent.tree(), "f")?
-                .to_file_merge()
+                .to_file_id_merge()
                 .unwrap_or_else(|| panic!("{name}: expected the parent to hold a file at f"));
             let index = file_ids
                 .adds()
@@ -1853,7 +1854,7 @@ fn virtual_base_never_in_a_resolved_tree() -> TestResult {
     for (name, build) in cases {
         let merged = build()?;
         let store = merged.case.store();
-        for (path, value) in merged.tree.entries() {
+        for (path, value) in merged.tree.entries().collect::<Vec<_>>().block_on() {
             let value = value?;
             let holds = |term: &Option<TreeValue>| match term {
                 Some(TreeValue::File { id, .. }) => holds_marker(&read_file(store, &path, id)),
@@ -2060,12 +2061,13 @@ fn vb3_rebase_with_an_edit_outside_the_disputed_hunk() -> TestResult {
 #[test]
 fn vb4a_restore_into_one_parent() -> TestResult {
     let (TwoBases { mut case, p1, .. }, d) = resolved_k4_merge(&[("f", line("y"))])?;
-    let mut builder = MergedTreeBuilder::new(p1.tree());
-    builder.set_or_remove(repo_path_buf("f"), value_at(&d.tree(), "f")?);
+    let mut builder = PaddedTreeBuilder::new(p1.tree());
+    builder.set_or_remove_merge(repo_path_buf("f"), value_at(&d.tree(), "f")?);
     let p1_tree = builder.write_tree().block_on()?;
     case.tx
         .repo_mut()
         .rewrite_commit(&p1)
+        .block_on()
         .set_tree(p1_tree)
         .write_unwrap();
     let rebased =
@@ -2218,7 +2220,7 @@ fn snapshot_in_turn(
 ) -> TestResult<MergedTreeValue> {
     let store = case.store().clone();
     let mut file_ids = value_at(&w.tree(), "f")?
-        .to_file_merge()
+        .to_file_id_merge()
         .expect("files at f");
     let contents = extract_as_single_hunk(&file_ids, &store, f()).block_on()?;
     let options = ConflictMaterializeOptions {
@@ -3295,7 +3297,7 @@ fn amend_and_rebase(
     writes: &[Write],
     descendant: &Commit,
 ) -> TestResult<Merged> {
-    let mut builder = MergedTreeBuilder::new(commit.tree());
+    let mut builder = PaddedTreeBuilder::new(commit.tree());
     for (path, content) in writes {
         let value = match content {
             Some(content) => {
@@ -3303,12 +3305,13 @@ fn amend_and_rebase(
             }
             None => Merge::absent(),
         };
-        builder.set_or_remove(repo_path_buf(*path), value);
+        builder.set_or_remove_merge(repo_path_buf(*path), value);
     }
     let tree = builder.write_tree().block_on()?;
     case.tx
         .repo_mut()
         .rewrite_commit(commit)
+        .block_on()
         .set_tree(tree)
         .write_unwrap();
     rebased_descendant(case, descendant)
@@ -3361,12 +3364,12 @@ fn terms_that_replace_a_virtual_base_name_their_commits() -> TestResult {
         .store()
         .get_commit(&history.a.parent_ids()[0])?;
     let o_id = value_at(&o.tree(), "f")?
-        .to_file_merge()
+        .to_file_id_merge()
         .expect("a file at f")
         .into_resolved()
         .expect("o holds a file");
     let merged = rebase_onto_p1((history, d))?;
-    let file_ids = merged.value()?.to_file_merge().expect("files at f");
+    let file_ids = merged.value()?.to_file_id_merge().expect("files at f");
     let (labels, file_ids) = merged.tree.labels().simplify_with(&file_ids);
     let index = file_ids
         .removes()
@@ -4090,7 +4093,7 @@ fn assert_snapshot_across_hunk_levels(
     // The checkout that wrote the file for k's conflict merged at
     // `materialize_level`; the snapshot that reads it back merges at the
     // store's.
-    let materialize = MergeOptions::from_settings(&settings_at_hunk_level(materialize_level)?)?;
+    let materialize = settings_at_hunk_level(materialize_level)?.merge_options()?;
     let snapshot_settings = settings_at_hunk_level(snapshot_level)?;
     let (mut case, commits) = case.reloaded(&snapshot_settings, &[&p1, &p2, &k])?;
     let [p1, p2, k] = <[Commit; 3]>::try_from(commits).expect("three commits");
@@ -4736,6 +4739,7 @@ fn squash_p1(
                 .tx
                 .repo_mut()
                 .rewrite_commit(base)
+                .block_on()
                 .set_description(format!("made again {round}"))
                 .write_unwrap();
         }
@@ -4746,7 +4750,7 @@ fn squash_p1(
     let d = case.commit(&[&p1, &p2], &[("f", line("y"))])?;
     let whole = |case: &Case, commit: Commit| -> TestResult<CommitWithSelection> {
         Ok(CommitWithSelection {
-            parent_tree: commit.parent_tree(case.tx.repo()).block_on()?,
+            parent_tree: commit.parent_tree(case.tx.repo().index()).block_on()?,
             selected_tree: commit.tree(),
             commit,
         })
@@ -4786,8 +4790,8 @@ fn squash_p1(
             case.commit(&[&g, &h], &[])?
         }
         SquashInto::ChildOfDWithAPart => {
-            let mut builder = MergedTreeBuilder::new(p1.tree());
-            builder.set_or_remove(repo_path_buf("f"), value_at(&p2.tree(), "f")?);
+            let mut builder = PaddedTreeBuilder::new(p1.tree());
+            builder.set_or_remove_merge(repo_path_buf("f"), value_at(&p2.tree(), "f")?);
             sources[0].selected_tree = builder.write_tree().block_on()?;
             case.commit(&[&d], &[("g", line("g"))])?
         }
@@ -4819,7 +4823,7 @@ fn squash_p1(
 /// `destination` once all of `source` is squashed into it.
 fn squash_all_of(case: &mut Case, source: Commit, destination: &Commit) -> TestResult<Commit> {
     let source = CommitWithSelection {
-        parent_tree: source.parent_tree(case.tx.repo()).block_on()?,
+        parent_tree: source.parent_tree(case.tx.repo().index()).block_on()?,
         selected_tree: source.tree(),
         commit: source,
     };
@@ -6444,7 +6448,7 @@ fn run_braid(num_levels: usize) -> TestResult {
         );
     }
 
-    let parent_tree = a.parent_tree(tx.repo()).block_on()?;
+    let parent_tree = a.parent_tree(tx.repo().index()).block_on()?;
     if num_levels > 1 {
         assert!(!value_at(&parent_tree, "f")?.is_resolved());
     }

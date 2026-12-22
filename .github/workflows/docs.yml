@@ -25,13 +25,20 @@ jobs:
           # `.github/scripts/docs-build-deploy` will need to `git push` to the docs branch
           persist-credentials: true
       - run:  "git fetch origin gh-pages --depth=1"
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: 3.11
       - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
         with:
-          version: "0.5.1"
+          version: "0.8.13"
+      - name: Add unreleased changes from changelog/ to CHANGELOG.md
+        # Only for the prerelease docs. The notes are compiled into a dated
+        # version section when a release is made. The Unreleased section
+        # replaces the note saying where unreleased changes are.
+        run: |
+          uv run changelog release Unreleased
+          uv run changelog remove-unreleased-note
       - name: Install dependencies, compile and deploy docs
         run: |
           git config user.name 'jj-docs[bot]'
@@ -56,7 +63,7 @@ jobs:
           persist-credentials: true
       - run: "git fetch origin gh-pages --depth=1"
       - name: Setup Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: '22'
       - name: Install dependencies

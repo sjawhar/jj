@@ -1,9 +1,10 @@
+use gix_error::{Result, corruption, message};
 use std::sync::atomic::AtomicBool;
 
-use gix_error::{ErrorExt, ExnResult, ResultExt};
-use gix_features::progress::{DynNestedProgress, Progress};
+use gix_error::{ResultExt, bail};
 use gix_object::WriteTo;
 use gix_object::bstr::ByteSlice;
+use gix_utils::progress::{DynNestedProgress, Progress};
 
 use crate::index;
 
@@ -54,11 +55,11 @@ pub mod integrity {
         Traverse(PhantomData<crate::index::verify::index::traverse::ProgressId>),
     }
 
-    impl From<ProgressId> for gix_features::progress::Id {
+    impl From<ProgressId> for gix_utils::progress::Id {
         fn from(v: ProgressId) -> Self {
             match v {
                 ProgressId::ChecksumBytes => *b"PTHI",
-                ProgressId::Traverse(_) => gix_features::progress::UNKNOWN,
+                ProgressId::Traverse(_) => gix_utils::progress::UNKNOWN,
             }
         }
     }
@@ -113,7 +114,7 @@ where
         &self,
         progress: &mut dyn Progress,
         should_interrupt: &AtomicBool,
-    ) -> ExnResult<gix_hash::ObjectId> {
+    ) -> Result<gix_hash::ObjectId> {
         crate::verify::checksum_on_disk_or_mmap(
             self.path(),
             &self.data,
@@ -146,17 +147,16 @@ where
         pack: Option<PackContext<'_, F, D>>,
         progress: &mut dyn DynNestedProgress,
         should_interrupt: &AtomicBool,
-    ) -> ExnResult<integrity::Outcome>
+    ) -> Result<integrity::Outcome>
     where
         C: crate::cache::DecodeEntry,
         F: Fn() -> C + Send + Clone,
         D: crate::FileData + Send + Sync,
     {
         if let Some(first_invalid) = crate::verify::fan(&self.fan) {
-            return Err(gix_error::corruption(format!(
+            bail!(corruption(format!(
                 "The fan at index {first_invalid} is out of order as it's larger then the following value."
-            ))
-            .raise_erased());
+            )));
         }
 
         match pack {
@@ -212,32 +212,28 @@ where
         object_kind: gix_object::Kind,
         buf: &[u8],
         index_entry: &index::Entry,
-        _progress: &dyn gix_features::progress::Progress,
-    ) -> ExnResult {
+        _progress: &dyn gix_utils::progress::Progress,
+    ) -> Result {
         if let Mode::HashCrc32Decode | Mode::HashCrc32DecodeEncode = verify_mode {
             use gix_object::Kind::*;
             match object_kind {
                 Tree | Commit | Tag => {
-                    let object = gix_object::ObjectRef::from_bytes(buf, object_kind, index_entry.oid.kind())
-                        .or_raise_erased(|| {
-                            gix_error::corruption(format!(
-                                "{object_kind} object {} could not be decoded",
-                                index_entry.oid
-                            ))
+                    let object =
+                        gix_object::ObjectRef::from_bytes(buf, object_kind, index_entry.oid.kind()).or_raise(|| {
+                            message!("{object_kind} object {} could not be decoded", index_entry.oid).corrupted()
                         })?;
                     if let Mode::HashCrc32DecodeEncode = verify_mode {
                         encode_buf.clear();
                         object
                             .write_to(&mut *encode_buf)
-                            .or_raise_erased(|| gix_error::corruption("Reserialization of an object failed"))?;
+                            .or_raise(|| corruption("Reserialization of an object failed"))?;
                         if encode_buf.as_slice() != buf {
-                            return Err(gix_error::corruption(format!(
+                            bail!(corruption(format!(
                                 "{object_kind} object {} wasn't re-encoded without change, wanted\n{}\n\nGOT\n\n{}",
                                 index_entry.oid,
                                 buf.as_bstr(),
                                 encode_buf.as_bstr()
-                            ))
-                            .raise_erased());
+                            )));
                         }
                     }
                 }

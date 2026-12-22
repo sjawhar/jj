@@ -3,19 +3,115 @@
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
-and this project adheres
-to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+and this project adheres to
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+<!-- BEGIN UNRELEASED NOTE -->
+Changes that have not been released yet are described in the
+[`changelog/`](https://github.com/jj-vcs/jj/tree/main/changelog) directory.
+<!-- END UNRELEASED NOTE -->
+
+## [0.48.0] - 2026-12-03
 
 ### Release highlights
 
+* `jj bookmark set` and `jj bookmark move` now always move bookmarks backwards
+  or sideways. The `--allow-backwards` flag for `jj bookmark set` and `jj
+  bookmark move` is now a no-op.
+
+* The graph lines in `jj log`, `jj evolog`, `jj op log`, `jj op show`, and
+  `jj op diff` can now be colored. Each line uses one of the labels
+  `graph line0` to `graph line11`, and keeps its label when it moves to another
+  column. The labels have no color by default. Set them in the `[colors]` table
+  to turn the colors on. Node symbols also receive the `graph` and line labels.
+
 ### Breaking changes
+
+* `jj bookmark set` and `jj bookmark move` now move bookmarks backwards or
+  sideways with a warning instead of failing. `--allow-backwards` is deprecated.
+  [#8808](https://github.com/jj-vcs/jj/issues/8808)
+
+* Deleted `jj debug snapshot`. It was deprecated in 0.39.0. Use
+  `jj util snapshot` instead.
+
+* `jj gerrit upload` now uploads the ancestors of the given revisions that are
+  not on the remote instead of their mutable ancestors. It fails if any of them
+  are immutable, since they need to be rewritten to add a `Change-Id` trailer.
+  Revisions that are already on the remote are no longer rejected as immutable.
+
+* `jj git push` now checks commits in `immutable()` for empty descriptions,
+  missing author/committer, conflicts, and being private
+  (`git.private-commits`). Commits that are already on the remote being pushed
+  to are still not checked.
+
+* `jj workspace add` now creates the new working-copy commit on top of the
+  closest immutable ancestor (`heads(::@ & immutable())`) instead of on the
+  parents of the current working-copy commit. Pass `-r @-` or set
+  `revsets.workspace-add = "@-"` for the old behavior.
+
+* `jj workspace add` now fails when the current workspace doesn't have a working
+  copy. It used to fall back to creating the new workspace's working copy on top
+  of the root commit. To change this, set the config `revsets.workspace-add` to
+  a value that tolerates a missing `@`, such as `coalesce(heads(::present(@) &
+  immutable()), trunk())`.
 
 ### Deprecations
 
+* `jj bookmark set` and `jj bookmark move` now always move bookmarks backwards
+  or sideways. The `--allow-backwards` flag for `jj bookmark set` and `jj
+  bookmark move` is now a no-op.
+
 ### New features
 
+* Added `AnnotationLine.hunk_index()` template method for `jj file annotate`.
+
+* `jj gerrit upload` now uses `revsets.git-sign-on-push` to sign final upload
+  commits. Each upload attempt signs the selected commits again.
+
+* `jj git clone` now uses the object format (SHA-1 or SHA-256) of the remote
+  repository, unless `--object-hash` is given. The format of an empty remote
+  can't be detected yet, so `git.object-hash` is still used in that case.
+  [#3813](https://github.com/jj-vcs/jj/issues/3813)
+
+* `jj git push` can now be configured to ask for confirmation before pushing
+  changes to a remote using `git.confirm-before-push`.
+
+* When graph lines cross, the vertical line now stays visible through a gap in
+  the horizontal line.
+
+* The graph lines in `jj log`, `jj evolog`, `jj op log`, `jj op show`, and
+  `jj op diff` can now be colored. Each line uses one of the labels
+  `graph line0` to `graph line11`, and keeps its label when it moves to another
+  column. The labels have no color by default. Set them in the `[colors]` table
+  to turn the colors on. Node symbols also receive the `graph` and line labels.
+
+* `jj interdiff`'s `--from` and `--to` options now accept revsets that resolve
+  to multiple revisions; each side is treated as if its revisions were squashed
+  into a single revision first.
+  [#8281](https://github.com/jj-vcs/jj/issues/8281)
+
+* `jj run` supports `--keep-changes` flag to keep changes made by a command even
+  if it fails. This can be wanted behavior when using tools like `Prek` or
+  `pre-commit`.
+
+* Using the `json` template function with `ui.log-word-wrap` set to `true` now
+  emits a warning that the output may be broken due to potential wrapping in the
+  middle of JSON output. Users should set the config option to `false` to avoid
+  receiving invalid JSON objects on small terminals.
+
+* New `with(values..., |names...| body)` templating function which allows you to
+  assign expressions to name bindings in a lambda. Expressions are re-evaluated
+  for each use, so this is effectively the same as defining temporary template
+  aliases for each expression (currently no performance benefit).
+
+* In templates, `if(condition, then, else)` and `try()` now preserve matching
+  branch types, enabling `if(x, 1, 2) + 3`.
+
+* Added `--when.commit-backends` condition for conditional configs based on a
+  repository's commit backend name (as returned by `jj util backend name`).
+
+* New `revsets.workspace-add` config to set the default parents of the new
+  working-copy commit created by `jj workspace add`.
 * Checking out files to the local working copy now reads blobs and writes files
   in parallel across multiple threads (configurable with
   `working-copy.checkout-threads`, defaulting to the number of CPUs available to
@@ -37,10 +133,201 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   wrote each side's bytes and deleted text of the region's bases, read from
   each step of the merge. A text conflict is read once with each of its
   distinct bases first, because jj splits a conflict into hunks against its
-  first base.
+  first base. Serialized virtual-base annotations are not used to align text.
 
 ### Fixed bugs
 
+* In colocated workspaces, `--ignore-working-copy` and `--at-op` now prevent
+  changes from being exported to Git HEAD and refs.
+
+* `jj converge` no longer prompts for an author when divergent commits have the
+  same author name and email but different timestamps.
+  [#10261](https://github.com/jj-vcs/jj/issues/10261)
+
+* A conflict where a path is a directory in some terms and a file in others is
+  now treated as a file conflict when the directory terms cancel out, so it is
+  materialized with conflict markers.
+
+* A conflict where a path is a directory in some terms and a file in others is
+  now treated as a directory when the non-directory terms cancel out. Such a
+  path is also no longer listed as a directory/file conflict, and its conflicted
+  files are listed instead.
+
+* `jj git clone` now strips trailing slashes before removing the `.git` suffix
+  when deriving the default destination directory, so URLs like
+  `https://github.com/user/repo.git/` clone into `repo` instead of `repo.git`.
+
+* Initializing a workspace from, or importing `HEAD` in, a Git repository that
+  uses an unsupported reference storage backend such as `reftable` now fails
+  with an error instead of leaving an incomplete `.jj` directory or treating
+  `HEAD` as unborn.
+
+* Fixed `jj git push` failure when pushing to multiple remotes with empty
+  updates. [#10647](https://github.com/jj-vcs/jj/issues/10647)
+
+### Contributors
+
+Thanks to the people who made this release happen!
+
+* Aaron Bies (@slerpyyy)
+* Adrian Ratiu (@10ne1)
+* Alexey Sokolov (@alexey-arista)
+* Anton Älgmyr (@algmyr)
+* Axel Rasmussen (@CmdrMoozy)
+* Bryan O'Sullivan (@bos)
+* Dhanush Shetty (@dhanush0x96c)
+* Jakub Stasiak (@jstasiak)
+* Jelle Besseling (@pingiun)
+* Joseph Lou (@josephlou5)
+* Josh McKinney (@joshka)
+* Josh Steadmon (@steadmon)
+* Kyle Lippincott (@spectral54)
+* Martin von Zweigbergk (@martinvonz)
+* Matt Van Horn (@mvanhorn)
+* max (@pr2502)
+* Mukul Agarwal (@agarmu)
+* Nathan Herring (@Capstan)
+* oscilloscode (@oscilloscode)
+* Pavan Kumar Sunkara (@pksunkara)
+* Philip Metzger (@PhilipMetzger)
+* rabBIThole (@TholeRab)
+* Rebecca Turner (@9999years)
+* Rock Boynton (@rockboynton)
+* Sergej Salnikov (@SergejSalnikov)
+* Shardul Natu (@kiranani)
+* Stephen Jennings (@jennings)
+* temportalflux (@temportalflux)
+* Théo Daron (@tdaron)
+* tinger (@tingerrr)
+* Victor Miquel (@vmiquel-42)
+* Yuya Nishihara (@yuja)
+
+## [0.47.1] - 2026-11-04
+
+This release fixes a dependency error that broke Linux builds in the 0.47.0
+release.
+
+### Deprecations
+
+* The `git.sign-on-push` boolean option is deprecated in favor of the
+  `revsets.git-sign-on-push` revset. The default value is `none()`. If
+  `git.sign-on-push` was previously set to `true`, it will be migrated to
+  `revsets.git-sign-on-push = "~signed() & mine()"`.
+
+### New features
+
+* New `revsets.git-sign-on-push` config option containing the revset of
+  commits to be signed when `jj git push` is run. It replaces the
+  `git.sign-on-push` boolean option.
+
+### Contributors
+
+Thanks to the people who made this release happen!
+
+* Philippe Daouadi (@blastrock)
+
+## [0.47.0] - 2026-11-04
+
+### Release highlights
+
+* Templates now have a top-level `revset(revset: Stringify) -> List<Commit>`
+  function for evaluating revsets during templating.
+
+* In colocated workspaces, `jj describe -r@`, `jj restore --into=@`, etc. no
+  longer reset the staging area, just as snapshotting doesn't. `jj new @-` still
+  resets it.
+
+### Breaking changes
+
+* In non-colocated workspaces, `jj git fetch` and `push` no longer update
+  remote-tracking Git refs. Use `jj git export` to export remote bookmarks to
+  Git.
+
+* In non-colocated workspaces, `jj git import; jj undo; jj git import` no longer
+  re-imports external changes. Run `jj git export` to reflect undone changes in
+  Git. `jj git fetch; jj undo; jj git fetch` continues to work as expected.
+
+* `Timestamp.format()` now follows [jiff's strftime
+  syntax](https://docs.rs/jiff/latest/jiff/fmt/strtime/index.html) instead of
+  chrono's. Most directives, including the default format, are unchanged, but:
+  * `%v` and `%+` are no longer supported. Use `%e-%b-%Y` and
+    `%Y-%m-%dT%H:%M:%S%.3f%:z` (which always includes milliseconds) instead.
+  * `%c`, `%x`, and `%r` produce different output. For example, `%x` now
+    formats as `2001 M07 8` rather than `07/08/01`.
+  * `%f` now prints only as many digits as needed rather than always 9. Use
+    `%9f` or `%N` for the old behavior. Similarly, `%.f` no longer pads to 3, 6,
+    or 9 digits, so it formats as `.12` rather than `.120`.
+  * `%Z` now prints a time zone abbreviation. Use `%:z` to get an offset.
+  * `%:::z` now includes the minutes of an offset when they are non-zero.
+  * New directives and flags such as `%N`, `%Q`, `%^a`, and `%5Y` are now
+    accepted. `%#z` no longer panics.
+  * `json(timestamp)` now prints a UTC time zone offset as `+00:00` instead of
+    `Z`.
+
+* The bookmarks and tags list now include absent targets for conflicted
+  bookmarks and tags. The `.removed_targets()` and `.added_targets()` template
+  methods now return `List<Option<Commit>>`.
+
+### New features
+
+* `jj git push` with `git.sign-on-push` enabled now signs commits in a
+  separate operation before the push, so commits stay signed if the push
+  fails and a new push doesn't have to sign them again.
+
+* Diff hunk headers now include symbol context even for unsupported languages.
+
+* `jj resolve` gained a built-in `:editor` merge tool that opens the conflicted
+  file with conflict markers in your text editor. Unlike the other merge tools,
+  it supports conflicts with more than two sides.
+
+* `jj config gc` now also cleans up workspace configs whose paths no longer
+  exist.
+
+* `Commit.contained_in()` now accepts a `Stringify` instead of a `StringLiteral`.
+  This enables dynamic query building during templating.
+
+* Templates now have a top-level `revset(revset: Stringify) -> List<Commit>`
+  function for evaluating revsets during templating.
+
+* The `TreeEntry` template type now has `.removed_values() -> List<Option<TreeValue>>`
+  and `.added_values() -> List<Option<TreeValue>>` methods, and `TreeValue` now
+  exposes `.object_id()`, `.file_type()`, and `.executable()` methods for
+  inspecting each side of a (possibly conflicted) tree entry.
+
+* The `WorkspaceRef` template type now has a `.current_workspace() -> Boolean`
+  method, which can be used to identify the current workspace. This is slightly
+  different than `self.target().current_working_copy()` because multiple
+  workspaces can point to the same commit.
+
+* `jj next`/`jj prev` now accept a change ID prefix when prompting for the
+  target commit. The special `q` quit choice was removed; cancel with EOF.
+  [#9790](https://github.com/jj-vcs/jj/issues/9790)
+
+* `jj converge` now accepts a change ID prefix when prompting for the change
+  to converge. The special `q` abort choice was removed; canceling with EOF now
+  exits with an error (previously `q` aborted successfully).
+
+* `jj file search` now detects binary files (any null byte in the first 8000
+  bytes) and emits `Binary file matches: <path>` instead of dumping raw bytes to
+  stdout. Use `--binary-as-text` to force text treatment, or `--skip-binary` to
+  skip binary files entirely.
+
+### Fixed bugs
+
+* `jj git push` no longer validates (e.g. for empty descriptions) commits that
+  are already on the remote as a tag.
+
+* `jj git fetch` no longer creates additional refs based on non-standard Git
+  `remote.<name>.fetch` configuration.
+
+* `jj gerrit upload` no longer rejects uploading empty merge commits.
+
+* The operations created by `jj workspace add` are now attributed to the
+  workspace the command was run in, so `jj undo` there undoes them instead of
+  refusing to undo an operation from another workspace.
+
+* `jj workspace add -r` with an invalid revision no longer leaves a
+  half-created workspace behind.
 * A merge whose conflicts have many terms, such as the rebase of a merge over
   a deep history of criss-cross merges, no longer takes time quadratic in the
   number of terms. A merge now keeps the contents of the files that it reads
@@ -50,43 +337,130 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 * Shell completion now suggests tag names for `jj tag track`, `jj tag untrack`,
   `jj tag list`, `jj git fetch --tag`, and `jj git push --tag`.
 
+* Fixed tag deletion with `jj git fetch --tag=NAME`.
+
+* `jj workspace remove` can now remove stale workspaces.
+  [#10276](https://github.com/jj-vcs/jj/issues/10276)
+
+* Fixed issue with `config-schema.json` where Taplo (TOML parsing library) would
+  flag any `aliases` defined as a table but without an explicit
+  `.enabled = true` as "valid under more than one of the schemas". This affected
+  downstream tools such as editor extensions showing errors in perfectly valid
+  config files.
+
+* Fixed a race condition in colocated workspaces where concurrent `jj git fetch`
+  and `jj` commands could import partially fetched refs, causing divergence.
+  [#7349](https://github.com/jj-vcs/jj/issues/7349)
+
+* Fixed a race condition in colocated workspaces where changes to the Git index
+  made by a concurrent Git process could get lost.
+
+* In colocated workspaces, Git export failures are no longer misidentified as
+  external changes. Those changes are now re-exported on the next `jj`
+  invocation. [#10478](https://github.com/jj-vcs/jj/issues/10478)
+
+* In colocated workspaces, `jj describe -r@`, `jj restore --into=@`, etc. no
+  longer reset the staging area, just as snapshotting doesn't. `jj new @-` still
+  resets it.
+
+* `jj run` now materializes conflicts using `ui.conflict-marker-style` instead
+  of always using the `snapshot` style.
+  [#10390](https://github.com/jj-vcs/jj/issues/10390)
+
+* The Git backend now leaves out the root commit as a parent of a merge commit
+  instead of failing. This fixes abandoning a child of the root commit that is a
+  parent of a merge commit, including when a Git import abandons it.
+  [#8076](https://github.com/jj-vcs/jj/issues/8076)
+
+* On Unix, repository files under `.jj` are now created with default file
+  permissions.
+
+* Racy `jj config set` invocations no longer corrupt the target file. The last
+  save wins; changes from other concurrent invocations may be lost.
+  [#10350](https://github.com/jj-vcs/jj/issues/10350)
+
+* Date patterns such as `after:"2024-03-10 03:30"` are now resolved with the
+  correct UTC offset on days with a daylight savings transition. Previously,
+  the offset from the start of the day was used, so times after were off
+  by an hour. Likely a niche bug fix, but a bug fix nonetheless!
+
+* Deeply nested revset, fileset, and template expressions are now rejected
+  instead of causing a crash.
+  [#10071](https://github.com/jj-vcs/jj/issues/10071)
+
+* In graph output, an elided edge that passes through a merge or fork line is
+  now drawn as elided (`╷`) before reaching the node, instead of looking like a
+  direct edge. Consecutive unconnected nodes, such as in the `jj op show`
+  graph, are now separated by a blank line so they don't look connected.
+
+* `jj log` no longer draws a commit as a merge with two elided edges to the
+  same commit when there's a merge between them whose parents both lead to
+  that commit.
+
+* The "Did you mean" hint for a mistyped bookmark, revision, or function no
+  longer lists every similar name. It now shows the 5 most similar ones,
+  most similar first, followed by e.g. `or 20 others`.
+  [#8017](https://github.com/jj-vcs/jj/issues/8017)
+
+### Contributors
+
+Thanks to the people who made this release happen!
+
+* Aaron Sood (@arsood)
+* abdoul-kader keita (@kkeita)
+* abgox (@abgox)
+* Alexey Sokolov (@alexey-arista)
+* ase (@adamse)
+* Brice Figureau (@masterzen)
+* Bryan O'Sullivan (@bos)
+* Byron (@Byron)
+* Caleb White (@calebdw)
+* David Barsky (@davidbarsky)
+* David Rieber (@drieber)
+* Eyüp Can Akman (@eyupcanakman)
+* Greg Falcon (@vslashg)
+* JamBalaya56562 (@JamBalaya56562)
+* Jonas Natten (@jnatten)
+* Joseph Lou (@josephlou5)
+* Josh McKinney (@joshka)
+* Kevin Liao (@kevincliao)
+* Martin von Zweigbergk (@martinvonz)
+* Marukome0743 (@Marukome0743)
+* Matt Stark (@matts1)
+* Nitzan Raz (@BackSlasher)
+* Philip Metzger (@PhilipMetzger)
+* Rebecca Turner (@9999years)
+* Sami Hiltunen (@SamiHiltunen)
+* Shardul Natu (@kiranani)
+* Siva Mahadevan (@svmhdvn)
+* xuanchangfeng (@xuanchangfeng)
+* Yuya Nishihara (@yuja)
 * Snapshotting with `fsmonitor.backend = "watchman"` no longer silently
   reports a clean working copy when Watchman resolves the working copy to a
   watch of an enclosing directory that cannot see it (e.g. a workspace inside
   a directory listed in the enclosing root's `ignore_dirs` Watchman
   configuration). jj now verifies visibility and creates a dedicated watch of
   the working copy root when needed.
-
 * With `fsmonitor.backend = "watchman"`, local modifications were no longer
   detected after Git HEAD moved without the working copy being rewritten
   (for example after `git reset --soft` or `git update-ref HEAD` in a
   colocated repository). The next snapshot after such a reset now scans the
   whole working copy.
-
 * In a colocated repository, Git HEAD is no longer moved when resetting the
   Git index fails (for example because another process holds
   `.git/index.lock`). Previously the next command could import the moved HEAD
   and replace the workspace's working-copy commit with a fresh one, leaving the
   previous commit's description and bookmarks behind on the previous commit.
   [#7530](https://github.com/jj-vcs/jj/issues/7530)
-
-* In a colocated repository, `jj` no longer fails with `Could not acquire lock
-  for index file` when another process (such as `git status` run by an editor
-  or a prompt) briefly holds `.git/index.lock`. It now waits up to one second
-  for the lock; a lock that is never released still fails.
-  [#7530](https://github.com/jj-vcs/jj/issues/7530)
-
 * In a colocated repository, a `jj` command no longer replaces the working-copy
   commit when the view's recorded Git HEAD was lost but on-disk HEAD still
   points at the working-copy commit's parent (as happens when an operation was
   written by a tool embedding a jj-lib too old to know per-workspace Git
   HEADs). The target is re-recorded without a checkout.
-
 * Reconciling concurrent operations no longer deletes a workspace's recorded
   Git HEAD when one operation's view merely lacks the entry (as when written by
   a tool embedding a jj-lib too old to know per-workspace Git HEADs) while the
   workspace itself survives. A genuine `jj workspace forget` still removes it.
-
 * `jj workspace forget`, `jj workspace remove` and `jj git colocation disable`
   now fail when a workspace's Git worktree could not be disconnected (for
   example because its directory is read-only), instead of printing a warning
@@ -105,7 +479,6 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   not a linked Git worktree of the repository, such as in the default workspace
   of a repository created with `git init --separate-git-dir`, or when it was
   copied from, or is a symlink to, another workspace's `.git` file.
-
 * In a colocated workspace with sparse patterns, Git no longer reports the
   files outside the patterns as deleted, and `git add -A` no longer stages
   their deletion: jj marks their Git index entries skip-worktree when it resets
@@ -5985,7 +6358,9 @@ No changes, only trying to get the automated build to work.
 
 Last release before this changelog started.
 
-[unreleased]: https://github.com/jj-vcs/jj/compare/v0.46.0...HEAD
+[0.48.0]: https://github.com/jj-vcs/jj/compare/v0.47.1...v0.48.0
+[0.47.1]: https://github.com/jj-vcs/jj/compare/v0.47.0...v0.47.1
+[0.47.0]: https://github.com/jj-vcs/jj/compare/v0.46.0...v0.47.0
 [0.46.0]: https://github.com/jj-vcs/jj/compare/v0.45.1...v0.46.0
 [0.45.1]: https://github.com/jj-vcs/jj/compare/v0.45.0...v0.45.1
 [0.45.0]: https://github.com/jj-vcs/jj/compare/v0.44.0...v0.45.0

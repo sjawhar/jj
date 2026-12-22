@@ -15,7 +15,6 @@
 use std::io;
 use std::io::BufReader;
 use std::io::Read;
-use std::io::Write as _;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::path::PathBuf;
@@ -28,6 +27,12 @@ use std::thread;
 use bstr::BStr;
 use bstr::ByteSlice as _;
 use itertools::Itertools as _;
+use jj_core::merge::Diff;
+use jj_core::ref_name::GitRefNameBuf;
+use jj_core::ref_name::RefNameBuf;
+use jj_core::ref_name::RemoteName;
+use jj_git_backend::git_backend::GitBackend;
+use jj_local_util::subprocess_util::suppress_console_window;
 use thiserror::Error;
 
 use crate::git::GitPushOptions;
@@ -36,12 +41,6 @@ use crate::git::GitSubprocessOptions;
 use crate::git::NegativeRefSpec;
 use crate::git::RefSpec;
 use crate::git::RefToPush;
-use crate::git_backend::GitBackend;
-use crate::merge::Diff;
-use crate::ref_name::GitRefNameBuf;
-use crate::ref_name::RefNameBuf;
-use crate::ref_name::RemoteName;
-use crate::subprocess_util::suppress_console_window;
 
 // * 2.29.0 introduced `git fetch --no-write-fetch-head`
 // * 2.40 still receives security patches (latest one was in Jan/2025)
@@ -74,6 +73,8 @@ pub enum GitSubprocessError {
          {MINIMUM_GIT_VERSION})"
     )]
     UnsupportedGitOption(String),
+    #[error("The remote repository uses a different object format")]
+    ObjectFormatMismatch,
     #[error("Git process failed: {0}")]
     External(String),
 }
@@ -159,46 +160,6 @@ impl GitSubprocessContext {
         })
     }
 
-    /// Retrieves objects without updating refs or applying configured refmaps.
-    /// Trees and blobs are sent separately by the caller, trees first.
-    pub(crate) fn fetch_objects(
-        &self,
-        remote: &BStr,
-        ids: &[gix::ObjectId],
-    ) -> Result<Output, GitSubprocessError> {
-        let mut command = self.create_command();
-        let remote = gix::path::try_from_byte_slice(remote).map_err(|err| {
-            GitSubprocessError::External(format!("Non-UTF-8 promisor remote name: {err}"))
-        })?;
-        command
-            .args(["-c", "fetch.negotiationAlgorithm=noop", "fetch"])
-            .arg(remote)
-            .args([
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--recurse-submodules=no",
-                "--filter=blob:none",
-                "--refmap=",
-                "--stdin",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
-        wait_with_object_ids(self.spawn_cmd(command)?, ids)
-    }
-
-    /// Asks Git's local promisor machinery about one missing content-derived
-    /// ID. Transport refusal prevents Git's lazy fetch from changing refs.
-    pub(crate) fn classify_object(&self, id: gix::ObjectId) -> Result<Output, GitSubprocessError> {
-        let mut command = self.create_command();
-        command
-            .args(["cat-file", "--batch-check"])
-            .env("GIT_ALLOW_PROTOCOL", "")
-            .env("GIT_NO_LAZY_FETCH", "0")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
-        wait_with_object_ids(self.spawn_cmd(command)?, &[id])
-    }
-
     /// Perform a git fetch
     ///
     /// [`GitFetchStatus::NoRemoteRef`] is returned if ref doesn't exist. Note
@@ -225,6 +186,8 @@ impl GitSubprocessContext {
         if let Some(d) = depth {
             command.arg(format!("--depth={d}"));
         }
+        // Only the refspecs arguments should be respected
+        command.arg("--refmap=");
         // Tags should be fetched explicitly by the refspecs
         command.arg("--no-tags");
         command.arg("--").arg(remote_name.as_str());
@@ -238,28 +201,6 @@ impl GitSubprocessContext {
         let output = wait_with_progress(self.spawn_cmd(command)?, callback)?;
 
         parse_git_fetch_output(&output)
-    }
-
-    /// Prune particular branches
-    pub(crate) fn spawn_branch_prune(
-        &self,
-        branches_to_prune: &[String],
-    ) -> Result<(), GitSubprocessError> {
-        if branches_to_prune.is_empty() {
-            return Ok(());
-        }
-        tracing::debug!(?branches_to_prune, "pruning branches");
-        let mut command = self.create_command();
-        command.stdout(Stdio::null());
-        command.args(["branch", "--remotes", "--delete", "--"]);
-        command.args(branches_to_prune);
-
-        let output = wait_with_output(self.spawn_cmd(command)?)?;
-
-        // we name the type to make sure that it is not meant to be used
-        let () = parse_git_branch_prune_output(output)?;
-
-        Ok(())
     }
 
     /// How we retrieve the remote's default branch:
@@ -297,8 +238,32 @@ impl GitSubprocessContext {
         callback: &mut dyn GitSubprocessCallback,
         options: &GitPushOptions,
     ) -> Result<GitPushStats, GitSubprocessError> {
+        if references.is_empty() {
+            // Don't attempt to push the default targets
+            return Ok(GitPushStats::default());
+        }
         let mut command = self.create_command();
         command.stdout(Stdio::piped());
+        // Exclude all fetch mappings to prevent push from updating tracking
+        // refs. An empty `-c remote.<name>.fetch=` entry doesn't disable the
+        // configured refspecs.
+        //
+        // Git checks negative refspecs by reversing positive mappings, even
+        // when querying by source. Add a dummy mapping so every source reaches
+        // the exclusion check. For refs/heads/main -> refs/remotes/origin/main,
+        // it tries to match refs/heads/main against refs/remotes/origin/* and
+        // dummy refs/*, and translates "back" to refs/jj/dummy/heads/main,
+        // which matches ^refs/*.
+        //
+        // https://github.com/git/git/blob/v2.42.0/remote.c#L891
+        command
+            .arg("-c")
+            .arg(format!(
+                "remote.{}.fetch=refs/jj/dummy/*:refs/*",
+                remote_name.as_str()
+            ))
+            .arg("-c")
+            .arg(format!("remote.{}.fetch=^refs/*", remote_name.as_str()));
         // Currently jj does not support commit hooks, so we prevent git from running
         // them
         //
@@ -341,6 +306,12 @@ impl GitSubprocessContext {
     /// insists on naming a branch (it rejects `--detach` and `--no-checkout`),
     /// but leaves that branch unborn, so the caller can move HEAD off it
     /// before anyone sees the worktree.
+    ///
+    /// The paths Git records follow Git's `worktree.useRelativePaths` setting,
+    /// which defaults to absolute paths. jj does not turn it on: relative
+    /// paths make Git 2.48 and later set `extensions.relativeWorktrees` in
+    /// the repository's config, and older Git then refuses every command in
+    /// the repository and all its worktrees.
     pub(crate) fn spawn_worktree_add(
         &self,
         destination: &Path,
@@ -348,10 +319,6 @@ impl GitSubprocessContext {
     ) -> Result<(), GitSubprocessError> {
         let mut command = self.create_command();
         command.stdout(Stdio::null());
-        // Use relative paths to match jj's convention for portable
-        // repositories. Silently ignored by git versions that don't support
-        // it.
-        command.args(["-c", "worktree.useRelativePaths=true"]);
         command.args(["worktree", "add", "--orphan", "-b", branch_name, "--"]);
         command.arg(destination);
 
@@ -361,14 +328,14 @@ impl GitSubprocessContext {
     }
 
     /// Fix up the paths Git recorded for the worktree at `worktree_path`,
-    /// after the worktree or the repository has been moved.
+    /// after the worktree or the repository has been moved. The paths follow
+    /// `worktree.useRelativePaths`, as in [`Self::spawn_worktree_add`].
     pub(crate) fn spawn_worktree_repair(
         &self,
         worktree_path: &Path,
     ) -> Result<(), GitSubprocessError> {
         let mut command = self.create_command();
         command.stdout(Stdio::null());
-        command.args(["-c", "worktree.useRelativePaths=true"]);
         command.args(["worktree", "repair", "--"]);
         command.arg(worktree_path);
 
@@ -376,47 +343,6 @@ impl GitSubprocessContext {
 
         parse_git_worktree_output(output)
     }
-}
-
-/// The only classifications established by cat-file's stdout and exit status.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CatFileClassification {
-    Missing,
-    Present,
-    Unresolved,
-}
-
-pub(crate) fn parse_cat_file_classification(
-    output: &Output,
-    id: gix::ObjectId,
-    kind: gix::objs::Kind,
-) -> Result<CatFileClassification, GitSubprocessError> {
-    if output.status.code() == Some(128) && output.stdout.is_empty() {
-        return Ok(CatFileClassification::Unresolved);
-    }
-    if output.status.success() {
-        if output.stdout == format!("{id} missing\n").as_bytes() {
-            return Ok(CatFileClassification::Missing);
-        }
-        let prefix = format!("{id} {kind} ");
-        if let Some(size) = output.stdout.strip_prefix(prefix.as_bytes())
-            && let Some(size) = size.strip_suffix(b"\n")
-            && size.iter().all(u8::is_ascii_digit)
-            && size
-                .to_str()
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .is_some()
-        {
-            return Ok(CatFileClassification::Present);
-        }
-    }
-    Err(GitSubprocessError::External(format!(
-        "Invalid cat-file classification for {id} ({kind}): {}; stdout: {:?}; stderr: {}",
-        output.status,
-        BStr::new(&output.stdout),
-        BStr::new(&output.stderr),
-    )))
 }
 
 /// Generate a GitSubprocessError::ExternalGitError if the stderr output was not
@@ -481,6 +407,16 @@ fn parse_no_remote_ref(stderr: &[u8]) -> Option<String> {
         .map(|refname| refname.to_str_lossy().into_owned())
 }
 
+fn parse_object_format_mismatch(stderr: &[u8]) -> bool {
+    stderr.lines().next().is_some_and(|first_line| {
+        first_line.starts_with(b"fatal: mismatched algorithms: ")
+            || first_line.starts_with(b"fatal: the server does not support algorithm ")
+            || first_line == b"fatal: Server does not support this repository's object format"
+            || first_line
+                == b"fatal: the receiving end does not support this repository's hash algorithm"
+    })
+}
+
 /// Parse remote tracking branch not found
 ///
 /// This returns true if the error was detected
@@ -541,6 +477,10 @@ fn parse_git_fetch_output(output: &Output) -> Result<GitFetchStatus, GitSubproce
 
     if let Some(remote) = parse_no_such_remote(&output.stderr) {
         return Err(GitSubprocessError::NoSuchRepository(remote));
+    }
+
+    if parse_object_format_mismatch(&output.stderr) {
+        return Err(GitSubprocessError::ObjectFormatMismatch);
     }
 
     if let Some(refspec) = parse_no_remote_ref(&output.stderr) {
@@ -615,23 +555,6 @@ fn parse_ref_updates(stdout: &[u8]) -> Result<GitRefUpdates, GitSubprocessError>
         }
     }
     Ok(GitRefUpdates { updated, rejected })
-}
-
-fn parse_git_branch_prune_output(output: Output) -> Result<(), GitSubprocessError> {
-    if output.status.success() {
-        return Ok(());
-    }
-
-    // There are some git errors we want to parse out
-    if let Some(option) = parse_unknown_option(&output.stderr) {
-        return Err(GitSubprocessError::UnsupportedGitOption(option));
-    }
-
-    if parse_no_remote_tracking_branch(&output.stderr).is_some() {
-        return Ok(());
-    }
-
-    Err(external_git_error(&output.stderr))
 }
 
 fn parse_git_worktree_output(output: Output) -> Result<(), GitSubprocessError> {
@@ -800,6 +723,10 @@ fn parse_git_push_output(
         return Err(GitSubprocessError::NoSuchRepository(remote));
     }
 
+    if parse_object_format_mismatch(&output.stderr) {
+        return Err(GitSubprocessError::ObjectFormatMismatch);
+    }
+
     if output
         .stderr
         .lines()
@@ -860,38 +787,6 @@ impl GitSidebandLineTerminator {
 
 fn wait_with_output(child: Child) -> Result<Output, GitSubprocessError> {
     child.wait_with_output().map_err(GitSubprocessError::Wait)
-}
-
-/// Writes stdin while `wait_with_output()` collects the child's output.
-///
-/// An early rejection's BrokenPipe never replaces the child's failure status and
-/// stderr.
-fn wait_with_object_ids(
-    mut child: Child,
-    ids: &[gix::ObjectId],
-) -> Result<Output, GitSubprocessError> {
-    thread::scope(|scope| {
-        let mut stdin = io::BufWriter::new(child.stdin.take().expect("stdin should be piped"));
-        let writer = scope.spawn(move || -> io::Result<()> {
-            for id in ids {
-                writeln!(stdin, "{id}")?;
-            }
-            stdin.flush()
-        });
-        let output = wait_with_output(child);
-        let written = writer.join().expect("stdin writer should not panic");
-        let output = output?;
-        if let Err(error) = written
-            && output.status.success()
-        {
-            return Err(GitSubprocessError::External(format!(
-                "Failed to write object IDs: {error}; {}; stderr: {}",
-                output.status,
-                BStr::new(&output.stderr),
-            )));
-        }
-        Ok(output)
-    })
 }
 
 /// Like `wait_with_output()`, but also emits sideband data through callback.
@@ -1144,6 +1039,18 @@ and the repository exists. "###;
     const SAMPLE_NO_REMOTE_REF_ERROR: &[u8] = b"fatal: couldn't find remote ref refs/heads/noexist";
     const SAMPLE_NO_REMOTE_TRACKING_BRANCH_ERROR: &[u8] =
         b"error: remote-tracking branch 'bookmark' not found";
+    const SAMPLE_OBJECT_FORMAT_MISMATCH_ERROR: &[u8] =
+        b"fatal: mismatched algorithms: client sha1; server sha256";
+    const SAMPLE_OBJECT_FORMAT_UNADVERTISED_ERROR: &[u8] =
+        b"fatal: the server does not support algorithm 'sha256'";
+    const SAMPLE_OBJECT_FORMAT_MISMATCH_V0_ERROR: &[u8] =
+        br###"fatal: Server does not support this repository's object format
+fatal: the remote end hung up unexpectedly
+"###;
+    const SAMPLE_PUSH_OBJECT_FORMAT_MISMATCH_ERROR: &[u8] =
+        br###"fatal: the receiving end does not support this repository's hash algorithm
+fatal: the remote end hung up unexpectedly
+"###;
     const SAMPLE_PUSH_REFS_PORCELAIN_OUTPUT: &[u8] = b"To origin
 *\tdeadbeef:refs/heads/bookmark1\t[new branch]
 +\tdeadbeef:refs/heads/bookmark2\tabcd..dead
@@ -1204,83 +1111,7 @@ Done";
         use std::os::unix::process::ExitStatusExt as _; // i32
         #[cfg(windows)]
         use std::os::windows::process::ExitStatusExt as _; // u32
-        #[cfg(unix)]
-        let raw = i32::from(code) << 8;
-        #[cfg(windows)]
-        let raw = u32::from(code);
-        ExitStatus::from_raw(raw)
-    }
-
-    #[test]
-    fn test_parse_cat_file_classification() {
-        // Captured with Git 2.47.3 by contrib/test-data/partial-clone/capture.py.
-        // Exit statuses are retained alongside the stdout samples in samples.json.
-        let absent = gix::ObjectId::from_hex(b"1234567890123456789012345678901234567890").unwrap();
-        let blob = gix::ObjectId::from_hex(b"ff6e6b1a505523bd4c9af36bd9d70d136872b225").unwrap();
-        let tree = gix::ObjectId::from_hex(b"c59c602e85ad94b5a21ab3f3c4d999891f122af8").unwrap();
-        let output = |code, stdout: &[u8]| Output {
-            status: exit_status_from_code(code),
-            stdout: stdout.to_vec(),
-            stderr: b"diagnostic text is not a classification".to_vec(),
-        };
-        for (id, kind, status, stdout, expected) in [
-            (
-                absent,
-                gix::objs::Kind::Blob,
-                0,
-                b"1234567890123456789012345678901234567890 missing\n".as_slice(),
-                CatFileClassification::Missing,
-            ),
-            (
-                blob,
-                gix::objs::Kind::Blob,
-                0,
-                b"ff6e6b1a505523bd4c9af36bd9d70d136872b225 blob 19\n".as_slice(),
-                CatFileClassification::Present,
-            ),
-            (
-                blob,
-                gix::objs::Kind::Blob,
-                128,
-                b"".as_slice(),
-                CatFileClassification::Unresolved,
-            ),
-            (
-                tree,
-                gix::objs::Kind::Tree,
-                128,
-                b"".as_slice(),
-                CatFileClassification::Unresolved,
-            ),
-        ] {
-            assert_eq!(
-                parse_cat_file_classification(&output(status, stdout), id, kind).unwrap(),
-                expected
-            );
-        }
-        for (status, stdout) in [
-            (1, format!("{absent} missing\n")),
-            (128, format!("{absent} missing\n")),
-            (0, String::new()),
-            (0, format!("{absent} missing\nextra\n")),
-            (0, format!("{blob} missing\n")),
-            (0, format!("{absent} tree 19\n")),
-            (0, format!("{absent} blob invalid\n")),
-            (0, format!("{absent} blob 19 extra\n")),
-            (0, format!("{absent} blob 19\n\n")),
-            (0, format!("{absent} missing")),
-            (0, format!("{absent} missing\r\n")),
-        ] {
-            assert!(
-                parse_cat_file_classification(
-                    &output(status, stdout.as_bytes()),
-                    absent,
-                    gix::objs::Kind::Blob,
-                )
-                .is_err(),
-                "accepted {status}: {stdout:?}"
-            );
-        }
+        ExitStatus::from_raw(code.into())
     }
 
     #[test]
@@ -1322,6 +1153,30 @@ Done";
     }
 
     #[test]
+    fn test_parse_object_format_mismatch() {
+        assert!(parse_object_format_mismatch(
+            SAMPLE_OBJECT_FORMAT_MISMATCH_ERROR
+        ));
+        assert!(parse_object_format_mismatch(
+            SAMPLE_OBJECT_FORMAT_UNADVERTISED_ERROR
+        ));
+        assert!(parse_object_format_mismatch(
+            SAMPLE_OBJECT_FORMAT_MISMATCH_V0_ERROR
+        ));
+        assert!(parse_object_format_mismatch(
+            SAMPLE_PUSH_OBJECT_FORMAT_MISMATCH_ERROR
+        ));
+        assert!(!parse_object_format_mismatch(
+            SAMPLE_NO_SUCH_REPOSITORY_ERROR
+        ));
+        assert!(!parse_object_format_mismatch(SAMPLE_NO_REMOTE_REF_ERROR));
+        assert!(!parse_object_format_mismatch(
+            SAMPLE_PUSH_REFS_PORCELAIN_OUTPUT
+        ));
+        assert!(!parse_object_format_mismatch(SAMPLE_OK_STDERR));
+    }
+
+    #[test]
     fn test_parse_no_remote_tracking_branch() {
         assert_eq!(
             parse_no_remote_tracking_branch(SAMPLE_NO_SUCH_REPOSITORY_ERROR),
@@ -1358,6 +1213,32 @@ Done";
             parse_git_fetch_output(&output),
             Ok(GitFetchStatus::Updates(updates))
                 if updates.updated.is_empty() && updates.rejected.len() == 1
+        );
+    }
+
+    #[test]
+    fn test_parse_git_push_output_object_format_mismatch() {
+        let output = Output {
+            status: exit_status_from_code(128),
+            stdout: b"".to_vec(),
+            stderr: SAMPLE_PUSH_OBJECT_FORMAT_MISMATCH_ERROR.to_vec(),
+        };
+        assert_matches!(
+            parse_git_push_output(output, &mut GitSubprocessCapture::default()),
+            Err(GitSubprocessError::ObjectFormatMismatch)
+        );
+    }
+
+    #[test]
+    fn test_parse_git_fetch_output_object_format_mismatch() {
+        let output = Output {
+            status: exit_status_from_code(128),
+            stdout: b"".to_vec(),
+            stderr: SAMPLE_OBJECT_FORMAT_MISMATCH_ERROR.to_vec(),
+        };
+        assert_matches!(
+            parse_git_fetch_output(&output),
+            Err(GitSubprocessError::ObjectFormatMismatch)
         );
     }
 
@@ -1465,7 +1346,6 @@ Done";
             pushed,
             rejected,
             remote_rejected,
-            unexported_bookmarks: _,
         } = parse_ref_pushes(SAMPLE_PUSH_REFS_PORCELAIN_OUTPUT).unwrap();
         assert_eq!(
             pushed,

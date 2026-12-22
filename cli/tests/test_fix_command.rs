@@ -575,7 +575,7 @@ fn test_relative_tool_path_from_subdirectory() -> TestResult {
     work_dir.write_file("test.txt", "hello world\n");
     let sub_dir = work_dir.create_dir("subdir");
     work_dir.write_file("subdir/nested.txt", "nested content\n");
-    work_dir.run_jj(["debug", "snapshot"]).success();
+    work_dir.run_jj(["util", "snapshot"]).success();
     let setup_opid = work_dir.current_operation_id();
 
     // Run fix from workspace root
@@ -2242,11 +2242,36 @@ fn test_fix_line_range_args_migration() {
     let output = work_dir.run_jj(["fix"]).success();
     insta::assert_snapshot!(output, @r#"
     ------- stderr -------
-    Warning: Deprecated user-level config: fix.tools.tool-1.line-range-arg is updated to fix.tools.tool-1.line-range-args = ["--line-ranges=$first-$last"]
+    Warning: Deprecated user-level config: replace fix.tools.tool-1.line-range-arg with fix.tools.tool-1.line-range-args = ["--line-ranges=$first-$last"]
     Fixed 1 commits of 1 checked.
     Working copy  (@) now at: qpvuntsm bce2043c (no description set)
     Parent commit (@-)      : zzzzzzzz 00000000 (empty) (no description set)
     Added 0 files, modified 1 files, removed 0 files
     [EOF]
     "#);
+}
+
+#[test]
+fn test_fix_revision_hint() {
+    let test_env = TestEnvironment::default();
+    test_env.run_jj_in(".", ["git", "init", "repo"]).success();
+    let work_dir = test_env.work_dir("repo");
+
+    let variants: [&[&str]; _] = [
+        &["fix", "-r", "@"],
+        &["fix", "--revision=@"],
+        &["fix", "--revisions", "@"],
+        &["fix", "-r", "@", "-r", "@-"],
+    ];
+    insta::allow_duplicates!(for variant_args in variants {
+        let output = work_dir.run_jj(variant_args);
+        insta::assert_snapshot!(output, @"
+        ------- stderr -------
+        Error: `jj fix` does not have a `--revision`/`-r` option.
+        Hint: Fixing a revision without also fixing its descendants can cause confusing and unnecessary merge conflicts in descendants.
+        Hint: To fix files in a revision and its descendants, use `--source`/`-s` (see `jj help fix`).
+        [EOF]
+        [exit status: 2]
+        ");
+    });
 }

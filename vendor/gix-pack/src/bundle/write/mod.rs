@@ -1,3 +1,4 @@
+use gix_error::Result;
 use std::{
     io,
     io::Write,
@@ -6,13 +7,15 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
-use gix_error::{ExnResult, ResultExt, message};
-use gix_features::{interrupt, progress, progress::Progress};
+use gix_error::{ResultExt, message};
 use gix_tempfile::{AutoRemove, ContainingDirectory};
+use gix_utils::interrupt;
+use gix_utils::progress;
+use gix_utils::progress::Progress;
 
 use crate::data;
 
-use gix_features::progress::prodash::DynNestedProgress;
+use gix_utils::progress::prodash::DynNestedProgress;
 
 mod types;
 use types::{LockWriter, PassThrough};
@@ -33,7 +36,7 @@ pub enum ProgressId {
     IndexingSteps(PhantomData<crate::index::write::ProgressId>),
 }
 
-impl From<ProgressId> for gix_features::progress::Id {
+impl From<ProgressId> for gix_utils::progress::Id {
     fn from(v: ProgressId) -> Self {
         match v {
             ProgressId::ReadPackBytes => *b"BWRB",
@@ -47,10 +50,11 @@ impl crate::Bundle {
     ///
     /// In the latter case, the functionality provided here is more a kind of pack data stream validation.
     ///
-    /// * `progress` provides detailed progress information which can be discarded with [`gix_features::progress::Discard`].
+    /// * `progress` provides detailed progress information which can be discarded with [`gix_utils::progress::Discard`].
     /// * `should_interrupt` is checked regularly and when true, the whole operation will stop.
-    /// * `thin_pack_base_object_lookup` If set, we expect to see a thin-pack with objects that reference their base object by object id which is
-    ///   expected to exist in the object database the bundle is contained within.
+    /// * `thin_pack_base_object_lookup` retrieves external bases to insert into the output pack, completing a thin pack.
+    ///   Ref-deltas whose bases are not found through this lookup are resolved in-pack during indexing, including forward
+    ///   references. A base available neither through the lookup nor in the pack causes the operation to fail.
     /// * `object_hash` specifies the hash to use for writing the bundle.
     /// * `options` further configure how the task is performed.
     ///
@@ -67,8 +71,8 @@ impl crate::Bundle {
         thin_pack_base_object_lookup: Option<impl gix_object::Find>,
         object_hash: gix_hash::Kind,
         options: Options,
-    ) -> ExnResult<Outcome> {
-        let _span = gix_features::trace::coarse!("gix_pack::Bundle::write_to_directory()");
+    ) -> Result<Outcome> {
+        let _span = gix_trace::coarse!("gix_pack::Bundle::write_to_directory()");
         let mut read_progress = progress.add_child_with_id("read pack".into(), ProgressId::ReadPackBytes.into());
         read_progress.init(None, progress::bytes());
         let pack = progress::Read {
@@ -80,12 +84,12 @@ impl crate::Bundle {
             64 * 1024,
             match directory.as_ref() {
                 Some(directory) => gix_tempfile::new(directory, ContainingDirectory::Exists, AutoRemove::Tempfile)
-                    .or_raise_erased(|| message("Could not create temporary pack file"))?,
+                    .or_raise(|| message("Could not create temporary pack file"))?,
                 None => gix_tempfile::new(std::env::temp_dir(), ContainingDirectory::Exists, AutoRemove::Tempfile)
-                    .or_raise_erased(|| message("Could not create temporary pack file"))?,
+                    .or_raise(|| message("Could not create temporary pack file"))?,
             },
         )));
-        let (pack_entries_iter, pack_version): (Box<dyn Iterator<Item = ExnResult<data::input::Entry>>>, _) =
+        let (pack_entries_iter, pack_version): (Box<dyn Iterator<Item = Result<data::input::Entry>>>, _) =
             match thin_pack_base_object_lookup {
                 Some(thin_pack_lookup) => {
                     let pack = interrupt::Read {
@@ -180,8 +184,8 @@ impl crate::Bundle {
         thin_pack_base_object_lookup: Option<impl gix_object::Find + Send + 'static>,
         object_hash: gix_hash::Kind,
         options: Options,
-    ) -> ExnResult<Outcome> {
-        let _span = gix_features::trace::coarse!("gix_pack::Bundle::write_to_directory_eagerly()");
+    ) -> Result<Outcome> {
+        let _span = gix_trace::coarse!("gix_pack::Bundle::write_to_directory_eagerly()");
         let mut read_progress = progress.add_child_with_id("read pack".into(), ProgressId::ReadPackBytes.into()); /* Bundle Write Read pack Bytes*/
         read_progress.init(pack_size.map(|s| s as usize), progress::bytes());
         let pack = progress::Read {
@@ -191,13 +195,13 @@ impl crate::Bundle {
 
         let data_file = Arc::new(parking_lot::Mutex::new(io::BufWriter::new(match directory.as_ref() {
             Some(directory) => gix_tempfile::new(directory, ContainingDirectory::Exists, AutoRemove::Tempfile)
-                .or_raise_erased(|| message("Could not create temporary pack file"))?,
+                .or_raise(|| message("Could not create temporary pack file"))?,
             None => gix_tempfile::new(std::env::temp_dir(), ContainingDirectory::Exists, AutoRemove::Tempfile)
-                .or_raise_erased(|| message("Could not create temporary pack file"))?,
+                .or_raise(|| message("Could not create temporary pack file"))?,
         })));
         let eight_pages = 4096 * 8;
         let (pack_entries_iter, pack_version): (
-            Box<dyn Iterator<Item = ExnResult<data::input::Entry>> + Send + 'static>,
+            Box<dyn Iterator<Item = Result<data::input::Entry>> + Send + 'static>,
             _,
         ) = match thin_pack_base_object_lookup {
             Some(thin_pack_lookup) => {
@@ -240,7 +244,7 @@ impl crate::Bundle {
         };
         let num_objects = pack_entries_iter.size_hint().0;
         let pack_entries_iter =
-            gix_features::parallel::EagerIterIf::new(move || num_objects > 25_000, pack_entries_iter, 5_000, 5);
+            gix_parallel::EagerIterIf::new(move || num_objects > 25_000, pack_entries_iter, 5_000, 5);
 
         let WriteOutcome {
             outcome,
@@ -281,10 +285,10 @@ impl crate::Bundle {
             compression: _,
         }: Options,
         data_file: SharedTempFile,
-        mut pack_entries_iter: Box<dyn Iterator<Item = ExnResult<data::input::Entry>> + 'a>,
+        mut pack_entries_iter: Box<dyn Iterator<Item = Result<data::input::Entry>> + 'a>,
         should_interrupt: &AtomicBool,
         pack_version: data::Version,
-    ) -> ExnResult<WriteOutcome> {
+    ) -> Result<WriteOutcome> {
         let mut indexing_progress = progress.add_child_with_id(
             "create index file".into(),
             ProgressId::IndexingSteps(Default::default()).into(),
@@ -293,7 +297,7 @@ impl crate::Bundle {
             Some(directory) => {
                 let directory = directory.as_ref();
                 let mut index_file = gix_tempfile::new(directory, ContainingDirectory::Exists, AutoRemove::Tempfile)
-                    .or_raise_erased(|| message("Could not create temporary index file"))?;
+                    .or_raise(|| message("Could not create temporary index file"))?;
 
                 let outcome = crate::index::write_data_iter_to_stream(
                     index_kind,
@@ -329,24 +333,23 @@ impl crate::Bundle {
                     } else {
                         let keep_path = data_path.with_extension("keep");
 
-                        std::fs::write(&keep_path, b"")
-                            .or_raise_erased(|| message("Could not create pack keep file"))?;
+                        std::fs::write(&keep_path, b"").or_raise(|| message("Could not create pack keep file"))?;
                         Arc::try_unwrap(data_file)
                             .expect("only one handle left after pack was consumed")
                             .into_inner()
                             .into_inner()
-                            .or_erased()?
+                            .or_error()?
                             .persist(&data_path)
-                            .or_raise_erased(|| message("Could not persist pack file"))?;
+                            .or_raise(|| message("Could not persist pack file"))?;
                         Some(keep_path)
                     };
                     if !index_path.is_file() {
                         index_file
                             .persist(&index_path)
                             .inspect_err(|_err| {
-                                gix_features::trace::warn!("pack file at \"{}\" is retained despite failing to move the index file into place. You can use plumbing to make it usable.",data_path.display());
+                                gix_trace::warn!("pack file at \"{}\" is retained despite failing to move the index file into place. You can use plumbing to make it usable.",data_path.display());
                             })
-                            .or_raise_erased(|| message("Could not persist pack index"))?;
+                            .or_raise(|| message("Could not persist pack index"))?;
                     }
                     WriteOutcome {
                         outcome,

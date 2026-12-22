@@ -33,7 +33,7 @@ fn test_restore() {
     work_dir.remove_file("file1");
     work_dir.write_file("file2", "c\n");
     work_dir.write_file("file3", "c\n");
-    work_dir.run_jj(["debug", "snapshot"]).success();
+    work_dir.run_jj(["util", "snapshot"]).success();
     let setup_opid = work_dir.current_operation_id();
 
     // There is no `-r` argument
@@ -331,7 +331,7 @@ fn test_restore_restore_descendants() {
     index 7898192261..81bf396956 100644
     --- a/file
     +++ b/file
-    @@ -1,1 +1,1 @@
+    @@ -1,1 +1,1 @@ ab
     -a
     +ab
     diff --git a/file2 b/file2
@@ -339,7 +339,7 @@ fn test_restore_restore_descendants() {
     index 0000000000..6178079822
     --- /dev/null
     +++ b/file2
-    @@ -0,0 +1,1 @@
+    @@ -0,0 +1,1 @@ b
     +b
     [EOF]
     ");
@@ -348,7 +348,7 @@ fn test_restore_restore_descendants() {
     index df967b96a5..81bf396956 100644
     --- a/file
     +++ b/file
-    @@ -1,1 +1,1 @@
+    @@ -1,1 +1,1 @@ ab
     -base
     +ab
     [EOF]

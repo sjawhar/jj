@@ -38,6 +38,7 @@ use jj_lib::dsl_util::AliasDeclarationParser;
 use jj_lib::dsl_util::AliasesMap;
 use jj_lib::secure_config::LoadedSecureConfig;
 use jj_lib::secure_config::SecureConfig;
+use jj_lib::store_factories::read_commit_backend_type;
 use rand::SeedableRng as _;
 use rand_chacha::ChaCha20Rng;
 use serde::Serialize as _;
@@ -353,6 +354,7 @@ pub struct ConfigEnv {
     user_config_paths: Vec<ConfigPath>,
     repo_config: Option<SecureConfig>,
     workspace_config: Option<SecureConfig>,
+    commit_backend_name: Option<String>,
     command: Option<String>,
     hostname: Option<String>,
     environment: HashMap<String, String>,
@@ -401,6 +403,7 @@ impl ConfigEnv {
             user_config_paths: env.resolve_user(),
             repo_config: None,
             workspace_config: None,
+            commit_backend_name: None,
             command: None,
             hostname: whoami::hostname().ok(),
             environment,
@@ -532,6 +535,9 @@ impl ConfigEnv {
     pub fn reset_repo_path(&mut self, path: &Path) {
         self.repo_config = Some(SecureConfig::new_repo(path.to_path_buf()));
         self.repo_path = Some(path.to_owned());
+        // The config has to be resolved before the repository is loaded, so
+        // read the commit backend type directly from the file system.
+        self.commit_backend_name = read_commit_backend_type(path).ok();
     }
 
     /// Returns a path to the existing repo-specific config file.
@@ -624,6 +630,14 @@ impl ConfigEnv {
                 true,
             )?
             .and_then(|c| c.config_file))
+    }
+
+    /// Returns the directory under which all workspace-specific config
+    /// subdirectories (one per config ID) are stored.
+    pub fn workspace_configs_root_dir(&self) -> Option<PathBuf> {
+        self.root_config_dir
+            .as_ref()
+            .map(|dir| dir.join(WORKSPACE_CONFIG_DIR))
     }
 
     /// Returns workspace configuration files for modification. Instantiates one
@@ -742,6 +756,7 @@ impl ConfigEnv {
             home_dir: self.home_dir.as_deref(),
             repo_path: self.repo_path.as_deref(),
             workspace_path: self.workspace_path.as_deref(),
+            commit_backend_name: self.commit_backend_name.as_deref(),
             command: self.command.as_deref(),
             hostname: self.hostname.as_deref().unwrap_or(""),
             environment: &self.environment,
@@ -1021,7 +1036,9 @@ pub fn default_config_migrations() -> Vec<ConfigMigrationRule> {
                         continue;
                     };
                     if matches!(layer.look_up_item(new_name), Ok(Some(_))) {
-                        messages.push(format!("{old_name} is deleted (superseded by {new_name})"));
+                        messages.push(format!(
+                            "remove {old_name} (ignored because {new_name} is set)"
+                        ));
                         continue;
                     }
                     let Some(old_value_str) = old_value.as_str() else {
@@ -1035,11 +1052,25 @@ pub fn default_config_migrations() -> Vec<ConfigMigrationRule> {
                     };
                     layer.set_value(new_name, ConfigValue::from_iter([old_value_str]))?;
                     messages.push(format!(
-                        "{old_name} is updated to {new_name} = [{}]",
+                        "replace {old_name} with {new_name} = [{}]",
                         old_value.decorated("", "")
                     ));
                 }
                 Ok(messages.join(", "))
+            },
+        ),
+        // TODO: Delete in jj 0.52+
+        ConfigMigrationRule::rename_update_value(
+            "git.sign-on-push",
+            "revsets.git-sign-on-push",
+            |old_value| {
+                let value = old_value.as_bool().ok_or("expected a boolean")?;
+                Ok(if value {
+                    "~signed() & mine()"
+                } else {
+                    "none()"
+                }
+                .into())
             },
         ),
     ]
@@ -2008,6 +2039,7 @@ mod tests {
             user_config_paths: env.resolve_user(),
             repo_config: None,
             workspace_config: None,
+            commit_backend_name: None,
             command: None,
             hostname: None,
             environment: HashMap::new(),

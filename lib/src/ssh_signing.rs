@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![expect(missing_docs)]
+//! Signing backend using SSH keys via `ssh-keygen`.
 
 use std::ffi::OsStr;
 use std::ffi::OsString;
@@ -24,17 +24,17 @@ use std::process::ExitStatus;
 use std::process::Stdio;
 
 use either::Either;
+use jj_config::config::ConfigGetError;
+use jj_config::config::ConfigGetResultExt as _;
+use jj_config::settings::UserSettings;
+use jj_core::signing::SigStatus;
+use jj_core::signing::SignError;
+use jj_core::signing::SigningBackend;
+use jj_core::signing::Verification;
+use jj_local_util::subprocess_util::suppress_console_window;
 use thiserror::Error;
 
-use crate::config::ConfigGetError;
-use crate::config::ConfigGetResultExt as _;
-use crate::settings::UserSettings;
-use crate::signing::SigStatus;
-use crate::signing::SignError;
-use crate::signing::SigningBackend;
-use crate::signing::Verification;
-use crate::subprocess_util::suppress_console_window;
-
+/// [`SigningBackend`] that signs and verifies using `ssh-keygen`.
 #[derive(Debug)]
 pub struct SshBackend {
     program: OsString,
@@ -43,17 +43,24 @@ pub struct SshBackend {
     default_key: Option<OsString>,
 }
 
+/// Error from the SSH signing backend.
 #[derive(Debug, Error)]
 pub enum SshError {
+    /// The SSH program exited unsuccessfully.
     #[error("SSH sign failed with {exit_status}:\n{stderr}")]
     Command {
+        /// Exit status of the command.
         exit_status: ExitStatus,
+        /// Standard error output of the command.
         stderr: String,
     },
+    /// The output of the SSH program could not be parsed.
     #[error("Failed to parse ssh program response")]
     BadResult,
+    /// Failed to run the SSH program.
     #[error("Failed to run ssh-keygen")]
     Io(#[from] std::io::Error),
+    /// No signing key was specified or configured.
     #[error("Signing key required")]
     MissingKey,
 }
@@ -127,6 +134,11 @@ fn parse_fingerprint(output: &[u8]) -> SshResult<String> {
 }
 
 impl SshBackend {
+    /// Creates a backend that runs `program`.
+    ///
+    /// `allowed_signers` and `revocation_list` are paths to files used for
+    /// verification. `default_key` is used for signing unless another key is
+    /// specified.
     pub fn new(
         program: OsString,
         allowed_signers: Option<OsString>,
@@ -141,6 +153,7 @@ impl SshBackend {
         }
     }
 
+    /// Creates a backend configured from the `signing.*` settings.
     pub fn from_settings(settings: &UserSettings) -> Result<Self, ConfigGetError> {
         let program = settings.get_string("signing.backends.ssh.program")?;
         let allowed_signers = settings
@@ -244,7 +257,12 @@ impl SigningBackend for SshBackend {
             .arg("-n")
             .arg("git");
 
-        Ok(run_command(&mut command, data)?)
+        let mut signature = run_command(&mut command, data)?;
+        // When ssh-keygen signs stdin, it writes the signature to stdout. On
+        // Windows, its C runtime may translate LF to CRLF while writing in text
+        // mode. Normalize the armored signature by dropping '\r'.
+        signature.retain(|&b| b != b'\r');
+        Ok(signature)
     }
 
     fn verify(&self, data: &[u8], signature: &[u8]) -> Result<Verification, SignError> {

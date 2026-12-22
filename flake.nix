@@ -86,6 +86,9 @@
         installPhase = "touch $out";
       });
 
+      # Ensure `nix flake check` builds the development shell
+      checks.devShell = self.devShells.${system}.default;
+
       devShells.default = let
         packages = with pkgs; [
           rustShellToolchain
@@ -99,6 +102,7 @@
           cargo-llvm-cov
 
           # Miscellaneous tools
+          rumdl
           watchman
 
           # In case you need to run `cargo run --bin gen-protos`

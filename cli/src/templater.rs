@@ -34,12 +34,16 @@ use jj_lib::backend::Timestamp;
 use jj_lib::config::ConfigValue;
 use jj_lib::file_util;
 use jj_lib::op_store::TimestampRange;
+use serde::de::IntoDeserializer as _;
 
 use crate::formatter::FormatRecorder;
 use crate::formatter::Formatter;
 use crate::formatter::FormatterExt as _;
 use crate::formatter::LabeledScope;
 use crate::formatter::PlainTextFormatter;
+use crate::template_builder::TemplatePropertyKind;
+use crate::template_value::TemplateValue;
+use crate::template_value::ToTemplateCondition;
 use crate::text_util;
 use crate::time_util;
 
@@ -93,12 +97,6 @@ impl Template for PathBuf {
     }
 }
 
-impl Template for ConfigValue {
-    fn format(&self, formatter: &mut TemplateFormatter) -> io::Result<()> {
-        write!(formatter, "{self}")
-    }
-}
-
 impl Template for Signature {
     fn format(&self, formatter: &mut TemplateFormatter) -> io::Result<()> {
         write!(formatter.labeled("name"), "{}", self.name)?;
@@ -115,9 +113,63 @@ impl Template for Signature {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct ConfigValueWrapper(ConfigValue);
+
+impl ConfigValueWrapper {
+    pub fn new(inner: ConfigValue) -> Self {
+        // .decorated("", "") to trim leading/trailing whitespace
+        Self(inner.decorated("", ""))
+    }
+
+    pub fn into_inner(self) -> ConfigValue {
+        self.0
+    }
+
+    pub fn extract<'de, T: serde::Deserialize<'de>>(self) -> Result<T, TemplatePropertyError> {
+        T::deserialize(self.0.into_deserializer())
+            // map to err.message() because TomlError appends newline to it
+            .map_err(|err| TemplatePropertyError(err.message().into()))
+    }
+}
+
+impl Template for ConfigValueWrapper {
+    fn format(&self, formatter: &mut TemplateFormatter) -> io::Result<()> {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+impl serde::Serialize for ConfigValueWrapper {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        crate::config::to_serializable_value(self.0.clone()).serialize(serializer)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(transparent)]
 pub struct Email(pub String);
+
+// TODO: Should we introduce Option<Email> instead?
+impl ToTemplateCondition for Email {
+    fn to_condition(&self) -> bool {
+        !self.0.is_empty()
+    }
+}
+
+impl PartialEq<String> for Email {
+    fn eq(&self, other: &String) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<Email> for String {
+    fn eq(&self, other: &Email) -> bool {
+        *self == other.0
+    }
+}
 
 impl Template for Email {
     fn format(&self, formatter: &mut TemplateFormatter) -> io::Result<()> {
@@ -461,6 +513,14 @@ impl<T: NoTemplateBooleanCast> OptionalTemplateValue for T {
     }
 }
 
+impl<T> OptionalTemplateValue for Option<T> {
+    type Optional = Self;
+
+    fn from_option(value: Option<Self>) -> Self::Optional {
+        value.unwrap_or_default()
+    }
+}
+
 impl OptionalTemplateValue for BString {
     type Optional = Self;
 
@@ -548,8 +608,7 @@ tuple_impls! {
 
 /// Type-erased [`TemplateProperty`].
 pub type BoxedTemplateProperty<'a, O> = Box<dyn TemplateProperty<Output = O> + 'a>;
-pub type BoxedSerializeProperty<'a> =
-    BoxedTemplateProperty<'a, Box<dyn erased_serde::Serialize + 'a>>;
+pub type BoxedSerializeProperty<'a> = BoxedTemplateProperty<'a, Box<dyn erased_serde::Serialize>>;
 
 /// [`TemplateProperty`] adapters that are useful when implementing methods.
 pub trait TemplatePropertyExt: TemplateProperty {
@@ -588,7 +647,7 @@ pub trait TemplatePropertyExt: TemplateProperty {
     fn into_serialize<'a>(self) -> BoxedSerializeProperty<'a>
     where
         Self: Sized + 'a,
-        Self::Output: serde::Serialize,
+        Self::Output: serde::Serialize + 'static,
     {
         Box::new(self.map(|value| Box::new(value) as Box<dyn erased_serde::Serialize>))
     }
@@ -611,56 +670,16 @@ pub trait TemplatePropertyExt: TemplateProperty {
     }
 
     /// Converts this property into wrapped (or tagged) type.
-    ///
-    /// Use `W::wrap_property()` if the self type is known to be boxed.
-    fn into_dyn_wrapped<'a, W>(self) -> W
+    fn into_dyn_wrapped<'a>(self) -> TemplatePropertyKind<'a>
     where
         Self: Sized + 'a,
-        W: WrapTemplateProperty<'a, Self::Output>,
+        Self::Output: TemplateValue,
     {
-        W::wrap_property(self.into_dyn())
+        TemplatePropertyKind::wrap_property(self)
     }
 }
 
 impl<P: TemplateProperty + ?Sized> TemplatePropertyExt for P {}
-
-/// Wraps template property of type `O` in tagged type.
-///
-/// This is basically [`From<BoxedTemplateProperty<'a, O>>`], but is restricted
-/// to property types.
-#[diagnostic::on_unimplemented(
-    message = "the template property of type `{O}` cannot be wrapped in `{Self}`"
-)]
-pub trait WrapTemplateProperty<'a, O>: Sized {
-    fn wrap_property(property: BoxedTemplateProperty<'a, O>) -> Self;
-}
-
-/// Abstraction trait for a type-erased TemplateProperty
-pub trait AnyTemplateProperty<'a> {
-    fn try_into_serialize(self: Box<Self>) -> Option<BoxedSerializeProperty<'a>>;
-
-    fn try_into_template(self: Box<Self>) -> Option<Box<dyn Template + 'a>>;
-
-    /// If this is a list whose elements convert to `Template`, concatenate with
-    /// the given separator.
-    fn try_join(
-        self: Box<Self>,
-        separator: Box<dyn Template + 'a>,
-    ) -> Option<Box<dyn Template + 'a>>;
-}
-pub type BoxedAnyProperty<'a> = Box<dyn AnyTemplateProperty<'a> + 'a>;
-
-pub fn list_to_boolean<'a, T: 'a>(
-    property: BoxedTemplateProperty<'a, Vec<T>>,
-) -> BoxedTemplateProperty<'a, bool> {
-    property.map(|list| !list.is_empty()).into_dyn()
-}
-
-pub fn option_to_boolean<'a, T: 'a>(
-    property: BoxedTemplateProperty<'a, Option<T>>,
-) -> BoxedTemplateProperty<'a, bool> {
-    property.map(|opt| opt.is_some()).into_dyn()
-}
 
 /// Adapter that wraps literal value in `TemplateProperty`.
 pub struct Literal<O>(pub O);
@@ -742,8 +761,8 @@ impl<'a> SerializeMapProperty<'a> {
     }
 }
 
-impl<'a> TemplateProperty for SerializeMapProperty<'a> {
-    type Output = SerializeMap<'a>;
+impl TemplateProperty for SerializeMapProperty<'_> {
+    type Output = SerializeMap;
 
     fn extract(&self) -> Result<Self::Output, TemplatePropertyError> {
         let entries = self.entries.iter().map(|e| e.extract()).try_collect()?;
@@ -752,20 +771,28 @@ impl<'a> TemplateProperty for SerializeMapProperty<'a> {
 }
 
 /// Wrapper for serializable `(key, value)` pairs.
-pub struct SerializeMap<'a> {
+pub struct SerializeMap {
     entries: Vec<(
-        Box<dyn erased_serde::Serialize + 'a>,
-        Box<dyn erased_serde::Serialize + 'a>,
+        Box<dyn erased_serde::Serialize>,
+        Box<dyn erased_serde::Serialize>,
     )>,
 }
 
-impl serde::Serialize for SerializeMap<'_> {
+impl serde::Serialize for SerializeMap {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
         serializer.collect_map(self.entries.iter().map(|(k, v)| (k, v)))
     }
+}
+
+/// Template that supports list-like behavior.
+pub trait ListTemplate: Template {
+    /// Concatenates items with the given separator.
+    fn join<'a>(self: Box<Self>, separator: Box<dyn Template + 'a>) -> Box<dyn Template + 'a>
+    where
+        Self: 'a;
 }
 
 /// Renders template property of list type with the given separator.
@@ -809,132 +836,24 @@ where
     }
 }
 
-/// Result of a `map()` operation.
-///
-/// The operations supported on MappedProperty are dependent on the "true" type
-/// of `mapped`.
-pub struct ListMapProperty<'a, P, O> {
-    property: P,
-    placeholder: PropertyPlaceholder<O>,
-    mapped: BoxedAnyProperty<'a>,
-}
-
-impl<'a, P, O> ListMapProperty<'a, P, O> {
-    pub fn new(
-        property: P,
-        placeholder: PropertyPlaceholder<O>,
-        mapped: BoxedAnyProperty<'a>,
-    ) -> Self {
-        Self {
-            property,
-            placeholder,
-            mapped,
-        }
-    }
-}
-
-impl<'a, P, O> AnyTemplateProperty<'a> for ListMapProperty<'a, P, O>
+impl<O, P, S, F> ListTemplate for ListPropertyTemplate<P, S, F>
 where
-    P: TemplateProperty + 'a,
+    P: TemplateProperty,
     P::Output: IntoIterator<Item = O>,
-    O: Clone + 'a,
+    S: Template,
+    F: Fn(&mut TemplateFormatter, O) -> io::Result<()>,
 {
-    fn try_into_serialize(self: Box<Self>) -> Option<BoxedSerializeProperty<'a>> {
-        let placeholder = self.placeholder;
-        let mapped = self.mapped.try_into_serialize()?;
-        Some(
-            self.property
-                .and_then(move |property| {
-                    property
-                        .into_iter()
-                        .map(|i| placeholder.with_value(i, || mapped.extract()))
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .into_serialize(),
-        )
-    }
-
-    fn try_into_template(self: Box<Self>) -> Option<Box<dyn Template + 'a>> {
-        self.try_join(Box::new(Literal(" ")))
-    }
-
-    fn try_join(
-        self: Box<Self>,
-        separator: Box<dyn Template + 'a>,
-    ) -> Option<Box<dyn Template + 'a>> {
-        let placeholder = self.placeholder;
-        let mapped = self.mapped.try_into_template()?;
-        Some(Box::new(ListPropertyTemplate::new(
+    fn join<'a>(self: Box<Self>, separator: Box<dyn Template + 'a>) -> Box<dyn Template + 'a>
+    where
+        Self: 'a,
+    {
+        // Once join()-ed, list-like API should be dropped. This is guaranteed by
+        // the return type.
+        Box::new(ListPropertyTemplate::new(
             self.property,
             separator,
-            move |formatter, value| placeholder.with_value(value, || mapped.format(formatter)),
-        )))
-    }
-}
-
-/// AnyTemplateProperty which selects an output based on a boolean condition.
-pub struct ConditionalProperty<'a, P> {
-    pub condition: P,
-    pub on_true: BoxedAnyProperty<'a>,
-    pub on_false: Option<BoxedAnyProperty<'a>>,
-}
-
-impl<'a, P> ConditionalProperty<'a, P> {
-    pub fn new(
-        condition: P,
-        on_true: BoxedAnyProperty<'a>,
-        on_false: Option<BoxedAnyProperty<'a>>,
-    ) -> Self
-    where
-        P: TemplateProperty<Output = bool> + 'a,
-    {
-        Self {
-            condition,
-            on_true,
-            on_false,
-        }
-    }
-}
-
-impl<'a, P> AnyTemplateProperty<'a> for ConditionalProperty<'a, P>
-where
-    P: TemplateProperty<Output = bool> + 'a,
-{
-    fn try_into_serialize(self: Box<Self>) -> Option<BoxedSerializeProperty<'a>> {
-        Some(
-            (
-                self.condition,
-                self.on_true.try_into_serialize()?,
-                self.on_false?.try_into_serialize()?,
-            )
-                .map(
-                    move |(condition, on_true, on_false)| {
-                        if condition { on_true } else { on_false }
-                    },
-                )
-                .into_dyn(),
-        )
-    }
-
-    fn try_into_template(self: Box<Self>) -> Option<Box<dyn Template + 'a>> {
-        Some(Box::new(ConditionalTemplate::new(
-            self.condition,
-            self.on_true.try_into_template()?,
-            // NOTE: We need to propagate out the inner `None` (or else we would
-            // allow a non-template `else` property).
-            match self.on_false {
-                Some(on_false) => on_false.try_into_template()?,
-                None => Box::new(Literal("")),
-            },
-        )))
-    }
-
-    fn try_join(
-        self: Box<Self>,
-        _separator: Box<dyn Template + 'a>,
-    ) -> Option<Box<dyn Template + 'a>> {
-        // NOTE: This is implementable, but currently cannot be called.
-        None
+            self.format_item,
+        ))
     }
 }
 
@@ -986,31 +905,6 @@ impl<T> TryList<T> {
     pub fn new(contents: Vec<T>) -> Self {
         assert!(!contents.is_empty());
         Self(contents)
-    }
-
-    fn try_into_inner<U>(self, mut f: impl FnMut(T) -> Option<U>) -> Option<Vec<U>> {
-        self.0.into_iter().map(&mut f).collect()
-    }
-}
-
-/// Converts type-erased properties if all items support the operation.
-impl<'a> AnyTemplateProperty<'a> for TryList<BoxedAnyProperty<'a>> {
-    fn try_into_serialize(self: Box<Self>) -> Option<BoxedSerializeProperty<'a>> {
-        let properties = self.try_into_inner(|p| p.try_into_serialize())?;
-        Some(Box::new(TryList(properties)))
-    }
-
-    fn try_into_template(self: Box<Self>) -> Option<Box<dyn Template + 'a>> {
-        let templates = self.try_into_inner(|p| p.try_into_template())?;
-        Some(Box::new(TryList(templates)))
-    }
-
-    fn try_join(
-        self: Box<Self>,
-        _separator: Box<dyn Template + 'a>,
-    ) -> Option<Box<dyn Template + 'a>> {
-        // NOTE: This is implementable, but currently cannot be called.
-        None
     }
 }
 

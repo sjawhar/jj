@@ -22,14 +22,15 @@ use itertools::Itertools as _;
 use jj_lib::file_util;
 use jj_lib::git;
 use jj_lib::git::GitFetch;
+use jj_lib::git::GitFetchError;
 use jj_lib::git::GitFetchRefExpression;
 use jj_lib::git::GitImportOptions;
 use jj_lib::git::GitSettings;
-use jj_lib::git::expand_fetch_refspecs;
 use jj_lib::ref_name::RefName;
 use jj_lib::ref_name::RefNameBuf;
 use jj_lib::ref_name::RemoteName;
 use jj_lib::ref_name::RemoteNameBuf;
+use jj_lib::ref_name::WorkspaceName;
 use jj_lib::repo::Repo as _;
 use jj_lib::str_util::StringExpression;
 use jj_lib::workspace::Workspace;
@@ -143,10 +144,11 @@ pub struct GitCloneArgs {
 
     /// Object hash algorithm for the local Git repository.
     ///
-    /// *Must* match the remote's hash algorithm, otherwise the operation will
-    /// fail. Most existing repositories today still use the classic SHA-1
-    /// format, which is also the default if not configured otherwise by the
-    /// [git.object-hash config].
+    /// If not given, the remote's hash algorithm is used. Git can't report the
+    /// hash algorithm of an empty remote yet, so in that case the
+    /// [git.object-hash config] is used, which defaults to SHA-1.
+    ///
+    /// If given, it must match the remote's hash algorithm, or the clone fails.
     ///
     /// See also Git's [hash-function-transition] document for an in-depth
     /// explanation of the migration towards stronger hash functions.
@@ -160,11 +162,13 @@ pub struct GitCloneArgs {
 }
 
 fn clone_destination_for_source(source: &str) -> Option<&str> {
-    let destination = source.strip_suffix(".git").unwrap_or(source);
-    let destination = destination.strip_suffix('/').unwrap_or(destination);
+    let destination = source.trim_end_matches(['/', '\\']);
+    let destination = destination.strip_suffix(".git").unwrap_or(destination);
+    let destination = destination.trim_end_matches(['/', '\\']);
     destination
-        .rsplit_once(&['/', '\\', ':'][..])
-        .map(|(_, name)| name)
+        .rsplit(['/', '\\', ':'])
+        .next()
+        .filter(|name| !name.is_empty())
 }
 
 pub async fn cmd_git_clone(
@@ -219,11 +223,12 @@ pub async fn cmd_git_clone(
     let canonical_wc_path = dunce::canonicalize(&wc_path)
         .map_err(|err| user_error_with_message(format!("Failed to create {wc_path_str}"), err))?;
 
-    let clone_result: Result<_, CommandError> = async {
+    let clone = async |object_hash: ObjectHash| -> Result<_, CommandError> {
         let (workspace_command, config_env) = init_workspace(
             ui,
             command,
             &canonical_wc_path,
+            WorkspaceName::DEFAULT,
             colocate,
             object_hash.into(),
         )
@@ -237,8 +242,8 @@ pub async fn cmd_git_clone(
         } else {
             StringExpression::all()
         };
-        let tag = if let Some(expr) = specific_tag_expr {
-            expr
+        let tag = if let Some(expr) = &specific_tag_expr {
+            expr.clone()
         } else if let Some(expr) = parse_remote_fetch_tags(ui, &remote_settings, remote_name)? {
             expr
         } else {
@@ -256,18 +261,46 @@ pub async fn cmd_git_clone(
         )
         .await?;
         Ok((workspace_command, default_branch, config_env))
-    }
-    .await;
+    };
+    let remove_repo_dirs = || -> io::Result<()> {
+        let sub_dirs = [Some(".jj"), colocate.then_some(".git")];
+        for &name in sub_dirs.iter().flatten() {
+            let dir = canonical_wc_path.join(name);
+            fs::remove_dir_all(&dir).or_else(|err| match err.kind() {
+                io::ErrorKind::NotFound => Ok(()),
+                _ => Err(err),
+            })?;
+        }
+        Ok(())
+    };
+
+    let clone_result = match clone(object_hash).await {
+        Err(mut err) if is_object_format_mismatch(&err) => {
+            if args.object_hash.is_some() {
+                err.add_hint("Remove `--object-hash` to clone with the remote's object format.");
+                Err(err)
+            } else if remove_repo_dirs().is_err() {
+                Err(err)
+            } else {
+                // There are only two object formats, so the remote uses the other one.
+                let remote_object_hash = match object_hash {
+                    ObjectHash::Sha1 => ObjectHash::Sha256,
+                    ObjectHash::Sha256 => ObjectHash::Sha1,
+                };
+                let name = gix::hash::Kind::from(remote_object_hash);
+                writeln!(
+                    ui.status(),
+                    "Remote repository uses the {name} object format. Retrying with it."
+                )
+                .ok();
+                clone(remote_object_hash).await
+            }
+        }
+        result => result,
+    };
     if clone_result.is_err() {
         let clean_up_dirs = || -> io::Result<()> {
-            let sub_dirs = [Some(".jj"), colocate.then_some(".git")];
-            for &name in sub_dirs.iter().flatten() {
-                let dir = canonical_wc_path.join(name);
-                fs::remove_dir_all(&dir).or_else(|err| match err.kind() {
-                    io::ErrorKind::NotFound => Ok(()),
-                    _ => Err(err),
-                })?;
-            }
+            remove_repo_dirs()?;
             if !wc_path_existed {
                 fs::remove_dir(&canonical_wc_path)?;
             }
@@ -322,18 +355,24 @@ pub async fn cmd_git_clone(
     Ok(())
 }
 
+fn is_object_format_mismatch(err: &CommandError) -> bool {
+    let fetch_err = err.error.downcast_ref::<GitFetchError>();
+    fetch_err.is_some_and(GitFetchError::is_object_format_mismatch)
+}
+
 async fn init_workspace(
     ui: &Ui,
     command: &CommandHelper,
     wc_path: &Path,
+    workspace_name: &WorkspaceName,
     colocate: bool,
     object_hash: gix::hash::Kind,
 ) -> Result<(WorkspaceCommandHelper, ConfigEnv), CommandError> {
     let (settings, config_env) = command.settings_for_new_workspace(ui, wc_path)?;
     let (workspace, repo) = if colocate {
-        Workspace::init_colocated_git(&settings, wc_path, object_hash).await?
+        Workspace::init_colocated_git(&settings, wc_path, workspace_name, object_hash).await?
     } else {
-        Workspace::init_internal_git(&settings, wc_path, object_hash).await?
+        Workspace::init_internal_git(&settings, wc_path, workspace_name, object_hash).await?
     };
     let workspace_command = command.for_workable_repo(ui, workspace, repo)?;
     maybe_add_gitignore(&workspace_command)?;
@@ -361,7 +400,7 @@ async fn configure_remote(
         .repo_loader()
         .load_operation(workspace_command.repo().op_id())
         .await?;
-    let repo = workspace.repo_loader().load_at(&op).await?;
+    let repo = workspace.load_at(&op).await?;
     command.for_workable_repo(ui, workspace, repo)
 }
 
@@ -392,16 +431,7 @@ async fn fetch_new_remote(
     tx.mark_import_from_git();
     let (default_branch, import_stats) = {
         let mut git_fetch = GitFetch::new(tx.repo_mut(), subprocess_options, &import_options)?;
-
-        let fetch_refspecs = expand_fetch_refspecs(remote_name, ref_expr.clone())?;
-
-        git_fetch.fetch(
-            remote_name,
-            fetch_refspecs,
-            &mut GitSubprocessUi::new(ui),
-            depth,
-        )?;
-
+        git_fetch.fetch(remote_name, ref_expr, &mut GitSubprocessUi::new(ui), depth)?;
         let import_stats = git_fetch.import_refs().await?;
 
         let default_branch = git_fetch.get_default_branch(remote_name)?;
@@ -458,4 +488,35 @@ async fn fetch_new_remote(
     tx.finish(ui, "fetch from git remote into empty repo")
         .await?;
     Ok((working_branch.map(ToOwned::to_owned), working_is_default))
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    #[test_case("https://github.com/user/repo", Some("repo") ; "https without .git")]
+    #[test_case("https://github.com/user/repo/", Some("repo") ; "https with trailing slash")]
+    #[test_case("https://github.com/user/repo.git", Some("repo") ; "https with .git")]
+    #[test_case("https://github.com/user/repo.git/", Some("repo") ; "https with .git and trailing slash")]
+    #[test_case("https://github.com/user/repo.git///", Some("repo") ; "https with .git and multiple trailing slashes")]
+    #[test_case("git@github.com:user/repo.git/", Some("repo") ; "scp-like with .git and trailing slash")]
+    #[test_case("git@github.com:user-repo.git", Some("user-repo") ; "scp-like without slash")]
+    #[test_case(r"git@github.com:user\repo.git\", Some("repo") ; "scp-like with backslashes")]
+    #[test_case("file:///path/to/repo/.git", Some("repo") ; "file url ending in /.git")]
+    #[test_case("file:///path/to/repo/.git/", Some("repo") ; "file url ending in /.git/")]
+    #[test_case(r"C:\path\to\repo.git\", Some("repo") ; "windows path with .git and trailing backslash")]
+    #[test_case("repo", Some("repo") ; "bare name")]
+    #[test_case("repo.git", Some("repo") ; "bare name with .git")]
+    #[test_case("/", None ; "root slash")]
+    #[test_case("/.git", None ; "root .git")]
+    #[test_case("/.git/", None ; "root .git with trailing slash")]
+    #[test_case("git@github.com:", None ; "scp-like with trailing colon")]
+    #[test_case("abc/.git/.git", Some(".git") ; "nested .git")]
+    #[test_case(r"abc\.git\.git", Some(".git") ; "nested .git with backslashes")]
+    #[test_case(r"abc\.git\.git\", Some(".git") ; "nested .git with backslashes and trailing backslash")]
+    fn test_clone_destination_for_source(source: &str, expected: Option<&str>) {
+        assert_eq!(clone_destination_for_source(source), expected);
+    }
 }

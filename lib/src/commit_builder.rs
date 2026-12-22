@@ -12,32 +12,34 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![expect(missing_docs)]
+//! Builders for creating new commits and rewriting existing ones.
 
 use std::sync::Arc;
 
-use pollster::FutureExt as _;
+use jj_config::settings::JJRng;
+use jj_config::settings::SignBehavior;
+use jj_config::settings::SignSettings;
+use jj_config::settings::UserSettings;
+use jj_core::backend;
+use jj_core::backend::BackendError;
+use jj_core::backend::BackendResult;
+use jj_core::backend::ChangeId;
+use jj_core::backend::CommitId;
+use jj_core::backend::Signature;
+use jj_core::backend::TreeId;
+use jj_core::commit::Commit;
+use jj_core::commit::is_backend_commit_empty;
+use jj_core::conflict_labels::ConflictLabels;
+use jj_core::merge::Merge;
+use jj_core::merged_tree::MergedTree;
+use jj_core::store::Store;
 
-use crate::backend;
-use crate::backend::BackendError;
-use crate::backend::BackendResult;
-use crate::backend::ChangeId;
-use crate::backend::CommitId;
-use crate::backend::Signature;
-use crate::backend::TreeId;
-use crate::commit::Commit;
-use crate::commit::is_backend_commit_empty;
-use crate::conflict_labels::ConflictLabels;
-use crate::merge::Merge;
-use crate::merged_tree::MergedTree;
 use crate::repo::MutableRepo;
 use crate::repo::Repo;
-use crate::settings::JJRng;
-use crate::settings::SignBehavior;
-use crate::settings::SignSettings;
-use crate::settings::UserSettings;
-use crate::store::Store;
 
+/// Builder for a new or rewritten commit in a [`MutableRepo`].
+///
+/// Created by [`MutableRepo::new_commit()`] or [`MutableRepo::rewrite_commit()`].
 #[must_use]
 pub struct CommitBuilder<'repo> {
     mut_repo: &'repo mut MutableRepo,
@@ -59,32 +61,39 @@ impl CommitBuilder<'_> {
         self
     }
 
+    /// Returns the parents of the new commit.
     pub fn parents(&self) -> &[CommitId] {
         self.inner.parents()
     }
 
+    /// Sets the parents of the new commit. Panics if `parents` is empty.
     pub fn set_parents(mut self, parents: Vec<CommitId>) -> Self {
         self.inner.set_parents(parents);
         self
     }
 
+    /// Returns the predecessors of the new commit.
     pub fn predecessors(&self) -> &[CommitId] {
         self.inner.predecessors()
     }
 
+    /// Sets the predecessors of the new commit.
     pub fn set_predecessors(mut self, predecessors: Vec<CommitId>) -> Self {
         self.inner.set_predecessors(predecessors);
         self
     }
 
+    /// Returns the tree of the new commit.
     pub fn tree(&self) -> MergedTree {
         self.inner.tree()
     }
 
+    /// Returns the root tree ids of the new commit.
     pub fn tree_ids(&self) -> &Merge<TreeId> {
         self.inner.tree_ids()
     }
 
+    /// Sets the tree of the new commit.
     pub fn set_tree(mut self, tree: MergedTree) -> Self {
         self.inner.set_tree(tree);
         self
@@ -95,42 +104,51 @@ impl CommitBuilder<'_> {
         self.inner.is_empty(self.mut_repo).await
     }
 
+    /// Returns the change id of the new commit.
     pub fn change_id(&self) -> &ChangeId {
         self.inner.change_id()
     }
 
+    /// Sets the change id of the new commit.
     pub fn set_change_id(mut self, change_id: ChangeId) -> Self {
         self.inner.set_change_id(change_id);
         self
     }
 
+    /// Assigns a new random change id to the new commit.
     pub fn generate_new_change_id(mut self) -> Self {
         self.inner.generate_new_change_id();
         self
     }
 
+    /// Returns the commit description.
     pub fn description(&self) -> &str {
         self.inner.description()
     }
 
+    /// Sets the commit description.
     pub fn set_description(mut self, description: impl Into<String>) -> Self {
         self.inner.set_description(description);
         self
     }
 
+    /// Returns the commit author.
     pub fn author(&self) -> &Signature {
         self.inner.author()
     }
 
+    /// Sets the commit author.
     pub fn set_author(mut self, author: Signature) -> Self {
         self.inner.set_author(author);
         self
     }
 
+    /// Returns the commit committer.
     pub fn committer(&self) -> &Signature {
         self.inner.committer()
     }
 
+    /// Sets the commit committer.
     pub fn set_committer(mut self, committer: Signature) -> Self {
         self.inner.set_committer(committer);
         self
@@ -141,25 +159,30 @@ impl CommitBuilder<'_> {
         self.inner.is_discardable(self.mut_repo).await
     }
 
+    /// Returns the signing settings.
     pub fn sign_settings(&self) -> &SignSettings {
         self.inner.sign_settings()
     }
 
+    /// Sets whether and when the new commit should be signed.
     pub fn set_sign_behavior(mut self, sign_behavior: SignBehavior) -> Self {
         self.inner.set_sign_behavior(sign_behavior);
         self
     }
 
+    /// Sets the key to sign the new commit with, overriding the configured key.
     pub fn set_sign_key_override(mut self, sign_key: String) -> Self {
         self.inner.set_sign_key_override(sign_key);
         self
     }
 
+    /// Clears the signing key override so the configured key is used.
     pub fn clear_sign_key_override(mut self) -> Self {
         self.inner.clear_sign_key_override();
         self
     }
 
+    /// Writes the new commit and makes it visible in the repo.
     pub async fn write(self) -> BackendResult<Commit> {
         self.inner.write(self.mut_repo).await
     }
@@ -182,6 +205,8 @@ pub struct DetachedCommitBuilder {
     sign_key_override: Option<String>,
     sign_settings: SignSettings,
     record_predecessors_in_commit: bool,
+    /// Whether `commit.change_id` was drawn at random for this commit.
+    drawn_change_id: bool,
 }
 
 impl DetachedCommitBuilder {
@@ -221,12 +246,13 @@ impl DetachedCommitBuilder {
             sign_key_override: None,
             sign_settings: settings.sign_settings(),
             record_predecessors_in_commit,
+            drawn_change_id: true,
         }
     }
 
     /// Only called from [`MutableRepo::rewrite_commit`]. Use that function
     /// instead.
-    pub(crate) fn for_rewrite_from(
+    pub(crate) async fn for_rewrite_from(
         repo: &dyn Repo,
         settings: &UserSettings,
         predecessor: &Commit,
@@ -250,8 +276,8 @@ impl DetachedCommitBuilder {
         if commit.author.name == commit.committer.name
             && commit.author.email == commit.committer.email
             && predecessor
-                .is_discardable(repo)
-                .block_on()
+                .is_discardable(repo.index())
+                .await
                 .unwrap_or_default()
         {
             commit.author.timestamp = commit.committer.timestamp;
@@ -269,6 +295,7 @@ impl DetachedCommitBuilder {
             sign_key_override: None,
             sign_settings: settings.sign_settings(),
             record_predecessors_in_commit,
+            drawn_change_id: false,
         }
     }
 
@@ -288,25 +315,30 @@ impl DetachedCommitBuilder {
         self.rewrite_source = None;
     }
 
+    /// Returns the parents of the new commit.
     pub fn parents(&self) -> &[CommitId] {
         &self.commit.parents
     }
 
+    /// Sets the parents of the new commit. Panics if `parents` is empty.
     pub fn set_parents(&mut self, parents: Vec<CommitId>) -> &mut Self {
         assert!(!parents.is_empty());
         self.commit.parents = parents;
         self
     }
 
+    /// Returns the predecessors of the new commit.
     pub fn predecessors(&self) -> &[CommitId] {
         &self.predecessors
     }
 
+    /// Sets the predecessors of the new commit.
     pub fn set_predecessors(&mut self, predecessors: Vec<CommitId>) -> &mut Self {
         self.predecessors = predecessors;
         self
     }
 
+    /// Returns the tree of the new commit.
     pub fn tree(&self) -> MergedTree {
         MergedTree::new(
             self.store.clone(),
@@ -315,10 +347,12 @@ impl DetachedCommitBuilder {
         )
     }
 
+    /// Returns the root tree ids of the new commit.
     pub fn tree_ids(&self) -> &Merge<TreeId> {
         &self.commit.root_tree
     }
 
+    /// Sets the tree of the new commit.
     pub fn set_tree(&mut self, tree: MergedTree) -> &mut Self {
         assert!(Arc::ptr_eq(tree.store(), &self.store));
         let (root_tree, conflict_labels) = tree.into_tree_ids_and_labels();
@@ -329,45 +363,56 @@ impl DetachedCommitBuilder {
 
     /// [`Commit::is_empty()`] for the new commit.
     pub async fn is_empty(&self, repo: &dyn Repo) -> BackendResult<bool> {
-        is_backend_commit_empty(repo, &self.store, &self.commit).await
+        is_backend_commit_empty(repo.index(), &self.store, &self.commit).await
     }
 
+    /// Returns the change id of the new commit.
     pub fn change_id(&self) -> &ChangeId {
         &self.commit.change_id
     }
 
+    /// Sets the change id of the new commit.
     pub fn set_change_id(&mut self, change_id: ChangeId) -> &mut Self {
         self.commit.change_id = change_id;
+        self.drawn_change_id = false;
         self
     }
 
+    /// Assigns a new random change id to the new commit.
     pub fn generate_new_change_id(&mut self) -> &mut Self {
         self.commit.change_id = self.rng.new_change_id(self.store.change_id_length());
+        self.drawn_change_id = true;
         self
     }
 
+    /// Returns the commit description.
     pub fn description(&self) -> &str {
         &self.commit.description
     }
 
+    /// Sets the commit description.
     pub fn set_description(&mut self, description: impl Into<String>) -> &mut Self {
         self.commit.description = description.into();
         self
     }
 
+    /// Returns the commit author.
     pub fn author(&self) -> &Signature {
         &self.commit.author
     }
 
+    /// Sets the commit author.
     pub fn set_author(&mut self, author: Signature) -> &mut Self {
         self.commit.author = author;
         self
     }
 
+    /// Returns the commit committer.
     pub fn committer(&self) -> &Signature {
         &self.commit.committer
     }
 
+    /// Sets the commit committer.
     pub fn set_committer(&mut self, committer: Signature) -> &mut Self {
         self.commit.committer = committer;
         self
@@ -378,29 +423,41 @@ impl DetachedCommitBuilder {
         Ok(self.description().is_empty() && self.is_empty(repo).await?)
     }
 
+    /// Returns the signing settings.
     pub fn sign_settings(&self) -> &SignSettings {
         &self.sign_settings
     }
 
+    /// Sets whether and when the new commit should be signed.
     pub fn set_sign_behavior(&mut self, sign_behavior: SignBehavior) -> &mut Self {
         self.sign_settings.behavior = sign_behavior;
         self
     }
 
+    /// Sets the key to sign the new commit with, overriding the configured key.
     pub fn set_sign_key_override(&mut self, sign_key: String) -> &mut Self {
         self.sign_key_override = Some(sign_key);
         self
     }
 
+    /// Clears the signing key override so the configured key is used.
     pub fn clear_sign_key_override(&mut self) -> &mut Self {
         self.sign_key_override = None;
         self
     }
 
-    /// Writes new commit and makes it visible in the `mut_repo`.
+    /// Writes the new commit and makes it visible in the `mut_repo`.
     pub async fn write(mut self, mut_repo: &mut MutableRepo) -> BackendResult<Commit> {
         if self.record_predecessors_in_commit {
             self.commit.predecessors = self.predecessors.clone();
+        }
+        // Before the backend writes the commit and jj adds it to the index, so
+        // that an index whose lookups are remote knows that no one else holds
+        // it when either asks.
+        if self.drawn_change_id {
+            mut_repo
+                .index()
+                .note_fresh_change_id(&self.commit.change_id);
         }
         let commit = write_to_store(
             &self.store,
@@ -433,7 +490,7 @@ impl DetachedCommitBuilder {
         Ok(commit)
     }
 
-    /// Writes new commit without making it visible in the repo.
+    /// Writes the new commit without making it visible in the repo.
     ///
     /// This does not consume the builder, so you can reuse the current
     /// configuration to create another commit later.

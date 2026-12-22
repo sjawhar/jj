@@ -23,31 +23,31 @@ use std::sync::Arc;
 use bstr::BString;
 use futures::StreamExt as _;
 use itertools::Itertools as _;
+use jj_core::backend::BackendError;
+use jj_core::backend::BackendResult;
+use jj_core::backend::CommitId;
+use jj_core::backend::TreeValue;
+use jj_core::commit::Commit;
+use jj_core::commit::conflict_label_for_commits;
+use jj_core::conflicts::MaterializedFileValue;
+use jj_core::conflicts::MaterializedTreeValue;
+use jj_core::conflicts::materialized_diff_stream;
+use jj_core::copies::CopyRecords;
+use jj_core::diff::ContentDiff;
+use jj_core::diff::DiffHunkKind;
+use jj_core::matchers::Matcher;
+use jj_core::merge::Diff;
+use jj_core::merge::Merge;
+use jj_core::merged_tree::MergedTree;
+use jj_core::merged_tree_builder::MergedTreeBuilder;
+use jj_core::repo_path::RepoPathBuf;
+use jj_core::revset_backend::RevsetEvaluationError;
 use thiserror::Error;
 
 use crate::annotate::FileAnnotator;
-use crate::backend::BackendError;
-use crate::backend::BackendResult;
-use crate::backend::CommitId;
-use crate::backend::TreeValue;
-use crate::commit::Commit;
-use crate::commit::conflict_label_for_commits;
-use crate::conflicts::MaterializedFileValue;
-use crate::conflicts::MaterializedTreeValue;
-use crate::conflicts::materialized_diff_stream;
-use crate::copies::CopyRecords;
-use crate::diff::ContentDiff;
-use crate::diff::DiffHunkKind;
-use crate::matchers::Matcher;
-use crate::merge::Diff;
-use crate::merge::Merge;
-use crate::merged_tree::MergedTree;
-use crate::merged_tree_builder::MergedTreeBuilder;
 use crate::repo::MutableRepo;
 use crate::repo::Repo;
-use crate::repo_path::RepoPathBuf;
 use crate::revset::ResolvedRevsetExpression;
-use crate::revset::RevsetEvaluationError;
 
 /// The source commit to absorb into its ancestry.
 #[derive(Clone, Debug)]
@@ -61,7 +61,7 @@ pub struct AbsorbSource {
 impl AbsorbSource {
     /// Create an absorb source from a single commit.
     pub async fn from_commit(repo: &dyn Repo, commit: Commit) -> BackendResult<Self> {
-        let parent_tree = commit.parent_tree(repo).await?;
+        let parent_tree = commit.parent_tree(repo.index()).await?;
         let source_tree = commit.tree();
         Self::from_tree(commit, source_tree, parent_tree).await
     }
@@ -117,7 +117,7 @@ pub async fn split_hunks_to_trees(
     let right_tree = &source.source_tree;
     // TODO: enable copy tracking if we add support for annotate and merge
     let copy_records = CopyRecords::default();
-    let tree_diff = left_tree.diff_stream_with_copies(right_tree, matcher, &copy_records);
+    let tree_diff = left_tree.diff_with_copies(right_tree, matcher, &copy_records);
     let mut diff_stream = materialized_diff_stream(
         repo.store(),
         tree_diff,
@@ -155,12 +155,12 @@ pub async fn split_hunks_to_trees(
 
         // Compute annotation of parent (= left) content to map right hunks
         let mut annotator =
-            FileAnnotator::with_file_content(source.commit.id(), left_path, left_text.clone());
+            FileAnnotator::with_file_content(&source.commit, left_path, left_text.clone());
         annotator.compute(repo, destinations).await?;
         let annotation = annotator.to_annotation();
         let annotation_ranges = annotation
             .compact_line_ranges()
-            .filter_map(|(commit_id, range)| Some((commit_id.ok()?, range)))
+            .filter_map(|(commit, range)| Some((commit.ok()?.id(), range)))
             .collect_vec();
         let diff = ContentDiff::by_line([&left_text, &right_text]);
         let selected_ranges = split_file_hunks(&annotation_ranges, &diff);
@@ -175,13 +175,13 @@ pub async fn split_hunks_to_trees(
             // the source parent, we can propagate file deletion only if the
             // whole file content is deleted at a single destination commit.
             let new_tree_value = if new_text.is_empty() && deleted {
-                Merge::absent()
+                None
             } else {
                 let id = repo
                     .store()
                     .write_file(left_path, &mut new_text.as_slice())
                     .await?;
-                Merge::normal(TreeValue::File {
+                Some(TreeValue::File {
                     id,
                     executable,
                     copy_id: copy_id.clone(),
@@ -320,7 +320,7 @@ pub async fn absorb_hunks(
     repo.transform_descendants(selected_trees.keys().cloned().collect(), async |rewriter| {
         // Remove selected hunks from the source commit by reparent()
         if rewriter.old_commit().id() == source.commit.id() {
-            let commit_builder = rewriter.reparent();
+            let commit_builder = rewriter.reparent().await;
             if commit_builder.is_discardable().await? {
                 commit_builder.abandon();
             } else {

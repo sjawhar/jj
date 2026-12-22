@@ -34,7 +34,7 @@ pub enum ProgressId {
     BytesWritten,
 }
 
-impl From<ProgressId> for gix_features::progress::Id {
+impl From<ProgressId> for gix_utils::progress::Id {
     fn from(v: ProgressId) -> Self {
         match v {
             ProgressId::FromPathsCollectingEntries => *b"MPCE",
@@ -54,14 +54,15 @@ impl<T> multi_index::File<T> {
 }
 
 pub(super) mod function {
+    use gix_error::Result;
     use std::{
         path::PathBuf,
         sync::atomic::{AtomicBool, Ordering},
         time::{Instant, SystemTime},
     };
 
-    use gix_error::{ErrorExt, ExnResult, ResourceExhaustionKind, ResultExt, retryable};
-    use gix_features::progress::{Count, DynNestedProgress, Progress};
+    use gix_error::{ResourceExhaustionKind, ResultExt, cancelled, ensure};
+    use gix_utils::progress::{Count, DynNestedProgress, Progress};
 
     use crate::{MMap, multi_index};
 
@@ -76,7 +77,7 @@ pub(super) mod function {
         progress: &mut dyn DynNestedProgress,
         should_interrupt: &AtomicBool,
         Options { object_hash }: Options,
-    ) -> ExnResult<Outcome> {
+    ) -> Result<Outcome> {
         let out = gix_hash::io::Write::new(out, object_hash);
         let (index_paths_sorted, index_filenames_sorted) = {
             index_paths.sort();
@@ -94,7 +95,7 @@ pub(super) mod function {
                 "Collecting entries".into(),
                 ProgressId::FromPathsCollectingEntries.into(),
             );
-            progress.init(Some(index_paths_sorted.len()), gix_features::progress::count("indices"));
+            progress.init(Some(index_paths_sorted.len()), gix_utils::progress::count("indices"));
 
             // This could be parallelized… but it's probably not worth it unless you have 500mio objects.
             for (index_id, index) in index_paths_sorted.iter().enumerate() {
@@ -104,7 +105,7 @@ pub(super) mod function {
                     .unwrap_or(SystemTime::UNIX_EPOCH);
                 let index = crate::index::File::at(index, object_hash)?;
 
-                entries.try_reserve(index.num_objects() as usize).or_raise_erased(|| {
+                entries.try_reserve(index.num_objects() as usize).or_raise(|| {
                     gix_error::resource_exhaustion(
                         ResourceExhaustionKind::AllocationFailure,
                         "Too many index entries to fit in memory",
@@ -117,15 +118,13 @@ pub(super) mod function {
                     index_mtime: mtime,
                 }));
                 progress.inc();
-                if should_interrupt.load(Ordering::Relaxed) {
-                    return Err(retryable("Interrupted").raise_erased());
-                }
+                ensure!(!should_interrupt.load(Ordering::Relaxed), cancelled("Interrupted"));
             }
             progress.show_throughput(start);
 
             let start = Instant::now();
             progress.set_name("Deduplicate".into());
-            progress.init(Some(entries.len()), gix_features::progress::count("entries"));
+            progress.init(Some(entries.len()), gix_utils::progress::count("entries"));
             entries.sort_by(|l, r| {
                 l.id.cmp(&r.id)
                     .then_with(|| l.index_mtime.cmp(&r.index_mtime).reverse())
@@ -134,9 +133,7 @@ pub(super) mod function {
             entries.dedup_by_key(|e| e.id);
             progress.inc_by(entries.len());
             progress.show_throughput(start);
-            if should_interrupt.load(Ordering::Relaxed) {
-                return Err(retryable("Interrupted").raise_erased());
-            }
+            ensure!(!should_interrupt.load(Ordering::Relaxed), cancelled("Interrupted"));
             entries
         };
 
@@ -168,9 +165,9 @@ pub(super) mod function {
         let write_start = Instant::now();
         write_progress.init(
             Some(cf.planned_storage_size() as usize + multi_index::File::<MMap>::HEADER_LEN),
-            gix_features::progress::bytes(),
+            gix_utils::progress::bytes(),
         );
-        let mut out = gix_features::progress::Write {
+        let mut out = gix_utils::progress::Write {
             inner: out,
             progress: write_progress,
         };
@@ -185,7 +182,7 @@ pub(super) mod function {
 
         {
             progress.set_name("Writing chunks".into());
-            progress.init(Some(cf.num_chunks()), gix_features::progress::count("chunks"));
+            progress.init(Some(cf.num_chunks()), gix_utils::progress::count("chunks"));
 
             let mut chunk_write = cf
                 .into_write(&mut out, bytes_written)
@@ -209,14 +206,12 @@ pub(super) mod function {
                 }
                 .map_err(gix_hash::io::from_std_io)?;
                 progress.inc();
-                if should_interrupt.load(Ordering::Relaxed) {
-                    return Err(retryable("Interrupted").raise_erased());
-                }
+                ensure!(!should_interrupt.load(Ordering::Relaxed), cancelled("Interrupted"));
             }
         }
 
         // write trailing checksum
-        let multi_index_checksum = out.inner.hash.try_finalize().map_err(gix_hash::io::from_hasher)?;
+        let multi_index_checksum = out.inner.hash.try_finalize()?;
         out.inner
             .inner
             .write_all(multi_index_checksum.as_slice())

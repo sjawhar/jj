@@ -32,6 +32,7 @@ use std::sync::Barrier;
 use futures::AsyncReadExt as _;
 use futures::executor::block_on_stream;
 use itertools::Itertools as _;
+use jj_core::commit::merge_commit_trees_no_resolve as merge_commit_trees_no_resolve_without_repo;
 use jj_lib::backend::Backend;
 use jj_lib::backend::BackendError;
 use jj_lib::backend::CommitId;
@@ -54,7 +55,7 @@ use jj_lib::conflicts::extract_as_single_hunk;
 use jj_lib::conflicts::materialize_merge_result_to_bytes;
 use jj_lib::conflicts::parse_conflict;
 use jj_lib::conflicts::update_from_content;
-use jj_lib::default_backend_factories::default_working_copy_factories;
+use jj_lib::default_backend_factories::git_backend_settings;
 use jj_lib::git;
 use jj_lib::git::GitImportOptions;
 use jj_lib::git_backend::GitBackend;
@@ -64,18 +65,17 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::object_read::ObjectIdRef;
 use jj_lib::object_read::ObjectRead;
 use jj_lib::object_read::ObjectRequest;
+use jj_lib::ref_name::WorkspaceName;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::rewrite::CommitWithSelection;
 use jj_lib::rewrite::merge_commit_trees;
-use jj_lib::rewrite::merge_commit_trees_no_resolve_without_repo;
 use jj_lib::rewrite::squash_commits;
 use jj_lib::rewrite::steps_writing_trees;
 use jj_lib::secret_backend::SecretBackend;
 use jj_lib::settings::UserSettings;
 use jj_lib::store::Store;
-use jj_lib::tree_builder::TreeBuilder;
 use jj_lib::virtual_base::holds_prepared_terms;
 use jj_lib::virtual_base::holds_terms;
 use jj_lib::virtual_base::virtual_base_terms;
@@ -83,6 +83,7 @@ use jj_lib::virtual_base::virtual_merge_base;
 use jj_lib::workspace::Workspace;
 use pollster::FutureExt as _;
 use testutils::CommitBuilderExt as _;
+use testutils::PaddedTreeBuilder;
 use testutils::TestRepo;
 use testutils::TestRepoBackend;
 use testutils::TestResult;
@@ -478,8 +479,13 @@ impl Source {
             config
         };
         let settings = testutils::user_settings_from_config(config);
-        let (workspace, repo) =
-            Workspace::init_external_git(&settings, &root, &root.join(".git")).block_on()?;
+        let (workspace, repo) = Workspace::init_external_git(
+            &settings,
+            &root,
+            WorkspaceName::DEFAULT,
+            &root.join(".git"),
+        )
+        .block_on()?;
         let mut tx = repo.start_transaction();
         git::import_refs(
             tx.repo_mut(),
@@ -1014,7 +1020,7 @@ fn inventory_row(row: &str) -> TestResult {
                 tx.repo_mut(),
                 cold.workspace.workspace_name(),
                 &cold.root,
-                &commit,
+                (None, &commit),
                 &[RepoPathBuf::root()],
             )
             .block_on()?;
@@ -1185,7 +1191,10 @@ fn test_partial_clone_invalid_promisor_value_keeps_full_clone_readable() -> Test
         &full.root,
         &["log", "-1", "--format=%H", "refs/remotes/origin/X"],
     );
-    let loaded = GitBackend::load(&full.settings, &full.workspace.repo_path().join("store"))?;
+    let loaded = GitBackend::load(
+        &git_backend_settings(&full.settings)?,
+        &full.workspace.repo_path().join("store"),
+    )?;
     assert_eq!(read_bytes(&loaded, &source.f)?, FILE_BYTES);
     Ok(())
 }
@@ -1205,7 +1214,10 @@ fn test_partial_clone_invalid_promisor_value_fails_on_recovery_only() -> TestRes
     );
     // A backend reads the configuration when it opens. Open a new one, so
     // that it reads the invalid value.
-    let loaded = GitBackend::load(&cold.settings, &cold.workspace.repo_path().join("store"))?;
+    let loaded = GitBackend::load(
+        &git_backend_settings(&cold.settings)?,
+        &cold.workspace.repo_path().join("store"),
+    )?;
     assert!(loaded.supports_object_recovery());
 
     // Reads of present objects, and preparations that are empty or that the
@@ -1319,7 +1331,10 @@ fn test_partial_clone_permission_errors_do_not_fetch() -> TestResult {
         let restore = Restore(path.clone(), fs::metadata(&path)?.permissions());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o0))?;
         // A new backend/process-style handle must perform an actual disk lookup.
-        let loaded = GitBackend::load(&cold.settings, &cold.workspace.repo_path().join("store"))?;
+        let loaded = GitBackend::load(
+            &git_backend_settings(&cold.settings)?,
+            &cold.workspace.repo_path().join("store"),
+        )?;
         let Err(error) = read_bytes(&loaded, &id) else {
             panic!("unreadable object was successfully read");
         };
@@ -1447,12 +1462,10 @@ fn test_partial_clone_secret_backend_preserves_access() -> TestResult {
     let cold = source.cold("blob:none", "secret")?;
     cold.missing(&source.f);
     SecretBackend::adopt_git_repo(&cold.root);
-    let mut workspace = Workspace::load(
-        &cold.settings,
-        &cold.root,
-        &source.test_repo.env.default_backend_factories(),
-        &default_working_copy_factories(),
-    )?;
+    let mut workspace = source
+        .test_repo
+        .env
+        .load_workspace(&cold.settings, &cold.root)?;
     let repo = workspace
         .repo_loader()
         .load_at(cold.repo.operation())
@@ -1687,11 +1700,15 @@ fn test_partial_clone_virtual_base_fetch_failure_is_error() -> TestResult {
 }
 
 fn fixture_tree(store: &Arc<Store>, entries: &[(RepoPathBuf, TreeValue)]) -> TestResult<TreeId> {
-    let mut builder = TreeBuilder::new(store.clone(), store.empty_tree_id().clone());
+    let mut builder = PaddedTreeBuilder::new(store.empty_merged_tree());
     for (path, value) in entries {
-        builder.set(path.clone(), value.clone());
+        builder.set_or_remove(path.clone(), Some(value.clone()));
     }
-    Ok(builder.write_tree().block_on()?)
+    let tree = builder.write_tree().block_on()?;
+    Ok(tree
+        .into_tree_ids()
+        .into_resolved()
+        .expect("resolved values write one tree"))
 }
 
 fn fixture_commit(source: &Source, name: &str, tree: &TreeId, parents: &[CommitId]) -> CommitId {
@@ -1980,11 +1997,11 @@ impl CrossPathFixture {
                 let destination = commit("vbD")?;
                 assert_eq!(source.parent_ids().len(), 3);
                 assert_eq!(destination.parent_ids(), std::slice::from_ref(source.id()));
-                let parent_tree = source.parent_tree(repo.as_ref()).block_on()?;
+                let parent_tree = source.parent_tree(repo.index()).block_on()?;
                 for path in &self.paths {
                     let value = parent_tree.path_value(path).block_on()?;
                     assert!(!value.is_resolved(), "empty with_virtual_bases selection");
-                    assert!(value.to_file_merge().is_some());
+                    assert!(value.to_file_id_merge().is_some());
                     assert!(value.adds().any(Option::is_none));
                 }
                 let selected_tree = source.tree();
@@ -2312,7 +2329,7 @@ fn test_partial_clone_virtual_base_snapshot_recovery() -> TestResult {
                     .expect("full-clone snapshot stopped writing a virtual base");
                 assert_ne!(expected.get_remove(0), case.conflict.get_remove(0));
                 assert_ne!(
-                    rewritten.to_file_merge().unwrap(),
+                    rewritten.to_file_id_merge().unwrap(),
                     Merge::from_vec(case.terms.iter().cloned().map(Some).collect::<Vec<_>>()),
                     "full-clone snapshot did not rewrite V's actual terms"
                 );

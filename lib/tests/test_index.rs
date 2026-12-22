@@ -18,31 +18,31 @@ use std::sync::Arc;
 
 use futures::StreamExt as _;
 use itertools::Itertools as _;
-use jj_lib::backend::ChangeId;
-use jj_lib::backend::CommitId;
-use jj_lib::commit::Commit;
-use jj_lib::default_index::DefaultIndexStore;
-use jj_lib::default_index::DefaultIndexStoreError;
-use jj_lib::default_index::DefaultMutableIndex;
-use jj_lib::default_index::DefaultReadonlyIndex;
-use jj_lib::index::Index;
-use jj_lib::index::ResolvedChangeState;
-use jj_lib::index::ResolvedChangeTargets;
-use jj_lib::object_id::HexPrefix;
-use jj_lib::object_id::ObjectId as _;
-use jj_lib::object_id::PrefixResolution;
-use jj_lib::op_store::RefTarget;
-use jj_lib::op_store::RemoteRef;
-use jj_lib::ref_name::RefName;
-use jj_lib::ref_name::RemoteName;
-use jj_lib::ref_name::RemoteRefSymbol;
+use jj_core::backend::ChangeId;
+use jj_core::backend::CommitId;
+use jj_core::commit::Commit;
+use jj_core::index::Index;
+use jj_core::index::ResolvedChangeState;
+use jj_core::index::ResolvedChangeTargets;
+use jj_core::object_id::HexPrefix;
+use jj_core::object_id::ObjectId as _;
+use jj_core::object_id::PrefixResolution;
+use jj_core::op_store::RefTarget;
+use jj_core::op_store::RemoteRef;
+use jj_core::ref_name::RefName;
+use jj_core::ref_name::RemoteName;
+use jj_core::ref_name::RemoteRefSymbol;
+use jj_core::repo_path::RepoPathBuf;
+use jj_core::revset_backend::GENERATION_RANGE_FULL;
+use jj_core::revset_backend::PARENTS_RANGE_FULL;
+use jj_core::revset_backend::ResolvedExpression;
+use jj_default_index::DefaultIndexStore;
+use jj_default_index::DefaultIndexStoreError;
+use jj_default_index::DefaultMutableIndex;
+use jj_default_index::DefaultReadonlyIndex;
 use jj_lib::repo::MutableRepo;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
-use jj_lib::repo_path::RepoPathBuf;
-use jj_lib::revset::GENERATION_RANGE_FULL;
-use jj_lib::revset::PARENTS_RANGE_FULL;
-use jj_lib::revset::ResolvedExpression;
 use pollster::FutureExt as _;
 use test_case::test_case;
 use testutils::CommitBuilderExt as _;
@@ -441,7 +441,7 @@ fn test_index_commits_hidden_but_referenced() -> TestResult {
                 [commit_a.id().clone()],
                 [commit_b.id().clone(), commit_c.id().clone()],
             ),
-            state: jj_lib::op_store::RemoteRefState::New,
+            state: jj_core::op_store::RemoteRefState::New,
         },
     );
 
@@ -479,7 +479,7 @@ fn test_index_commits_incremental() -> TestResult {
     // |/
     // o root
 
-    let root_commit = repo.store().root_commit();
+    let root_commit = repo.store().root_commit().block_on();
     let mut tx = repo.start_transaction();
     let commit_a = write_random_commit_with_parents(tx.repo_mut(), &[]);
     let repo = tx.commit("test").block_on()?;
@@ -526,7 +526,7 @@ fn test_index_commits_incremental_empty_transaction() -> TestResult {
     // |/
     // o root
 
-    let root_commit = repo.store().root_commit();
+    let root_commit = repo.store().root_commit().block_on();
     let mut tx = repo.start_transaction();
     let commit_a = write_random_commit_with_parents(tx.repo_mut(), &[]);
     let repo = tx.commit("test").block_on()?;
@@ -1131,15 +1131,15 @@ fn test_commit_is_empty(indexed: bool) -> TestResult {
         assert_eq!(stats.changed_path_commits_range, None);
     }
 
-    assert!(commit1.is_empty(repo.as_ref()).block_on()?);
-    assert!(!commit2.is_empty(repo.as_ref()).block_on()?);
-    assert!(!commit3.is_empty(repo.as_ref()).block_on()?);
-    assert!(commit4.is_empty(repo.as_ref()).block_on()?);
+    assert!(commit1.is_empty(repo.index()).block_on()?);
+    assert!(!commit2.is_empty(repo.index()).block_on()?);
+    assert!(!commit3.is_empty(repo.index()).block_on()?);
+    assert!(commit4.is_empty(repo.index()).block_on()?);
 
-    assert_tree_eq!(commit1.parent_tree(repo.as_ref()).block_on()?, root_tree);
-    assert_tree_eq!(commit2.parent_tree(repo.as_ref()).block_on()?, root_tree);
-    assert_tree_eq!(commit3.parent_tree(repo.as_ref()).block_on()?, root_tree);
-    assert_tree_eq!(commit4.parent_tree(repo.as_ref()).block_on()?, tree4);
+    assert_tree_eq!(commit1.parent_tree(repo.index()).block_on()?, root_tree);
+    assert_tree_eq!(commit2.parent_tree(repo.index()).block_on()?, root_tree);
+    assert_tree_eq!(commit3.parent_tree(repo.index()).block_on()?, root_tree);
+    assert_tree_eq!(commit4.parent_tree(repo.index()).block_on()?, tree4);
     Ok(())
 }
 
@@ -1150,7 +1150,7 @@ fn test_change_id_index() {
 
     let mut tx = repo.start_transaction();
 
-    let root_commit = repo.store().root_commit();
+    let root_commit = repo.store().root_commit().block_on();
     let mut commit_number = 0;
     let mut commit_with_change_id = |change_id| {
         commit_number += 1;

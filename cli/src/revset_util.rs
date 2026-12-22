@@ -39,9 +39,7 @@ use jj_lib::revset::ResolvedRevsetExpression;
 use jj_lib::revset::Revset;
 use jj_lib::revset::RevsetDiagnostics;
 use jj_lib::revset::RevsetEvaluationError;
-use jj_lib::revset::RevsetExpression;
 use jj_lib::revset::RevsetExtensions;
-use jj_lib::revset::RevsetParseContext;
 use jj_lib::revset::RevsetParseError;
 use jj_lib::revset::RevsetResolutionError;
 use jj_lib::revset::RevsetStreamExt as _;
@@ -62,8 +60,6 @@ use crate::command_error::user_error_with_message;
 use crate::formatter::Formatter;
 use crate::templater::TemplateRenderer;
 use crate::ui::Ui;
-
-const USER_IMMUTABLE_HEADS: &str = "immutable_heads";
 
 #[derive(Debug, Error)]
 pub enum UserRevsetEvaluationError {
@@ -115,12 +111,12 @@ impl<'repo> RevsetExpressionEvaluator<'repo> {
     // TODO: migrate most callers to `evaluate()` or to `resolve_revset`, so
     // callers don't drop the merged_index on the floor when the expression
     // contains an `at_operation(OP, x)`. This can be done over time.
-    pub fn resolve(&self) -> Result<Arc<ResolvedRevsetExpression>, RevsetResolutionError> {
-        let (expression, _other_repos) = self.resolve_revset()?.into_inner();
+    pub async fn resolve(&self) -> Result<Arc<ResolvedRevsetExpression>, RevsetResolutionError> {
+        let (expression, _other_repos) = self.resolve_revset().await?.into_inner();
         Ok(expression)
     }
 
-    pub fn resolve_revset(&self) -> Result<ResolvedRevset<'_>, RevsetResolutionError> {
+    pub async fn resolve_revset(&self) -> Result<ResolvedRevset<'_>, RevsetResolutionError> {
         let symbol_resolver = default_symbol_resolver(
             self.repo,
             self.extensions.symbol_resolvers(),
@@ -128,11 +124,13 @@ impl<'repo> RevsetExpressionEvaluator<'repo> {
         );
         self.expression
             .resolve_user_expression(self.repo, &symbol_resolver)
+            .await
     }
 
     /// Evaluates the expression.
-    pub fn evaluate(&self) -> Result<Box<dyn Revset>, UserRevsetEvaluationError> {
+    pub async fn evaluate(&self) -> Result<Box<dyn Revset>, UserRevsetEvaluationError> {
         self.resolve_revset()
+            .await
             .map_err(UserRevsetEvaluationError::Resolution)?
             .evaluate()
             .map_err(UserRevsetEvaluationError::Evaluation)
@@ -140,25 +138,26 @@ impl<'repo> RevsetExpressionEvaluator<'repo> {
 
     /// Evaluates the expression to an iterator over commit ids. Entries are
     /// sorted in reverse topological order.
-    pub fn evaluate_to_commit_ids(
+    pub async fn evaluate_to_commit_ids(
         &self,
     ) -> Result<
         LocalBoxStream<'static, Result<CommitId, RevsetEvaluationError>>,
         UserRevsetEvaluationError,
     > {
-        Ok(self.evaluate()?.stream())
+        Ok(self.evaluate().await?.stream())
     }
 
     /// Evaluates the expression to an iterator over commit objects. Entries are
     /// sorted in reverse topological order.
-    pub fn evaluate_to_commits(
+    pub async fn evaluate_to_commits(
         &self,
     ) -> Result<
         LocalBoxStream<'repo, Result<Commit, RevsetEvaluationError>>,
         UserRevsetEvaluationError,
     > {
         Ok(self
-            .evaluate()?
+            .evaluate()
+            .await?
             .stream()
             .commits(self.repo.store())
             .boxed_local())
@@ -203,43 +202,6 @@ pub fn default_symbol_resolver<'a>(
     SymbolResolver::new(repo, extensions).with_id_prefix_context(id_prefix_context)
 }
 
-/// Parses user-configured expression defining the heads of the immutable set.
-/// Includes the root commit.
-pub fn parse_immutable_heads_expression(
-    diagnostics: &mut RevsetDiagnostics,
-    context: &RevsetParseContext,
-) -> Result<Arc<UserRevsetExpression>, RevsetParseError> {
-    let (_, _, immutable_heads_str, _) = context
-        .aliases_map
-        .get_function(USER_IMMUTABLE_HEADS, 0)
-        .unwrap();
-    let heads = revset::parse(diagnostics, immutable_heads_str, context)?;
-    Ok(heads.union(&RevsetExpression::root()))
-}
-
-/// Parses and resolves `trunk()` alias to detect name resolution error in it.
-///
-/// Returns `None` if the alias couldn't be parsed. Returns `Err` if the parsed
-/// expression had name resolution error.
-pub(super) fn try_resolve_trunk_alias(
-    repo: &dyn Repo,
-    context: &RevsetParseContext,
-) -> Result<Option<Arc<ResolvedRevsetExpression>>, RevsetResolutionError> {
-    let (_, _, revset_str, _) = context
-        .aliases_map
-        .get_function("trunk", 0)
-        .expect("trunk() should be defined by default");
-    let Ok(expression) = revset::parse(&mut RevsetDiagnostics::new(), revset_str, context) else {
-        return Ok(None);
-    };
-    // Not using IdPrefixContext since trunk() revset shouldn't contain short
-    // prefixes.
-    let symbol_resolver = SymbolResolver::new(repo, context.extensions.symbol_resolvers());
-    let resolved = expression.resolve_user_expression(repo, &symbol_resolver)?;
-    let (expression, _other_repos) = resolved.into_inner();
-    Ok(Some(expression))
-}
-
 /// Error when evaluating a revset into a single commit.
 #[derive(Debug)]
 pub enum RevsetEvaluationSizeError {
@@ -282,6 +244,7 @@ pub(super) async fn evaluate_revset_to_single_commit(
     let max_commits = 5;
     let mut commits: Vec<_> = expression
         .evaluate_to_commits()
+        .await
         .map_err(RevsetEvaluationSizeError::Other)?
         .take(max_commits + 1)
         .try_collect()

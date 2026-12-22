@@ -83,7 +83,7 @@ pub(crate) async fn cmd_file_annotate(
     if file_value.is_absent() {
         return Err(user_error(format!("No such path: {ui_path}")));
     }
-    if file_value.to_file_merge().is_none() {
+    if file_value.to_file_id_merge().is_none() {
         return Err(user_error(format!(
             "Path exists but is not a regular file: {ui_path}"
         )));
@@ -121,30 +121,31 @@ async fn render_file_annotation(
     ui.request_pager();
     let mut formatter = ui.stdout_formatter();
     let mut last_id = None;
+    let mut hunk_number = 0;
     // At least in cases where the repository was jj-initialized shallowly,
     // then unshallow'd with git, some changes will not have a commit id
     // because jj does not import the unshallow'd commits. So we default
-    // to the root commit id for now.
+    // to the root commit for now.
     let default_line_origin = LineOrigin {
-        commit_id: repo.store().root_commit_id().clone(),
+        commit: repo.store().root_commit().await,
         line_number: 0,
     };
     for (line_number, (line_origin, content)) in annotation.line_origins().enumerate() {
         let line_origin = line_origin.unwrap_or(&default_line_origin);
-        let commit = repo
-            .store()
-            .get_commit_async(&line_origin.commit_id)
-            .await?;
-        let first_line_in_hunk = last_id != Some(&line_origin.commit_id);
+        let first_line_in_hunk = last_id != Some(line_origin.commit.id());
+        if first_line_in_hunk {
+            hunk_number += 1;
+        }
         let annotation_line = AnnotationLine {
-            commit,
+            commit: line_origin.commit.clone(),
             content: content.to_owned(),
             line_number: line_number + 1,
             original_line_number: line_origin.line_number + 1,
             first_line_in_hunk,
+            hunk_index: hunk_number - 1,
         };
         template_render.format(&annotation_line, formatter.as_mut())?;
-        last_id = Some(&line_origin.commit_id);
+        last_id = Some(line_origin.commit.id());
     }
 
     Ok(())

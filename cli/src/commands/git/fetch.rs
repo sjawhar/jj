@@ -23,7 +23,6 @@ use jj_lib::git::GitFetchRefExpression;
 use jj_lib::git::GitSettings;
 use jj_lib::git::IgnoredRefspec;
 use jj_lib::git::IgnoredRefspecs;
-use jj_lib::git::expand_fetch_refspecs;
 use jj_lib::git::get_git_backend;
 use jj_lib::git::load_default_fetch_bookmarks;
 use jj_lib::ref_name::RefName;
@@ -35,7 +34,6 @@ use crate::cli_util::CommandHelper;
 use crate::cli_util::WorkspaceCommandHelper;
 use crate::cli_util::WorkspaceCommandTransaction;
 use crate::command_error::CommandError;
-use crate::command_error::cli_error;
 use crate::command_error::user_error;
 use crate::commands::git::get_single_remote;
 use crate::complete;
@@ -134,11 +132,6 @@ pub async fn cmd_git_fetch(
     command: &CommandHelper,
     args: &GitFetchArgs,
 ) -> Result<(), CommandError> {
-    if command.global_args().no_integrate_operation {
-        // TODO: Remove this restriction by fetching remote refs in memory or
-        // into a temporary namespace.
-        return Err(cli_error("--no-integrate-operation is not respected"));
-    }
     let mut workspace_command = command.workspace_helper(ui).await?;
     let remote_expr = if args.all_remotes {
         StringExpression::all()
@@ -185,9 +178,9 @@ pub async fn cmd_git_fetch(
         Some(texts) => Some(parse_union_name_patterns(ui, texts)?),
         None => is_specific.then(StringExpression::none),
     };
-    let mut expansions = Vec::with_capacity(matching_remotes.len());
+    let mut remote_ref_exprs = Vec::with_capacity(matching_remotes.len());
     if args.tracked {
-        for remote in &matching_remotes {
+        for &remote in &matching_remotes {
             let bookmark = StringExpression::union_all(
                 tx.repo()
                     .view()
@@ -205,12 +198,11 @@ pub async fn cmd_git_fetch(
                     .collect(),
             );
             let ref_expr = GitFetchRefExpression { bookmark, tag };
-            let expanded = expand_fetch_refspecs(remote, ref_expr)?;
-            expansions.push((remote, expanded));
+            remote_ref_exprs.push((remote, ref_expr));
         }
     } else {
         let git_repo = get_git_backend(tx.repo_mut().store())?.git_repo();
-        for remote in &matching_remotes {
+        for &remote in &matching_remotes {
             let bookmark = if let Some(expr) = &common_bookmark_expr {
                 expr.clone()
             } else if let Some(expr) = parse_remote_fetch_bookmarks(ui, &remote_settings, remote)? {
@@ -228,8 +220,7 @@ pub async fn cmd_git_fetch(
                 StringExpression::all()
             };
             let ref_expr = GitFetchRefExpression { bookmark, tag };
-            let expanded = expand_fetch_refspecs(remote, ref_expr)?;
-            expansions.push((remote, expanded));
+            remote_ref_exprs.push((remote, ref_expr));
         }
     }
 
@@ -241,9 +232,15 @@ pub async fn cmd_git_fetch(
         &import_options,
     )?;
 
-    for (remote, expanded) in expansions {
+    let remote_names = matching_remotes
+        .iter()
+        .map(|name| name.as_symbol())
+        .join(", ");
+    writeln!(ui.status(), "Fetching from Git remotes: {remote_names}")?;
+
+    for (remote, ref_expr) in &remote_ref_exprs {
         let mut callback = GitSubprocessUi::new(ui);
-        git_fetch.fetch(remote, expanded, &mut callback, None)?;
+        git_fetch.fetch(remote, ref_expr, &mut callback, None)?;
     }
 
     let import_stats = git_fetch.import_refs().await?;
@@ -253,14 +250,8 @@ pub async fn cmd_git_fetch(
         warn_if_branches_not_found(ui, &tx, bookmark_expr, &matching_remotes)?;
     }
     // TODO: warn_if_tags_not_found()
-    tx.finish(
-        ui,
-        format!(
-            "fetch from git remote(s) {}",
-            matching_remotes.iter().map(|n| n.as_symbol()).join(",")
-        ),
-    )
-    .await?;
+    tx.finish(ui, format!("fetch from git remote(s) {remote_names}"))
+        .await?;
     Ok(())
 }
 

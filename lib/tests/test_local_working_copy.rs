@@ -29,59 +29,58 @@ use std::time::SystemTime;
 
 use bstr::BString;
 use futures::AsyncReadExt as _;
+use futures::StreamExt as _;
 use gix::odb::pack::FindExt as _;
 use indoc::indoc;
 use itertools::Itertools as _;
-use jj_lib::backend::CopyId;
-use jj_lib::backend::TreeId;
-use jj_lib::backend::TreeValue;
+use jj_core::backend::CopyId;
+use jj_core::backend::TreeValue;
+use jj_core::conflict_labels::ConflictLabels;
+use jj_core::conflicts::ConflictMaterializeOptions;
+use jj_core::files::FileMergeHunkLevel;
+use jj_core::files::MergeOptions;
+use jj_core::matchers::FilesMatcher;
+use jj_core::merge::Merge;
+use jj_core::merge::SameChange;
+use jj_core::merged_tree::MergedTree;
+use jj_core::merged_tree_builder::MergedTreeBuilder;
+use jj_core::op_store::OperationId;
+use jj_core::ref_name::WorkspaceName;
+use jj_core::repo_path::RepoPath;
+use jj_core::repo_path::RepoPathBuf;
+use jj_git_backend::secret_backend::SecretBackend;
 use jj_lib::config::ConfigLayer;
 use jj_lib::config::ConfigSource;
-use jj_lib::conflict_labels::ConflictLabels;
-use jj_lib::conflicts::ConflictMaterializeOptions;
-use jj_lib::default_backend_factories::default_working_copy_factories;
-use jj_lib::file_util;
-use jj_lib::file_util::check_symlink_support;
-use jj_lib::file_util::symlink_dir;
-use jj_lib::file_util::symlink_file;
-use jj_lib::files::FileMergeHunkLevel;
-use jj_lib::fsmonitor::FsmonitorSettings;
 use jj_lib::git::get_git_backend;
-use jj_lib::gitignore::GitIgnoreFile;
-use jj_lib::local_working_copy::FileState;
-use jj_lib::local_working_copy::FileType;
-use jj_lib::local_working_copy::LocalWorkingCopy;
-use jj_lib::local_working_copy::MaterializedConflictData;
-use jj_lib::local_working_copy::TreeState;
-use jj_lib::local_working_copy::TreeStateSettings;
-use jj_lib::local_working_copy::checkout_threads_from_settings;
-use jj_lib::local_working_copy::default_checkout_threads;
-use jj_lib::matchers::FilesMatcher;
-use jj_lib::merge::Merge;
-use jj_lib::merge::SameChange;
-use jj_lib::merged_tree::MergedTree;
-use jj_lib::merged_tree_builder::MergedTreeBuilder;
-use jj_lib::op_store::OperationId;
-use jj_lib::protos::local_working_copy as working_copy_proto;
-use jj_lib::ref_name::WorkspaceName;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
-use jj_lib::repo_path::RepoPath;
-use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::rewrite::merge_commit_trees;
-use jj_lib::secret_backend::SecretBackend;
 use jj_lib::settings::UserSettings;
-use jj_lib::tree_builder::TreeBuilder;
-use jj_lib::tree_merge::MergeOptions;
-use jj_lib::working_copy::CheckoutError;
-use jj_lib::working_copy::SnapshotOptions;
-use jj_lib::working_copy::UntrackedReason;
-use jj_lib::working_copy::WorkingCopy as _;
-use jj_lib::workspace::Workspace;
+use jj_local_util::file_util;
+use jj_local_util::file_util::check_symlink_support;
+use jj_local_util::file_util::symlink_dir;
+use jj_local_util::file_util::symlink_file;
+use jj_local_working_copy::fsmonitor::FsmonitorSettings;
+use jj_local_working_copy::local_working_copy::FileState;
+use jj_local_working_copy::local_working_copy::FileType;
+use jj_local_working_copy::local_working_copy::LocalWorkingCopy;
+use jj_local_working_copy::local_working_copy::LockedLocalWorkingCopy;
+use jj_local_working_copy::local_working_copy::MaterializedConflictData;
+use jj_local_working_copy::local_working_copy::TreeState;
+use jj_local_working_copy::local_working_copy::TreeStateSettings;
+use jj_local_working_copy::local_working_copy::checkout_threads_from_settings;
+use jj_local_working_copy::local_working_copy::default_checkout_threads;
+use jj_local_working_copy::protos::local_working_copy as working_copy_proto;
+use jj_working_copy::gitignore::GitIgnoreFile;
+use jj_working_copy::working_copy::CheckoutError;
+use jj_working_copy::working_copy::SnapshotOptions;
+use jj_working_copy::working_copy::UntrackedReason;
+use jj_working_copy::working_copy::WorkingCopy as _;
 use pollster::FutureExt as _;
 use prost::Message as _;
 use test_case::test_case;
 use testutils::CommitBuilderExt as _;
+use testutils::PaddedTreeBuilder;
 use testutils::TestRepo;
 use testutils::TestRepoBackend;
 use testutils::TestResult;
@@ -246,7 +245,7 @@ fn test_checkout_file_transitions(backend: TestRepoBackend) -> TestResult {
                 })
             }
             Kind::Executable => {
-                let id: jj_lib::backend::FileId =
+                let id: jj_core::backend::FileId =
                     testutils::write_file(store, path, "executable file contents");
                 Merge::normal(TreeValue::File {
                     id,
@@ -324,7 +323,7 @@ fn test_checkout_file_transitions(backend: TestRepoBackend) -> TestResult {
                     executable: false,
                     copy_id: copy_id.clone(),
                 };
-                tree_builder.set_or_remove(file_path, Merge::normal(value));
+                tree_builder.set_or_remove(file_path, Some(value));
                 return;
             }
             Kind::GitSubmodule => {
@@ -334,7 +333,9 @@ fn test_checkout_file_transitions(backend: TestRepoBackend) -> TestResult {
                 Merge::normal(TreeValue::GitSubmodule(id))
             }
         };
-        tree_builder.set_or_remove(path.to_owned(), value);
+        tree_builder
+            .set_or_remove_merge(path.to_owned(), value)
+            .unwrap();
     }
 
     let mut kinds = vec![
@@ -350,8 +351,15 @@ fn test_checkout_file_transitions(backend: TestRepoBackend) -> TestResult {
     if backend == TestRepoBackend::Git {
         kinds.push(Kind::GitSubmodule);
     }
-    let mut left_tree_builder = MergedTreeBuilder::new(store.empty_merged_tree());
-    let mut right_tree_builder = MergedTreeBuilder::new(store.empty_merged_tree());
+    // Some of the paths are 2-sided conflicts, so the builders need a base tree
+    // with the same number of sides.
+    let base_tree = MergedTree::new(
+        store.clone(),
+        Merge::repeated(store.empty_tree_id().clone(), 2),
+        ConflictLabels::unlabeled(),
+    );
+    let mut left_tree_builder = MergedTreeBuilder::new(base_tree.clone());
+    let mut right_tree_builder = MergedTreeBuilder::new(base_tree);
     let mut files = vec![];
     for left_kind in &kinds {
         for right_kind in &kinds {
@@ -550,14 +558,11 @@ fn test_acl() -> TestResult {
     let commit2 = commit_with_tree(repo.store(), tree2);
     SecretBackend::adopt_git_repo(&workspace_root);
 
-    let mut ws = Workspace::load(
-        &settings,
-        &workspace_root,
-        &test_workspace.env.default_backend_factories(),
-        &default_working_copy_factories(),
-    )?;
+    let mut ws = test_workspace
+        .env
+        .load_workspace(&settings, &workspace_root)?;
     // Reload commits from the store associated with the workspace
-    let repo = ws.repo_loader().load_at(repo.operation()).block_on()?;
+    let repo = ws.load_at(repo.operation()).block_on()?;
     let commit1 = repo.store().get_commit(commit1.id())?;
     let commit2 = repo.store().get_commit(commit2.id())?;
 
@@ -619,22 +624,14 @@ fn test_acl() -> TestResult {
 }
 
 #[test]
-fn test_tree_builder_file_directory_transition() -> TestResult {
+fn test_merged_tree_builder_file_directory_transition() -> TestResult {
     let test_workspace = TestWorkspace::init();
     let repo = &test_workspace.repo;
     let store = repo.store();
     let mut ws = test_workspace.workspace;
     let workspace_root = ws.workspace_root().to_owned();
-    let mut check_out_tree = |tree_id: &TreeId| {
-        let tree = repo
-            .store()
-            .get_tree(RepoPathBuf::root(), tree_id)
-            .block_on()
-            .unwrap();
-        let commit = commit_with_tree(
-            repo.store(),
-            MergedTree::resolved(repo.store().clone(), tree.id().clone()),
-        );
+    let mut check_out_tree = |tree: &MergedTree| {
+        let commit = commit_with_tree(repo.store(), tree.clone());
         ws.check_out(repo.op_id().clone(), None, &commit)
             .block_on()
             .unwrap();
@@ -644,49 +641,49 @@ fn test_tree_builder_file_directory_transition() -> TestResult {
     let child_path = repo_path("foo/bar/baz");
 
     // Add file at parent_path
-    let mut tree_builder = TreeBuilder::new(store.clone(), store.empty_tree_id().clone());
-    tree_builder.set(
+    let mut tree_builder = MergedTreeBuilder::new(store.empty_merged_tree());
+    tree_builder.set_or_remove(
         parent_path.to_owned(),
-        TreeValue::File {
+        Some(TreeValue::File {
             id: testutils::write_file(store, parent_path, ""),
             executable: false,
             copy_id: CopyId::placeholder(),
-        },
+        }),
     );
-    let tree_id = tree_builder.write_tree().block_on()?;
-    check_out_tree(&tree_id);
+    let tree = tree_builder.write_tree().block_on()?;
+    check_out_tree(&tree);
     assert!(parent_path.to_fs_path_unchecked(&workspace_root).is_file());
     assert!(!child_path.to_fs_path_unchecked(&workspace_root).exists());
 
     // Turn parent_path into directory, add file at child_path
-    let mut tree_builder = TreeBuilder::new(store.clone(), tree_id);
-    tree_builder.remove(parent_path.to_owned());
-    tree_builder.set(
+    let mut tree_builder = MergedTreeBuilder::new(tree);
+    tree_builder.set_or_remove(parent_path.to_owned(), None);
+    tree_builder.set_or_remove(
         child_path.to_owned(),
-        TreeValue::File {
+        Some(TreeValue::File {
             id: testutils::write_file(store, child_path, ""),
             executable: false,
             copy_id: CopyId::placeholder(),
-        },
+        }),
     );
-    let tree_id = tree_builder.write_tree().block_on()?;
-    check_out_tree(&tree_id);
+    let tree = tree_builder.write_tree().block_on()?;
+    check_out_tree(&tree);
     assert!(parent_path.to_fs_path_unchecked(&workspace_root).is_dir());
     assert!(child_path.to_fs_path_unchecked(&workspace_root).is_file());
 
     // Turn parent_path back to file
-    let mut tree_builder = TreeBuilder::new(store.clone(), tree_id);
-    tree_builder.remove(child_path.to_owned());
-    tree_builder.set(
+    let mut tree_builder = MergedTreeBuilder::new(tree);
+    tree_builder.set_or_remove(child_path.to_owned(), None);
+    tree_builder.set_or_remove(
         parent_path.to_owned(),
-        TreeValue::File {
+        Some(TreeValue::File {
             id: testutils::write_file(store, parent_path, ""),
             executable: false,
             copy_id: CopyId::placeholder(),
-        },
+        }),
     );
-    let tree_id = tree_builder.write_tree().block_on()?;
-    check_out_tree(&tree_id);
+    let tree = tree_builder.write_tree().block_on()?;
+    check_out_tree(&tree);
     assert!(parent_path.to_fs_path_unchecked(&workspace_root).is_file());
     assert!(!child_path.to_fs_path_unchecked(&workspace_root).exists());
     Ok(())
@@ -1395,18 +1392,21 @@ fn test_snapshot_modified_materialized_conflict(
         .check_out(test_workspace.repo.op_id().clone(), None, &merge_commit)
         .block_on()?;
     let contents = std::fs::read(&file_disk_path)?;
-    let hunks =
-        jj_lib::conflicts::parse_conflict(&contents, 2, jj_lib::conflicts::MIN_CONFLICT_MARKER_LEN)
-            .unwrap();
+    let hunks = jj_core::conflicts::parse_conflict(
+        &contents,
+        2,
+        jj_core::conflicts::MIN_CONFLICT_MARKER_LEN,
+    )
+    .unwrap();
     let hunks = get_new_merge_hunks(hunks);
     let mut new_contents = vec![];
     for hunk in hunks {
-        jj_lib::conflicts::materialize_merge_result(
+        jj_core::conflicts::materialize_merge_result(
             &hunk,
             &ConflictLabels::unlabeled(),
             &mut new_contents,
             &ConflictMaterializeOptions {
-                marker_style: jj_lib::conflicts::ConflictMarkerStyle::Diff,
+                marker_style: jj_core::conflicts::ConflictMarkerStyle::Diff,
                 marker_len: None,
                 merge: MergeOptions {
                     hunk_level: FileMergeHunkLevel::Line,
@@ -1506,7 +1506,10 @@ fn test_snapshot_special_file() -> TestResult {
         .block_on()?;
     // Only the regular files should be in the tree
     assert_eq!(
-        tree.entries().map(|(path, _value)| path).collect_vec(),
+        tree.entries()
+            .map(|(path, _value)| path)
+            .collect::<Vec<_>>()
+            .block_on(),
         to_owned_path_vec(&[file1_path, file2_path])
     );
     let wc: &LocalWorkingCopy = ws.working_copy().downcast_ref().unwrap();
@@ -1521,7 +1524,10 @@ fn test_snapshot_special_file() -> TestResult {
     let tree = test_workspace.snapshot()?;
     // Only the regular file should be in the tree
     assert_eq!(
-        tree.entries().map(|(path, _value)| path).collect_vec(),
+        tree.entries()
+            .map(|(path, _value)| path)
+            .collect::<Vec<_>>()
+            .block_on(),
         to_owned_path_vec(&[file2_path])
     );
     let ws = &mut test_workspace.workspace;
@@ -1571,7 +1577,10 @@ fn test_snapshot_non_utf8_path() -> TestResult {
     // Only the path with a valid UTF-8 name should be in the tree. The
     // directory isn't descended into, so it's reported as a single path.
     assert_eq!(
-        tree.entries().map(|(path, _value)| path).collect_vec(),
+        tree.entries()
+            .map(|(path, _value)| path)
+            .collect::<Vec<_>>()
+            .block_on(),
         to_owned_path_vec(&[file_path])
     );
     assert_eq!(
@@ -1608,7 +1617,11 @@ fn test_gitignores() -> TestResult {
     testutils::write_working_copy_file(&workspace_root, subdir_modified_path, "1");
 
     let tree1 = test_workspace.snapshot()?;
-    let files1 = tree1.entries().map(|(name, _value)| name).collect_vec();
+    let files1 = tree1
+        .entries()
+        .map(|(name, _value)| name)
+        .collect::<Vec<_>>()
+        .block_on();
     assert_eq!(
         files1,
         to_owned_path_vec(&[
@@ -1632,7 +1645,11 @@ fn test_gitignores() -> TestResult {
     testutils::write_working_copy_file(&workspace_root, subdir_ignored_path, "2");
 
     let tree2 = test_workspace.snapshot()?;
-    let files2 = tree2.entries().map(|(name, _value)| name).collect_vec();
+    let files2 = tree2
+        .entries()
+        .map(|(name, _value)| name)
+        .collect::<Vec<_>>()
+        .block_on();
     assert_eq!(
         files2,
         to_owned_path_vec(&[
@@ -1675,7 +1692,11 @@ fn test_gitignores_walk() -> TestResult {
     testutils::write_working_copy_file(&workspace_root, nested_path, "2");
 
     let tree1 = test_workspace.snapshot()?;
-    let files1 = tree1.entries().map(|(name, _value)| name).collect_vec();
+    let files1 = tree1
+        .entries()
+        .map(|(name, _value)| name)
+        .collect::<Vec<_>>()
+        .block_on();
     assert_eq!(
         files1,
         to_owned_path_vec(&[
@@ -1890,6 +1911,27 @@ fn test_dotgit_ignored() -> TestResult {
     Ok(())
 }
 
+#[test_case(".GIT", ".git"; "git")]
+#[test_case(".JJ", ".jj"; "jj")]
+fn test_nested_repo_ignored_icase_fs(marker: &str, reserved: &str) -> TestResult {
+    let mut test_workspace = TestWorkspace::init();
+    let workspace_root = test_workspace.workspace.workspace_root().to_owned();
+    let nested = workspace_root.join("nested");
+    std::fs::create_dir_all(nested.join(marker))?;
+    std::fs::write(nested.join("file"), "contents")?;
+
+    let new_tree = test_workspace.snapshot()?;
+    if nested.join(reserved).exists() {
+        assert_tree_eq!(new_tree, test_workspace.repo.store().empty_merged_tree());
+    } else {
+        assert_ne!(
+            *new_tree.tree_ids(),
+            test_workspace.repo.store().empty_merged_tree_id()
+        );
+    }
+    Ok(())
+}
+
 #[test_case(""; "ignore nothing")]
 #[test_case("/*\n"; "ignore all")]
 fn test_git_submodule(gitignore_content: &str) -> TestResult {
@@ -1920,7 +1962,7 @@ fn test_git_submodule(gitignore_content: &str) -> TestResult {
 
     tree_builder.set_or_remove(
         added_path.to_owned(),
-        Merge::normal(TreeValue::File {
+        Some(TreeValue::File {
             id: testutils::write_file(repo.store(), added_path, "added\n"),
             executable: false,
             copy_id: CopyId::new(vec![]),
@@ -1931,7 +1973,7 @@ fn test_git_submodule(gitignore_content: &str) -> TestResult {
 
     tree_builder.set_or_remove(
         submodule_path.to_owned(),
-        Merge::normal(TreeValue::GitSubmodule(submodule_id1)),
+        Some(TreeValue::GitSubmodule(submodule_id1)),
     );
 
     let tree_id1 = tree_builder.write_tree().block_on()?;
@@ -1941,7 +1983,7 @@ fn test_git_submodule(gitignore_content: &str) -> TestResult {
     let submodule_id2 = write_random_commit(tx.repo_mut()).id().clone();
     tree_builder.set_or_remove(
         submodule_path.to_owned(),
-        Merge::normal(TreeValue::GitSubmodule(submodule_id2)),
+        Some(TreeValue::GitSubmodule(submodule_id2)),
     );
     let tree_id2 = tree_builder.write_tree().block_on()?;
     let commit2 = commit_with_tree(repo.store(), tree_id2.clone());
@@ -1950,7 +1992,7 @@ fn test_git_submodule(gitignore_content: &str) -> TestResult {
     let mut tree_builder = MergedTreeBuilder::new(store.empty_merged_tree());
     tree_builder.set_or_remove(
         submodule_path.to_owned(),
-        Merge::normal(TreeValue::File {
+        Some(TreeValue::File {
             id: testutils::write_file(
                 repo.store(),
                 submodule_path,
@@ -2006,7 +2048,7 @@ fn test_git_submodule(gitignore_content: &str) -> TestResult {
     // Check out the empty tree, which shouldn't fail
     let ws = &mut test_workspace.workspace;
     let stats = ws
-        .check_out(repo.op_id().clone(), None, &store.root_commit())
+        .check_out(repo.op_id().clone(), None, &store.root_commit().block_on())
         .block_on()?;
     assert_eq!(stats.skipped_files, 0, "Empty tree should checkout cleanly");
 
@@ -2017,7 +2059,7 @@ fn test_git_submodule(gitignore_content: &str) -> TestResult {
         .block_on()?;
     std::fs::remove_file(added_submodule_path.to_fs_path_unchecked(&workspace_root))?;
     let ws = &mut test_workspace.workspace;
-    ws.check_out(repo.op_id().clone(), None, &store.root_commit())
+    ws.check_out(repo.op_id().clone(), None, &store.root_commit().block_on())
         .block_on()?;
 
     // Check that the empty submodule directory was removed
@@ -2051,7 +2093,7 @@ fn test_git_submodule(gitignore_content: &str) -> TestResult {
     // a commit without the submodule
     let ws = &mut test_workspace.workspace;
     let stats = ws
-        .check_out(repo.op_id().clone(), None, &store.root_commit())
+        .check_out(repo.op_id().clone(), None, &store.root_commit().block_on())
         .block_on()?;
     let file_in_submodule_path = added_submodule_path.to_fs_path_unchecked(&workspace_root);
     assert!(
@@ -2740,6 +2782,82 @@ fn test_check_out_reserved_file_path_dot_git_symlink(file_path_str: &str) -> Tes
 }
 
 #[test]
+fn test_replace_fsmonitor_settings() -> TestResult {
+    let mut test_workspace = TestWorkspace::init();
+    let repo = test_workspace.repo.clone();
+    let workspace_root = test_workspace.workspace.workspace_root().to_owned();
+    let modified_path = repo_path("modified");
+    let deleted_path = repo_path("deleted");
+    let unreported_path = repo_path("unreported");
+    let added_path = repo_path("nested/added");
+    for path in [modified_path, deleted_path, unreported_path] {
+        testutils::write_working_copy_file(&workspace_root, path, "old\n");
+    }
+    test_workspace.snapshot()?;
+    testutils::write_working_copy_file(&workspace_root, modified_path, "modified\n");
+    std::fs::remove_file(deleted_path.to_fs_path(&workspace_root)?)?;
+    testutils::write_working_copy_file(&workspace_root, unreported_path, "unreported change\n");
+    testutils::write_working_copy_file(&workspace_root, added_path, "added\n");
+
+    let injected_settings = FsmonitorSettings::Test {
+        changed_files: [modified_path, deleted_path, added_path]
+            .map(|path| path.to_fs_path_unchecked(Path::new("")))
+            .to_vec(),
+    };
+    let mut locked_wc = test_workspace
+        .workspace
+        .working_copy()
+        .start_mutation()
+        .block_on()?;
+    let old_settings = locked_wc
+        .downcast_mut::<LockedLocalWorkingCopy>()
+        .unwrap()
+        .replace_fsmonitor_settings(injected_settings.clone());
+    assert_eq!(old_settings, FsmonitorSettings::None);
+
+    // The already-loaded tree state must use the injected list for additions,
+    // modifications, and deletions, leaving unreported changes untouched.
+    let expected_tree = create_tree(
+        &repo,
+        &[
+            (modified_path, "modified\n"),
+            (unreported_path, "old\n"),
+            (added_path, "added\n"),
+        ],
+    );
+    let (tree, _) = locked_wc.snapshot(&empty_snapshot_options()).block_on()?;
+    assert_tree_eq!(tree, expected_tree);
+
+    // Starting another mutation reloads the tree state from the working copy's
+    // settings, which must also retain the injected monitor.
+    let wc = locked_wc.finish(repo.op_id().clone()).block_on()?;
+    let mut locked_wc = wc.start_mutation().block_on()?;
+    let (tree, _) = locked_wc.snapshot(&empty_snapshot_options()).block_on()?;
+    assert_tree_eq!(tree, expected_tree);
+
+    let replaced_settings = locked_wc
+        .downcast_mut::<LockedLocalWorkingCopy>()
+        .unwrap()
+        .replace_fsmonitor_settings(old_settings);
+    assert_eq!(replaced_settings, injected_settings);
+
+    // Restoring the previous monitor resumes full scanning and picks up the
+    // change omitted from the injected list.
+    let expected_tree = create_tree(
+        &repo,
+        &[
+            (modified_path, "modified\n"),
+            (unreported_path, "unreported change\n"),
+            (added_path, "added\n"),
+        ],
+    );
+    let (tree, _) = locked_wc.snapshot(&empty_snapshot_options()).block_on()?;
+    assert_tree_eq!(tree, expected_tree);
+    locked_wc.finish(repo.op_id().clone()).block_on()?;
+    Ok(())
+}
+
+#[test]
 fn test_fsmonitor() -> TestResult {
     let test_repo = TestRepo::init();
     let repo = &test_repo.repo;
@@ -2903,7 +3021,7 @@ fn test_fsmonitor_clock_reset_by_reset_recover_and_skipped_checkout() -> TestRes
     };
     let check_out = |tree: &MergedTree, expected_skipped_files: u32| {
         saved_clock_after(&|tree_state| {
-            let stats = tree_state.check_out(tree).unwrap();
+            let stats = tree_state.check_out(tree).block_on().unwrap();
             assert_eq!(stats.skipped_files, expected_skipped_files);
         })
     };
@@ -3267,7 +3385,7 @@ fn test_snapshot_and_update_valid_symlink(
         .workspace
         .start_working_copy_mutation()
         .block_on()?;
-    let root_commit = test_workspace.repo.store().root_commit();
+    let root_commit = test_workspace.repo.store().root_commit().block_on();
     locked_ws.locked_wc().check_out(&root_commit).block_on()?;
     locked_ws
         .finish(test_workspace.repo.op_id().clone())
@@ -3308,7 +3426,7 @@ fn test_always_store_empty_tree() -> TestResult {
     let mut test_workspace = TestWorkspace::init_with_backend(TestRepoBackend::Git);
     let git_backend = get_git_backend(test_workspace.repo.store())?;
     let git_repo = git_backend.git_repo();
-    let empty_tree_id = gix::ObjectId::empty_tree(gix::hash::Kind::Sha1);
+    let empty_tree_id = gix::ObjectId::empty_tree(git_repo.object_hash());
 
     test_workspace.snapshot()?;
 
@@ -3368,12 +3486,12 @@ fn test_checkout_threads_same_result() -> TestResult {
         let submodule_id = write_random_commit(tx.repo_mut()).id().clone();
         tx.commit("submodule").block_on()?;
 
-        let mut builder = MergedTreeBuilder::new(store.empty_merged_tree());
+        let mut builder = PaddedTreeBuilder::new(store.empty_merged_tree());
         let mut add_file = |path: &RepoPath, content: &str, executable: bool| {
             let id = testutils::write_file(&store, path, content);
             builder.set_or_remove(
                 path.to_owned(),
-                Merge::normal(TreeValue::File {
+                Some(TreeValue::File {
                     id,
                     executable,
                     copy_id: copy_id.clone(),
@@ -3397,20 +3515,17 @@ fn test_checkout_threads_same_result() -> TestResult {
         let link_id = store
             .write_symlink(link_path, "../a/b/plain.txt")
             .block_on()?;
-        builder.set_or_remove(
-            link_path.to_owned(),
-            Merge::normal(TreeValue::Symlink(link_id)),
-        );
+        builder.set_or_remove(link_path.to_owned(), Some(TreeValue::Symlink(link_id)));
         let sub_path = repo_path("sub/mod");
         builder.set_or_remove(
             sub_path.to_owned(),
-            Merge::normal(TreeValue::GitSubmodule(submodule_id)),
+            Some(TreeValue::GitSubmodule(submodule_id)),
         );
         let conflict_path = repo_path("conflicts/both.txt");
         let base_id = testutils::write_file(&store, conflict_path, "base\n");
         let left_id = testutils::write_file(&store, conflict_path, "left\n");
         let right_id = testutils::write_file(&store, conflict_path, "right\n");
-        builder.set_or_remove(
+        builder.set_or_remove_merge(
             conflict_path.to_owned(),
             Merge::from_removes_adds(
                 vec![Some(TreeValue::File {
@@ -3760,7 +3875,7 @@ fn test_checkout_of_new_files_makes_no_probe_and_no_chmod(threads: usize) -> Tes
         let id = testutils::write_file(store, path, content);
         builder.set_or_remove(
             path.to_owned(),
-            Merge::normal(TreeValue::File {
+            Some(TreeValue::File {
                 id,
                 executable,
                 copy_id: copy_id.clone(),
@@ -3891,7 +4006,7 @@ fn test_checkout_threads_setting() -> TestResult {
             builder.file(&p, format!("file {i}\n"));
         }
     });
-    tree_state.check_out(&tree)?;
+    tree_state.check_out(&tree).block_on()?;
     let measures = tree_state.last_checkout_measures();
     assert_eq!(measures.threads, 1);
     assert_eq!(measures.writers, 1);
@@ -3916,7 +4031,7 @@ fn test_checkout_threads_setting() -> TestResult {
             builder.file(&p, format!("file {i}\n"));
         }
     });
-    tree_state.check_out(&tree)?;
+    tree_state.check_out(&tree).block_on()?;
     let measures = tree_state.last_checkout_measures();
     assert_eq!(measures.threads, 4);
     assert!(
@@ -3957,7 +4072,7 @@ fn test_checkout_threads_bounds_bytes_in_flight(threads: usize) -> TestResult {
             builder.file(&p, &payload);
         }
     });
-    tree_state.check_out(&tree)?;
+    tree_state.check_out(&tree).block_on()?;
     let peak = tree_state.last_checkout_measures().peak_bytes_in_flight;
     assert!(
         peak >= file_size as u64,
@@ -3976,7 +4091,7 @@ fn test_checkout_threads_bounds_bytes_in_flight(threads: usize) -> TestResult {
         }
         builder.file(repo_path("mix/big.dat"), &big_payload);
     });
-    tree_state.check_out(&tree2)?;
+    tree_state.check_out(&tree2).block_on()?;
     let peak2 = tree_state.last_checkout_measures().peak_bytes_in_flight;
     let expected_cap = bound.max(big_size as u64);
     assert!(
@@ -4105,7 +4220,7 @@ fn test_checkout_threads_unicode_normalization_same_result() -> TestResult {
                 builder.file(&repo_path_buf(format!("n{i}/{nfc}")), "old nfc\n");
             }
         });
-        tree_state.check_out(&tree1)?;
+        tree_state.check_out(&tree1).block_on()?;
         let filler = "f".repeat(64 << 10);
         let tree2 = create_tree_with(repo, |builder| {
             for i in 0..dirs {
@@ -4116,7 +4231,7 @@ fn test_checkout_threads_unicode_normalization_same_result() -> TestResult {
                 builder.file(&repo_path_buf(format!("n{i}/{nfc}")), "new nfc\n");
             }
         });
-        let stats = tree_state.check_out(&tree2)?;
+        let stats = tree_state.check_out(&tree2).block_on()?;
         let file_states = tree_state
             .file_states()
             .iter()
@@ -4218,7 +4333,7 @@ fn test_checkout_threads_windows_aliasing_names_same_result() -> TestResult {
                 }
             }
         });
-        let stats = tree_state.check_out(&tree)?;
+        let stats = tree_state.check_out(&tree).block_on()?;
         let file_states = tree_state
             .file_states()
             .iter()
@@ -4325,12 +4440,9 @@ fn test_checkout_threads_access_denied_over_file_on_disk(threads: usize) -> Test
     );
     let commit = commit_with_tree(repo.store(), tree);
     SecretBackend::adopt_git_repo(&workspace_root);
-    let mut ws = Workspace::load(
-        &settings,
-        &workspace_root,
-        &test_workspace.env.default_backend_factories(),
-        &default_working_copy_factories(),
-    )?;
+    let mut ws = test_workspace
+        .env
+        .load_workspace(&settings, &workspace_root)?;
     let repo = ws.repo_loader().load_at(repo.operation()).block_on()?;
     let commit = repo.store().get_commit(commit.id())?;
 

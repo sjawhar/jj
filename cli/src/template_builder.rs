@@ -12,12 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::assert_matches;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::io;
 use std::iter;
+use std::marker::PhantomData;
 use std::path::Path;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use bstr::BString;
 use bstr::ByteSlice as _;
@@ -26,45 +29,49 @@ use jj_lib::backend::Signature;
 use jj_lib::backend::Timestamp;
 use jj_lib::config::ConfigGetResultExt as _;
 use jj_lib::config::ConfigNamePathBuf;
-use jj_lib::config::ConfigValue;
 use jj_lib::content_hash::blake2b_hash;
 use jj_lib::file_util;
 use jj_lib::hex_util;
 use jj_lib::op_store::TimestampRange;
 use jj_lib::settings::UserSettings;
 use jj_lib::str_util::StringPattern;
+use jj_lib::template_parser;
+use jj_lib::template_parser::BinaryOp;
+use jj_lib::template_parser::ExpressionKind;
+use jj_lib::template_parser::ExpressionNode;
+use jj_lib::template_parser::FunctionCallNode;
+use jj_lib::template_parser::LambdaNode;
+use jj_lib::template_parser::TemplateAliasesMap;
+use jj_lib::template_parser::TemplateDiagnostics;
+use jj_lib::template_parser::TemplateParseError;
+use jj_lib::template_parser::TemplateParseErrorKind;
+use jj_lib::template_parser::TemplateParseResult;
+use jj_lib::template_parser::UnaryOp;
 use jj_lib::time_util::DatePattern;
-use serde::Deserialize;
-use serde::de::IntoDeserializer as _;
 
-use crate::config;
 use crate::formatter::FormatRecorder;
 use crate::formatter::Formatter;
-use crate::template_parser;
-use crate::template_parser::BinaryOp;
-use crate::template_parser::ExpressionKind;
-use crate::template_parser::ExpressionNode;
-use crate::template_parser::FunctionCallNode;
-use crate::template_parser::LambdaNode;
-use crate::template_parser::TemplateAliasesMap;
-use crate::template_parser::TemplateDiagnostics;
-use crate::template_parser::TemplateParseError;
-use crate::template_parser::TemplateParseErrorKind;
-use crate::template_parser::TemplateParseResult;
-use crate::template_parser::UnaryOp;
-use crate::templater::AnyTemplateProperty;
-use crate::templater::BoxedAnyProperty;
+use crate::template_value::AnyTemplateTypeOps;
+use crate::template_value::OpaqueTemplateValue;
+use crate::template_value::TemplateTypeRegistry;
+use crate::template_value::TemplateValue;
+use crate::template_value::TemplateValueExtractionError;
+use crate::template_value::TemplateValueList;
+use crate::template_value::TemplateValueRepr;
+use crate::template_value::TemplateValueType;
+use crate::template_value::TemplateValueTypeSpec;
 use crate::templater::BoxedSerializeProperty;
 use crate::templater::BoxedTemplateProperty;
 use crate::templater::CoalesceTemplate;
 use crate::templater::ConcatTemplate;
-use crate::templater::ConditionalProperty;
+use crate::templater::ConditionalTemplate;
+use crate::templater::ConfigValueWrapper;
 use crate::templater::Email;
 use crate::templater::HyperlinkTemplate;
 use crate::templater::JoinTemplate;
 use crate::templater::LabelTemplate;
-use crate::templater::ListMapProperty;
 use crate::templater::ListPropertyTemplate;
+use crate::templater::ListTemplate;
 use crate::templater::Literal;
 use crate::templater::NoTemplateBooleanCast;
 use crate::templater::OptionalTemplateValue;
@@ -83,9 +90,6 @@ use crate::templater::TemplatePropertyError;
 use crate::templater::TemplatePropertyExt as _;
 use crate::templater::TemplateRenderer;
 use crate::templater::TryList;
-use crate::templater::WrapTemplateProperty;
-use crate::templater::list_to_boolean;
-use crate::templater::option_to_boolean;
 use crate::text_util;
 use crate::text_util::write_replaced;
 use crate::time_util;
@@ -96,137 +100,26 @@ use crate::time_util;
 /// globally available functions in the template language depending on the
 /// context in which it is invoked.
 pub trait TemplateLanguage<'a> {
-    type Property: CoreTemplatePropertyVar<'a> + 'a;
-
     fn settings(&self) -> &UserSettings;
 
     /// Returns the working directory for filesystem path template methods.
     fn current_dir(&self) -> &Path;
 
-    /// Translates the given global `function` call to a property.
-    ///
-    /// This should be delegated to
-    /// `CoreTemplateBuildFnTable::build_function()`.
-    fn build_function(
-        &self,
-        diagnostics: &mut TemplateDiagnostics,
-        build_ctx: &BuildContext<Self::Property>,
-        function: &FunctionCallNode,
-    ) -> TemplateParseResult<Self::Property>;
-
-    /// Creates a method call thunk for the given `function` of the given
-    /// `property`.
-    fn build_method(
-        &self,
-        diagnostics: &mut TemplateDiagnostics,
-        build_ctx: &BuildContext<Self::Property>,
-        property: Self::Property,
-        function: &FunctionCallNode,
-    ) -> TemplateParseResult<Self::Property>;
+    fn type_registry(&self) -> &Rc<TemplateTypeRegistry>;
+    fn symbol_table(&self) -> &TemplateSymbolTable<'a, Self>;
 }
 
-/// Implements [`WrapTemplateProperty<'a, O>`] for property types.
-///
-/// - `impl_property_wrappers!(Kind { Foo(Foo), FooList(Vec<Foo>), .. });` to
-///   implement conversion from types `Foo`, `Vec<Foo>`, ...
-/// - `impl_property_wrappers!(<'a> Kind<'a> { .. });` for types with lifetime.
-/// - `impl_property_wrappers!(Kind => Core { .. });` to forward conversion to
-///   `Kind::Core(_)`.
-macro_rules! impl_property_wrappers {
-    ($kind:path $(=> $var:ident)? { $($body:tt)* }) => {
-        $crate::template_builder::_impl_property_wrappers_many!(
-            [], 'static, $kind $(=> $var)?, { $($body)* });
-    };
-    // capture the first lifetime as the lifetime of template objects.
-    (<$a:lifetime $(, $p:lifetime)* $(, $q:ident)*>
-     $kind:path $(=> $var:ident)? { $($body:tt)* }) => {
-        $crate::template_builder::_impl_property_wrappers_many!(
-            [$a, $($p,)* $($q,)*], $a, $kind $(=> $var)?, { $($body)* });
-    };
-}
-
-macro_rules! _impl_property_wrappers_many {
-    // lifetime/type parameters are packed in order to disable zipping.
-    // https://github.com/rust-lang/rust/issues/96184#issuecomment-1294999418
-    ($ps:tt, $a:lifetime, $kind:path, { $( $var:ident($ty:ty), )* }) => {
-        $(
-            $crate::template_builder::_impl_property_wrappers_one!(
-                $ps, $a, $kind, $var, $ty, std::convert::identity);
-        )*
-    };
-    // variant part in body is ignored so the same body can be reused for
-    // implementing forwarding conversion.
-    ($ps:tt, $a:lifetime, $kind:path => $var:ident, { $( $ignored_var:ident($ty:ty), )* }) => {
-        $(
-            $crate::template_builder::_impl_property_wrappers_one!(
-                $ps, $a, $kind, $var, $ty, $crate::templater::WrapTemplateProperty::wrap_property);
-        )*
-    };
-}
-
-macro_rules! _impl_property_wrappers_one {
-    ([$($p:tt)*], $a:lifetime, $kind:path, $var:ident, $ty:ty, $inner:path) => {
-        impl<$($p)*> $crate::templater::WrapTemplateProperty<$a, $ty> for $kind {
-            fn wrap_property(property: $crate::templater::BoxedTemplateProperty<$a, $ty>) -> Self {
-                Self::$var($inner(property))
-            }
-        }
-    };
-}
-
-pub(crate) use _impl_property_wrappers_many;
-pub(crate) use _impl_property_wrappers_one;
-pub(crate) use impl_property_wrappers;
-
-/// Wrapper for the core template property types.
-pub trait CoreTemplatePropertyVar<'a>
-where
-    Self: WrapTemplateProperty<'a, BString>,
-    Self: WrapTemplateProperty<'a, Vec<BString>>,
-    Self: WrapTemplateProperty<'a, String>,
-    Self: WrapTemplateProperty<'a, Vec<String>>,
-    Self: WrapTemplateProperty<'a, bool>,
-    Self: WrapTemplateProperty<'a, i64>,
-    Self: WrapTemplateProperty<'a, Option<i64>>,
-    Self: WrapTemplateProperty<'a, ConfigValue>,
-    Self: WrapTemplateProperty<'a, Option<ConfigValue>>,
-    Self: WrapTemplateProperty<'a, PathBuf>,
-    Self: WrapTemplateProperty<'a, Option<PathBuf>>,
-    Self: WrapTemplateProperty<'a, Signature>,
-    Self: WrapTemplateProperty<'a, Email>,
-    Self: WrapTemplateProperty<'a, SizeHint>,
-    Self: WrapTemplateProperty<'a, RegexCaptures>,
-    Self: WrapTemplateProperty<'a, Timestamp>,
-    Self: WrapTemplateProperty<'a, TimestampRange>,
-{
-    fn wrap_template(template: Box<dyn Template + 'a>) -> Self;
-    fn wrap_any(property: BoxedAnyProperty<'a>) -> Self;
-    fn wrap_any_list(property: BoxedAnyProperty<'a>) -> Self;
-
-    /// Type name of the property output.
-    fn type_name(&self) -> &'static str;
-
-    /// Extracts property of `ByteString` type or newtype.
-    fn try_into_byte_string(self) -> Result<BoxedTemplateProperty<'a, BString>, Self>;
-    /// Extracts property of `String` type or newtype.
-    fn try_into_string(self) -> Result<BoxedTemplateProperty<'a, String>, Self>;
-    // TODO: rename try_into_boolean() because it isn't a pure extraction fn?
-    fn try_into_boolean(self) -> Result<BoxedTemplateProperty<'a, bool>, Self>;
-    fn try_into_integer(self) -> Result<BoxedTemplateProperty<'a, i64>, Self>;
-    fn try_into_timestamp(self) -> Result<BoxedTemplateProperty<'a, Timestamp>, Self>;
-
-    fn try_into_serialize(self) -> Option<BoxedSerializeProperty<'a>>;
-    fn try_into_template(self) -> Option<Box<dyn Template + 'a>>;
-
-    /// Transforms into a property that will evaluate to `self == other`.
-    fn try_into_eq(self, other: Self) -> Option<BoxedTemplateProperty<'a, bool>>;
-
-    /// Transforms into a property that will evaluate to an [`Ordering`].
-    fn try_into_cmp(self, other: Self) -> Option<BoxedTemplateProperty<'a, Ordering>>;
-}
+impl OpaqueTemplateValue for ConfigValueWrapper {}
+impl OpaqueTemplateValue for PathBuf {}
+impl OpaqueTemplateValue for Signature {}
+impl OpaqueTemplateValue for Email {}
+impl OpaqueTemplateValue for SizeHint {}
+impl OpaqueTemplateValue for RegexCaptures {}
+impl OpaqueTemplateValue for Timestamp {}
+impl OpaqueTemplateValue for TimestampRange {}
 
 impl NoTemplateBooleanCast for i64 {}
-impl NoTemplateBooleanCast for ConfigValue {}
+impl NoTemplateBooleanCast for ConfigValueWrapper {}
 impl NoTemplateBooleanCast for PathBuf {}
 impl NoTemplateBooleanCast for Signature {}
 impl NoTemplateBooleanCast for SizeHint {}
@@ -234,24 +127,195 @@ impl NoTemplateBooleanCast for RegexCaptures {}
 impl NoTemplateBooleanCast for Timestamp {}
 impl NoTemplateBooleanCast for TimestampRange {}
 
-pub enum CoreTemplatePropertyKind<'a> {
-    ByteString(BoxedTemplateProperty<'a, BString>),
-    ByteStringList(BoxedTemplateProperty<'a, Vec<BString>>),
-    String(BoxedTemplateProperty<'a, String>),
-    StringList(BoxedTemplateProperty<'a, Vec<String>>),
-    Boolean(BoxedTemplateProperty<'a, bool>),
-    Integer(BoxedTemplateProperty<'a, i64>),
-    IntegerOpt(BoxedTemplateProperty<'a, Option<i64>>),
-    ConfigValue(BoxedTemplateProperty<'a, ConfigValue>),
-    ConfigValueOpt(BoxedTemplateProperty<'a, Option<ConfigValue>>),
-    FsPath(BoxedTemplateProperty<'a, PathBuf>),
-    FsPathOpt(BoxedTemplateProperty<'a, Option<PathBuf>>),
-    Signature(BoxedTemplateProperty<'a, Signature>),
-    Email(BoxedTemplateProperty<'a, Email>),
-    SizeHint(BoxedTemplateProperty<'a, SizeHint>),
-    RegexCaptures(BoxedTemplateProperty<'a, RegexCaptures>),
-    Timestamp(BoxedTemplateProperty<'a, Timestamp>),
-    TimestampRange(BoxedTemplateProperty<'a, TimestampRange>),
+pub struct ValueProperty<'a> {
+    ty_spec: TemplateValueTypeSpec,
+    property: BoxedTemplateProperty<'a, TemplateValueRepr>,
+}
+
+impl<'a> ValueProperty<'a> {
+    fn new<O: TemplateValue>(property: impl TemplateProperty<Output = O> + 'a) -> Self {
+        ValueProperty {
+            ty_spec: TemplateValueTypeSpec::Type(O::value_type()),
+            property: property.map(O::into_repr).into_dyn(),
+        }
+    }
+
+    fn try_into_byte_string(
+        self,
+        registry: &TemplateTypeRegistry,
+    ) -> Result<BoxedTemplateProperty<'a, BString>, Self> {
+        let Self { ty_spec, property } = self;
+        try_unwrap_value_property_or_default::<BString>(&ty_spec, property, registry)
+            .map_err(|property| Self { ty_spec, property })
+    }
+
+    fn try_into_string(
+        self,
+        registry: &TemplateTypeRegistry,
+    ) -> Result<BoxedTemplateProperty<'a, String>, Self> {
+        let Self { ty_spec, property } = self;
+        try_unwrap_value_property_or_default::<String>(&ty_spec, property, registry)
+            .map_err(|property| Self { ty_spec, property })
+    }
+
+    fn try_into_boolean(
+        self,
+        registry: &Rc<TemplateTypeRegistry>,
+    ) -> Result<BoxedTemplateProperty<'a, bool>, Self> {
+        match &self.ty_spec {
+            TemplateValueTypeSpec::Type(ty)
+                if let Some(cast) = registry.get_to_condition_fn(ty) =>
+            {
+                let out_property = self
+                    .property
+                    .map(move |repr| cast(repr).expect("valid type"));
+                Ok(out_property.into_dyn())
+            }
+            _ => Err(self),
+        }
+    }
+
+    fn try_into_integer(
+        self,
+        registry: &TemplateTypeRegistry,
+    ) -> Result<BoxedTemplateProperty<'a, i64>, Self> {
+        let Self { ty_spec, property } = self;
+        try_unwrap_value_property::<i64>(&ty_spec, property, registry)
+            .map_err(|property| Self { ty_spec, property })
+    }
+
+    fn try_into_timestamp(
+        self,
+        registry: &TemplateTypeRegistry,
+    ) -> Result<BoxedTemplateProperty<'a, Timestamp>, Self> {
+        let Self { ty_spec, property } = self;
+        try_unwrap_value_property::<Timestamp>(&ty_spec, property, registry)
+            .map_err(|property| Self { ty_spec, property })
+    }
+
+    fn try_into_serialize(
+        self,
+        registry: &Rc<TemplateTypeRegistry>,
+    ) -> Option<BoxedSerializeProperty<'a>> {
+        let serialize = try_make_value_serialize_fn(&self.ty_spec, registry)?;
+        Some(self.property.map(serialize).into_dyn())
+    }
+
+    fn try_into_template(
+        self,
+        registry: &Rc<TemplateTypeRegistry>,
+    ) -> Option<Box<dyn Template + 'a>> {
+        let format = try_make_value_template_fn(&self.ty_spec, registry)?;
+        Some(self.property.map(format).into_template())
+    }
+
+    fn try_into_eq(
+        self,
+        other: Self,
+        registry: &TemplateTypeRegistry,
+    ) -> Option<BoxedTemplateProperty<'a, bool>> {
+        match (self, other) {
+            (
+                Self {
+                    ty_spec: TemplateValueTypeSpec::Type(lty),
+                    property: lhs,
+                },
+                Self {
+                    ty_spec: TemplateValueTypeSpec::Type(rty),
+                    property: rhs,
+                },
+            ) if let Some(eq) = registry.get_eq_fn(&lty, &rty) => {
+                let out_property = (lhs, rhs).map(move |(l, r)| eq(l, r).expect("valid type"));
+                Some(out_property.into_dyn())
+            }
+            // Comparison between T and Option<U> doesn't fail, and returns
+            // false if either side is None. This is more capable than comparing
+            // Option<T> and Option<U> because PartialEq isn't implemented for
+            // different types wrapped in Option.
+            (
+                Self {
+                    ty_spec: TemplateValueTypeSpec::Type(lty @ TemplateValueType::Scalar(_)),
+                    property: lhs,
+                },
+                Self {
+                    ty_spec: TemplateValueTypeSpec::Type(TemplateValueType::Option(rid)),
+                    property: rhs,
+                },
+            ) if let Some(eq) = registry.get_eq_fn(&lty, &TemplateValueType::Scalar(rid)) => {
+                let out_property = (lhs, rhs).map(move |(l, r)| ignore_missing_value(eq(l, r)));
+                Some(out_property.into_dyn())
+            }
+            (
+                Self {
+                    ty_spec: TemplateValueTypeSpec::Type(TemplateValueType::Option(lid)),
+                    property: lhs,
+                },
+                Self {
+                    ty_spec: TemplateValueTypeSpec::Type(rty @ TemplateValueType::Scalar(_)),
+                    property: rhs,
+                },
+            ) if let Some(eq) = registry.get_eq_fn(&TemplateValueType::Scalar(lid), &rty) => {
+                let out_property = (lhs, rhs).map(move |(l, r)| ignore_missing_value(eq(l, r)));
+                Some(out_property.into_dyn())
+            }
+            _ => None,
+        }
+    }
+
+    fn try_into_cmp(
+        self,
+        other: Self,
+        registry: &TemplateTypeRegistry,
+    ) -> Option<BoxedTemplateProperty<'a, Ordering>> {
+        match (self, other) {
+            (
+                Self {
+                    ty_spec: TemplateValueTypeSpec::Type(lty),
+                    property: lhs,
+                },
+                Self {
+                    ty_spec: TemplateValueTypeSpec::Type(rty),
+                    property: rhs,
+                },
+            ) if let Some(cmp) = registry.get_cmp_fn(&lty, &rty) => {
+                let out_property = (lhs, rhs).map(move |(l, r)| cmp(l, r).expect("valid type"));
+                Some(out_property.into_dyn())
+            }
+            // To compare T and Option<U>, T is wrapped in Option. This is fine
+            // for now since we only support total ordering.
+            (
+                Self {
+                    ty_spec: TemplateValueTypeSpec::Type(TemplateValueType::Scalar(lid)),
+                    property: lhs,
+                },
+                Self {
+                    ty_spec: TemplateValueTypeSpec::Type(rty @ TemplateValueType::Option(_)),
+                    property: rhs,
+                },
+            ) if let Some(cmp) = registry.get_cmp_fn(&TemplateValueType::Option(lid), &rty) => {
+                let out_property = (lhs, rhs).map(move |(l, r)| cmp(l, r).expect("valid type"));
+                Some(out_property.into_dyn())
+            }
+            (
+                Self {
+                    ty_spec: TemplateValueTypeSpec::Type(lty @ TemplateValueType::Option(_)),
+                    property: lhs,
+                },
+                Self {
+                    ty_spec: TemplateValueTypeSpec::Type(TemplateValueType::Scalar(rid)),
+                    property: rhs,
+                },
+            ) if let Some(cmp) = registry.get_cmp_fn(&lty, &TemplateValueType::Option(rid)) => {
+                let out_property = (lhs, rhs).map(move |(l, r)| cmp(l, r).expect("valid type"));
+                Some(out_property.into_dyn())
+            }
+            _ => None,
+        }
+    }
+}
+
+pub enum TemplatePropertyKind<'a> {
+    Value(ValueProperty<'a>),
 
     // Both TemplateProperty and Template can represent a value to be evaluated
     // dynamically, which suggests that `Box<dyn Template + 'a>` could be
@@ -264,291 +328,244 @@ pub enum CoreTemplatePropertyKind<'a> {
     // wrapped in a TemplateProperty. Another reason is that the outermost
     // caller expects a Template, not a TemplateProperty of Template output.
     Template(Box<dyn Template + 'a>),
-    Any(BoxedAnyProperty<'a>),
-    AnyList(BoxedAnyProperty<'a>),
+    ListTemplate(Box<dyn ListTemplate + 'a>),
 }
 
-/// Implements `WrapTemplateProperty<type>` for core property types.
-///
-/// Use `impl_core_property_wrappers!(<'a> Kind<'a> => Core);` to implement
-/// forwarding conversion.
-macro_rules! impl_core_property_wrappers {
-    ($($head:tt)+) => {
-        $crate::template_builder::impl_property_wrappers!($($head)+ {
-            ByteString(bstr::BString),
-            ByteStringList(Vec<bstr::BString>),
-            String(String),
-            StringList(Vec<String>),
-            Boolean(bool),
-            Integer(i64),
-            IntegerOpt(Option<i64>),
-            ConfigValue(jj_lib::config::ConfigValue),
-            ConfigValueOpt(Option<jj_lib::config::ConfigValue>),
-            FsPath(std::path::PathBuf),
-            FsPathOpt(Option<std::path::PathBuf>),
-            Signature(jj_lib::backend::Signature),
-            Email($crate::templater::Email),
-            SizeHint($crate::templater::SizeHint),
-            RegexCaptures($crate::templater::RegexCaptures),
-            Timestamp(jj_lib::backend::Timestamp),
-            TimestampRange(jj_lib::op_store::TimestampRange),
-        });
-    };
-}
+impl<'a> TemplatePropertyKind<'a> {
+    pub fn wrap_property<O: TemplateValue>(
+        property: impl TemplateProperty<Output = O> + 'a,
+    ) -> Self {
+        Self::Value(ValueProperty::new(property))
+    }
 
-pub(crate) use impl_core_property_wrappers;
-
-impl_core_property_wrappers!(<'a> CoreTemplatePropertyKind<'a>);
-
-impl<'a> CoreTemplatePropertyVar<'a> for CoreTemplatePropertyKind<'a> {
-    fn wrap_template(template: Box<dyn Template + 'a>) -> Self {
+    pub fn wrap_template(template: Box<dyn Template + 'a>) -> Self {
         Self::Template(template)
     }
 
-    fn wrap_any(property: BoxedAnyProperty<'a>) -> Self {
-        Self::Any(property)
-    }
-
-    fn wrap_any_list(property: BoxedAnyProperty<'a>) -> Self {
-        Self::AnyList(property)
-    }
-
-    fn type_name(&self) -> &'static str {
+    /// Type name of the property output.
+    pub fn type_name(&self, registry: &TemplateTypeRegistry) -> &'static str {
         match self {
-            Self::ByteString(_) => "ByteString",
-            Self::ByteStringList(_) => "List<ByteString>",
-            Self::String(_) => "String",
-            Self::StringList(_) => "List<String>",
-            Self::Boolean(_) => "Boolean",
-            Self::Integer(_) => "Integer",
-            Self::IntegerOpt(_) => "Option<Integer>",
-            Self::ConfigValue(_) => "ConfigValue",
-            Self::ConfigValueOpt(_) => "Option<ConfigValue>",
-            Self::FsPath(_) => "FsPath",
-            Self::FsPathOpt(_) => "Option<FsPath>",
-            Self::Signature(_) => "Signature",
-            Self::Email(_) => "Email",
-            Self::SizeHint(_) => "SizeHint",
-            Self::RegexCaptures(_) => "RegexCaptures",
-            Self::Timestamp(_) => "Timestamp",
-            Self::TimestampRange(_) => "TimestampRange",
+            Self::Value(value) => value_type_name(&value.ty_spec, registry),
             Self::Template(_) => "Template",
-            Self::Any(_) => "Any",
-            Self::AnyList(_) => "AnyList",
+            // The type name isn't changed to "ListTemplate" because List.map()
+            // can return either List<T> or ListTemplate, so it is still
+            // documented as returning "AnyList".
+            Self::ListTemplate(_) => "AnyList",
         }
     }
 
-    fn try_into_byte_string(self) -> Result<BoxedTemplateProperty<'a, BString>, Self> {
+    /// Extracts property of `ByteString` type or newtype.
+    fn try_into_byte_string(
+        self,
+        registry: &TemplateTypeRegistry,
+    ) -> Result<BoxedTemplateProperty<'a, BString>, Self> {
         match self {
-            Self::ByteString(property) => Ok(property),
+            Self::Value(value) => value.try_into_byte_string(registry).map_err(Self::Value),
             _ => Err(self),
         }
     }
 
-    fn try_into_string(self) -> Result<BoxedTemplateProperty<'a, String>, Self> {
+    /// Extracts property of `String` type or newtype.
+    fn try_into_string(
+        self,
+        registry: &TemplateTypeRegistry,
+    ) -> Result<BoxedTemplateProperty<'a, String>, Self> {
         match self {
-            Self::String(property) => Ok(property),
+            Self::Value(value) => value.try_into_string(registry).map_err(Self::Value),
             _ => Err(self),
         }
     }
 
-    fn try_into_boolean(self) -> Result<BoxedTemplateProperty<'a, bool>, Self> {
+    fn try_into_boolean(
+        self,
+        registry: &Rc<TemplateTypeRegistry>,
+    ) -> Result<BoxedTemplateProperty<'a, bool>, Self> {
         match self {
-            Self::ByteString(property) => Ok(property.map(|s| !s.is_empty()).into_dyn()),
-            Self::ByteStringList(property) => Ok(list_to_boolean(property)),
-            Self::String(property) => Ok(property.map(|s| !s.is_empty()).into_dyn()),
-            Self::StringList(property) => Ok(list_to_boolean(property)),
-            Self::Boolean(property) => Ok(property),
-            Self::Integer(_) => Err(self),
-            Self::IntegerOpt(property) => Ok(option_to_boolean(property)),
-            Self::ConfigValue(_) => Err(self),
-            Self::ConfigValueOpt(property) => Ok(option_to_boolean(property)),
-            Self::FsPath(_) => Err(self),
-            Self::FsPathOpt(property) => Ok(option_to_boolean(property)),
-            Self::Signature(_) => Err(self),
-            Self::Email(property) => Ok(property.map(|e| !e.0.is_empty()).into_dyn()),
-            Self::SizeHint(_) => Err(self),
-            Self::RegexCaptures(_) => Err(self),
-            Self::Timestamp(_) => Err(self),
-            Self::TimestampRange(_) => Err(self),
-            // Template and AnyList types could also be evaluated to boolean,
-            // but it's less likely to apply label() or .map() and use the
-            // result as conditional.
+            Self::Value(value) => value.try_into_boolean(registry).map_err(Self::Value),
+            // Template types could also be evaluated to boolean, but it's less
+            // likely to apply label() or .map() and use the result as
+            // conditional.
             Self::Template(_) => Err(self),
-            Self::Any(_) => Err(self),
-            Self::AnyList(_) => Err(self),
+            Self::ListTemplate(_) => Err(self),
         }
     }
 
-    fn try_into_integer(self) -> Result<BoxedTemplateProperty<'a, i64>, Self> {
-        let type_name = self.type_name();
+    fn try_into_integer(
+        self,
+        registry: &TemplateTypeRegistry,
+    ) -> Result<BoxedTemplateProperty<'a, i64>, Self> {
         match self {
-            Self::Integer(property) => Ok(property),
-            Self::IntegerOpt(property) => Ok(property.try_unwrap(type_name).into_dyn()),
+            Self::Value(value) => value.try_into_integer(registry).map_err(Self::Value),
             _ => Err(self),
         }
     }
 
-    fn try_into_timestamp(self) -> Result<BoxedTemplateProperty<'a, Timestamp>, Self> {
+    fn try_into_timestamp(
+        self,
+        registry: &TemplateTypeRegistry,
+    ) -> Result<BoxedTemplateProperty<'a, Timestamp>, Self> {
         match self {
-            Self::Timestamp(property) => Ok(property),
+            Self::Value(value) => value.try_into_timestamp(registry).map_err(Self::Value),
             _ => Err(self),
         }
     }
 
-    fn try_into_serialize(self) -> Option<BoxedSerializeProperty<'a>> {
+    fn try_into_serialize(
+        self,
+        registry: &Rc<TemplateTypeRegistry>,
+    ) -> Option<BoxedSerializeProperty<'a>> {
         match self {
-            Self::ByteString(property) => Some(property.into_serialize()),
-            Self::ByteStringList(property) => Some(property.into_serialize()),
-            Self::String(property) => Some(property.into_serialize()),
-            Self::StringList(property) => Some(property.into_serialize()),
-            Self::Boolean(property) => Some(property.into_serialize()),
-            Self::Integer(property) => Some(property.into_serialize()),
-            Self::IntegerOpt(property) => Some(property.into_serialize()),
-            Self::ConfigValue(property) => {
-                Some(property.map(config::to_serializable_value).into_serialize())
-            }
-            Self::ConfigValueOpt(property) => Some(
-                property
-                    .map(|opt| opt.map(config::to_serializable_value))
-                    .into_serialize(),
-            ),
-            Self::FsPath(property) => Some(property.into_serialize()),
-            Self::FsPathOpt(property) => Some(property.into_serialize()),
-            Self::Signature(property) => Some(property.into_serialize()),
-            Self::Email(property) => Some(property.into_serialize()),
-            Self::SizeHint(property) => Some(property.into_serialize()),
-            Self::RegexCaptures(_) => None,
-            Self::Timestamp(property) => Some(property.into_serialize()),
-            Self::TimestampRange(property) => Some(property.into_serialize()),
+            Self::Value(value) => value.try_into_serialize(registry),
             Self::Template(_) => None,
-            Self::Any(property) => property.try_into_serialize(),
-            Self::AnyList(property) => property.try_into_serialize(),
+            Self::ListTemplate(_) => None,
         }
     }
 
-    fn try_into_template(self) -> Option<Box<dyn Template + 'a>> {
+    fn try_into_template(
+        self,
+        registry: &Rc<TemplateTypeRegistry>,
+    ) -> Option<Box<dyn Template + 'a>> {
         match self {
-            Self::ByteString(property) => Some(property.into_template()),
-            Self::ByteStringList(property) => Some(property.into_template()),
-            Self::String(property) => Some(property.into_template()),
-            Self::StringList(property) => Some(property.into_template()),
-            Self::Boolean(property) => Some(property.into_template()),
-            Self::Integer(property) => Some(property.into_template()),
-            Self::IntegerOpt(property) => Some(property.into_template()),
-            Self::ConfigValue(property) => Some(property.into_template()),
-            Self::ConfigValueOpt(property) => Some(property.into_template()),
-            Self::FsPath(property) => Some(property.into_template()),
-            Self::FsPathOpt(property) => Some(property.into_template()),
-            Self::Signature(property) => Some(property.into_template()),
-            Self::Email(property) => Some(property.into_template()),
-            Self::SizeHint(_) => None,
-            Self::RegexCaptures(_) => None,
-            Self::Timestamp(property) => Some(property.into_template()),
-            Self::TimestampRange(property) => Some(property.into_template()),
+            Self::Value(value) => value.try_into_template(registry),
             Self::Template(template) => Some(template),
-            Self::Any(property) => property.try_into_template(),
-            Self::AnyList(property) => property.try_into_template(),
+            Self::ListTemplate(template) => Some(template),
         }
     }
 
-    fn try_into_eq(self, other: Self) -> Option<BoxedTemplateProperty<'a, bool>> {
+    fn try_into_eq(
+        self,
+        other: Self,
+        registry: &TemplateTypeRegistry,
+    ) -> Option<BoxedTemplateProperty<'a, bool>> {
         match (self, other) {
-            (Self::ByteString(lhs), Self::ByteString(rhs)) => {
-                Some((lhs, rhs).map(|(l, r)| l == r).into_dyn())
-            }
-            (Self::ByteString(lhs), Self::String(rhs)) => {
-                Some((lhs, rhs).map(|(l, r)| l == r).into_dyn())
-            }
-            (Self::String(lhs), Self::ByteString(rhs)) => {
-                Some((lhs, rhs).map(|(l, r)| l == r).into_dyn())
-            }
-            (Self::String(lhs), Self::String(rhs)) => {
-                Some((lhs, rhs).map(|(l, r)| l == r).into_dyn())
-            }
-            (Self::String(lhs), Self::Email(rhs)) => {
-                Some((lhs, rhs).map(|(l, r)| l == r.0).into_dyn())
-            }
-            (Self::Boolean(lhs), Self::Boolean(rhs)) => {
-                Some((lhs, rhs).map(|(l, r)| l == r).into_dyn())
-            }
-            (Self::Integer(lhs), Self::Integer(rhs)) => {
-                Some((lhs, rhs).map(|(l, r)| l == r).into_dyn())
-            }
-            (Self::Integer(lhs), Self::IntegerOpt(rhs)) => {
-                Some((lhs, rhs).map(|(l, r)| Some(l) == r).into_dyn())
-            }
-            (Self::IntegerOpt(lhs), Self::Integer(rhs)) => {
-                Some((lhs, rhs).map(|(l, r)| l == Some(r)).into_dyn())
-            }
-            (Self::IntegerOpt(lhs), Self::IntegerOpt(rhs)) => {
-                Some((lhs, rhs).map(|(l, r)| l == r).into_dyn())
-            }
-            (Self::Email(lhs), Self::Email(rhs)) => {
-                Some((lhs, rhs).map(|(l, r)| l == r).into_dyn())
-            }
-            (Self::Email(lhs), Self::String(rhs)) => {
-                Some((lhs, rhs).map(|(l, r)| l.0 == r).into_dyn())
-            }
-            (Self::ByteString(_), _) => None,
-            (Self::ByteStringList(_), _) => None,
-            (Self::String(_), _) => None,
-            (Self::StringList(_), _) => None,
-            (Self::Boolean(_), _) => None,
-            (Self::Integer(_), _) => None,
-            (Self::IntegerOpt(_), _) => None,
-            (Self::ConfigValue(_), _) => None,
-            (Self::ConfigValueOpt(_), _) => None,
-            (Self::FsPath(_), _) => None,
-            (Self::FsPathOpt(_), _) => None,
-            (Self::Signature(_), _) => None,
-            (Self::Email(_), _) => None,
-            (Self::SizeHint(_), _) => None,
-            (Self::RegexCaptures(_), _) => None,
-            (Self::Timestamp(_), _) => None,
-            (Self::TimestampRange(_), _) => None,
+            (Self::Value(lhs), Self::Value(rhs)) => lhs.try_into_eq(rhs, registry),
+            (Self::Value(_), _) => None,
             (Self::Template(_), _) => None,
-            (Self::Any(_), _) => None,
-            (Self::AnyList(_), _) => None,
+            (Self::ListTemplate(_), _) => None,
         }
     }
 
-    fn try_into_cmp(self, other: Self) -> Option<BoxedTemplateProperty<'a, Ordering>> {
+    fn try_into_cmp(
+        self,
+        other: Self,
+        registry: &TemplateTypeRegistry,
+    ) -> Option<BoxedTemplateProperty<'a, Ordering>> {
         match (self, other) {
-            (Self::Integer(lhs), Self::Integer(rhs)) => {
-                Some((lhs, rhs).map(|(l, r)| l.cmp(&r)).into_dyn())
-            }
-            (Self::Integer(lhs), Self::IntegerOpt(rhs)) => {
-                Some((lhs, rhs).map(|(l, r)| Some(l).cmp(&r)).into_dyn())
-            }
-            (Self::IntegerOpt(lhs), Self::Integer(rhs)) => {
-                Some((lhs, rhs).map(|(l, r)| l.cmp(&Some(r))).into_dyn())
-            }
-            (Self::IntegerOpt(lhs), Self::IntegerOpt(rhs)) => {
-                Some((lhs, rhs).map(|(l, r)| l.cmp(&r)).into_dyn())
-            }
-            (Self::ByteString(_), _) => None,
-            (Self::ByteStringList(_), _) => None,
-            (Self::String(_), _) => None,
-            (Self::StringList(_), _) => None,
-            (Self::Boolean(_), _) => None,
-            (Self::Integer(_), _) => None,
-            (Self::IntegerOpt(_), _) => None,
-            (Self::ConfigValue(_), _) => None,
-            (Self::ConfigValueOpt(_), _) => None,
-            (Self::FsPath(_), _) => None,
-            (Self::FsPathOpt(_), _) => None,
-            (Self::Signature(_), _) => None,
-            (Self::Email(_), _) => None,
-            (Self::SizeHint(_), _) => None,
-            (Self::RegexCaptures(_), _) => None,
-            (Self::Timestamp(_), _) => None,
-            (Self::TimestampRange(_), _) => None,
+            (Self::Value(lhs), Self::Value(rhs)) => lhs.try_into_cmp(rhs, registry),
+            (Self::Value(_), _) => None,
             (Self::Template(_), _) => None,
-            (Self::Any(_), _) => None,
-            (Self::AnyList(_), _) => None,
+            (Self::ListTemplate(_), _) => None,
         }
     }
+}
+
+/// Creates the registry of types available to a template language.
+pub fn new_core_type_registry() -> TemplateTypeRegistry {
+    let mut registry = TemplateTypeRegistry::empty();
+    registry
+        .register::<BString>("ByteString")
+        .conditionable()
+        .formattable()
+        .serializable()
+        .equatable();
+    registry
+        .register::<Vec<BString>>("List<ByteString>")
+        .conditionable()
+        .formattable()
+        .serializable();
+    registry
+        .register::<String>("String")
+        .conditionable()
+        .formattable()
+        .serializable()
+        .equatable()
+        .equatable_with::<BString>();
+    registry
+        .register::<Vec<String>>("List<String>")
+        .conditionable()
+        .formattable()
+        .serializable();
+    registry
+        .register::<bool>("Boolean")
+        .conditionable()
+        .formattable()
+        .serializable()
+        .equatable();
+    registry
+        .register::<i64>("Integer")
+        .formattable()
+        .serializable()
+        .equatable()
+        .comparable();
+    registry
+        .register::<Option<i64>>("Option<Integer>")
+        .conditionable()
+        .formattable()
+        .serializable()
+        .equatable()
+        .comparable();
+    registry
+        .register::<ConfigValueWrapper>("ConfigValue")
+        .formattable()
+        .serializable();
+    registry
+        .register::<Option<ConfigValueWrapper>>("Option<ConfigValue>")
+        .conditionable()
+        .formattable()
+        .serializable();
+    registry
+        .register::<PathBuf>("FsPath")
+        .formattable()
+        .serializable();
+    registry
+        .register::<Option<PathBuf>>("Option<FsPath>")
+        .conditionable()
+        .formattable()
+        .serializable();
+    registry
+        .register::<Signature>("Signature")
+        .formattable()
+        .serializable();
+    registry
+        .register::<Email>("Email")
+        .conditionable()
+        .formattable()
+        .serializable()
+        .equatable()
+        .equatable_with::<String>();
+    registry.register::<SizeHint>("SizeHint").serializable();
+    registry.register::<RegexCaptures>("RegexCaptures");
+    registry
+        .register::<Timestamp>("Timestamp")
+        .formattable()
+        .serializable();
+    registry
+        .register::<TimestampRange>("TimestampRange")
+        .formattable()
+        .serializable();
+    registry
+}
+
+fn register_symbols<'a, L>(table: &mut TemplateSymbolTable<'a, L>)
+where
+    L: TemplateLanguage<'a> + ?Sized,
+{
+    register_functions(table);
+    register_byte_string_methods(table);
+    register_formattable_list_methods::<_, BString>(table);
+    register_string_methods(table);
+    register_formattable_list_methods::<_, String>(table);
+    table.register_methods::<bool>();
+    table.register_methods::<i64>();
+    register_config_value_methods(table);
+    register_fs_path_methods(table);
+    register_signature_methods(table);
+    register_email_methods(table);
+    register_size_hint_methods(table);
+    register_regex_captures_methods(table);
+    register_timestamp_methods(table);
+    register_timestamp_range_methods(table);
+    register_value_list_methods(table);
 }
 
 /// Function that translates global function call node.
@@ -557,164 +574,376 @@ impl<'a> CoreTemplatePropertyVar<'a> for CoreTemplatePropertyKind<'a> {
 // couldn't find an easy way to expand that to the core template methods, which
 // are defined for L: TemplateLanguage<'a>. That's why the build fn table is
 // bound to a named lifetime, and therefore can't be cached statically.
-pub type TemplateBuildFunctionFn<'a, L, P> =
-    fn(&L, &mut TemplateDiagnostics, &BuildContext<P>, &FunctionCallNode) -> TemplateParseResult<P>;
-
-type BuildMethodFn<'a, L, T, P> = fn(
+type BuildFunctionFn<'a, L> = dyn Fn(
     &L,
     &mut TemplateDiagnostics,
-    &BuildContext<P>,
+    &BuildContext<'a, '_>,
+    &FunctionCallNode,
+) -> TemplateParseResult<TemplatePropertyKind<'a>>;
+
+type BuildMethodFn<'a, L, T> = fn(
+    &L,
+    &mut TemplateDiagnostics,
+    &BuildContext<'a, '_>,
     T,
     &FunctionCallNode,
-) -> TemplateParseResult<P>;
+) -> TemplateParseResult<TemplatePropertyKind<'a>>;
 
-/// Function that translates method call node of self type `T`.
-pub type TemplateBuildMethodFn<'a, L, T, P> = BuildMethodFn<'a, L, BoxedTemplateProperty<'a, T>, P>;
-
-/// Function that translates method call node of `Template`.
-pub type BuildTemplateMethodFn<'a, L, P> = BuildMethodFn<'a, L, Box<dyn Template + 'a>, P>;
-
-/// Function that translates method call node of `Any*`.
-pub type BuildAnyMethodFn<'a, L, P> = BuildMethodFn<'a, L, BoxedAnyProperty<'a>, P>;
+/// Function that translates method call node of `ListTemplate`.
+type BuildListTemplateMethodFn<'a, L> = BuildMethodFn<'a, L, Box<dyn ListTemplate + 'a>>;
 
 /// Table of functions that translate global function call node.
-pub type TemplateBuildFunctionFnMap<'a, L, P = <L as TemplateLanguage<'a>>::Property> =
-    HashMap<&'static str, TemplateBuildFunctionFn<'a, L, P>>;
+type BuildFunctionFnMap<'a, L> = HashMap<&'static str, Box<BuildFunctionFn<'a, L>>>;
 
-/// Table of functions that translate method call node of self type `T`.
-pub type TemplateBuildMethodFnMap<'a, L, T, P = <L as TemplateLanguage<'a>>::Property> =
-    HashMap<&'static str, TemplateBuildMethodFn<'a, L, T, P>>;
-
-/// Table of functions that translate method call node of `Template`.
-pub type BuildTemplateMethodFnMap<'a, L, P = <L as TemplateLanguage<'a>>::Property> =
-    HashMap<&'static str, BuildTemplateMethodFn<'a, L, P>>;
-
-/// Table of functions that translate method call node of `Any*`.
-pub type BuildAnyMethodFnMap<'a, L, P = <L as TemplateLanguage<'a>>::Property> =
-    HashMap<&'static str, BuildAnyMethodFn<'a, L, P>>;
-
-/// Symbol table of functions and methods available in the core template.
-pub struct CoreTemplateBuildFnTable<'a, L: ?Sized, P = <L as TemplateLanguage<'a>>::Property> {
-    pub functions: TemplateBuildFunctionFnMap<'a, L, P>,
-    pub byte_string_methods: TemplateBuildMethodFnMap<'a, L, BString, P>,
-    pub byte_string_list_methods: TemplateBuildMethodFnMap<'a, L, Vec<BString>, P>,
-    pub string_methods: TemplateBuildMethodFnMap<'a, L, String, P>,
-    pub string_list_methods: TemplateBuildMethodFnMap<'a, L, Vec<String>, P>,
-    pub boolean_methods: TemplateBuildMethodFnMap<'a, L, bool, P>,
-    pub integer_methods: TemplateBuildMethodFnMap<'a, L, i64, P>,
-    pub config_value_methods: TemplateBuildMethodFnMap<'a, L, ConfigValue, P>,
-    pub fs_path_methods: TemplateBuildMethodFnMap<'a, L, PathBuf, P>,
-    pub email_methods: TemplateBuildMethodFnMap<'a, L, Email, P>,
-    pub signature_methods: TemplateBuildMethodFnMap<'a, L, Signature, P>,
-    pub size_hint_methods: TemplateBuildMethodFnMap<'a, L, SizeHint, P>,
-    pub regex_captures_methods: TemplateBuildMethodFnMap<'a, L, RegexCaptures, P>,
-    pub timestamp_methods: TemplateBuildMethodFnMap<'a, L, Timestamp, P>,
-    pub timestamp_range_methods: TemplateBuildMethodFnMap<'a, L, TimestampRange, P>,
-    pub template_methods: BuildTemplateMethodFnMap<'a, L, P>,
-    pub any_methods: BuildAnyMethodFnMap<'a, L, P>,
-    pub any_list_methods: BuildAnyMethodFnMap<'a, L, P>,
+/// Translates a method call node on a type-erased value type.
+trait BuildValueMethod<'a, L: ?Sized> {
+    fn build(
+        &self,
+        language: &L,
+        diagnostics: &mut TemplateDiagnostics,
+        build_ctx: &BuildContext<'a, '_>,
+        self_property: BoxedTemplateProperty<'a, TemplateValueRepr>,
+        function: &FunctionCallNode,
+    ) -> TemplateParseResult<TemplatePropertyKind<'a>>;
 }
 
-pub fn merge_fn_map<'s, F>(base: &mut HashMap<&'s str, F>, extension: HashMap<&'s str, F>) {
-    for (name, function) in extension {
-        if base.insert(name, function).is_some() {
-            panic!("Conflicting template definitions for '{name}' function");
-        }
+/// Table of functions that translate method call node of type-erased value types.
+type BuildValueMethodMap<'a, L> = HashMap<&'static str, Box<dyn BuildValueMethod<'a, L>>>;
+
+/// Translates a method call node on `T`.
+///
+/// If `F` is a zero-sized type, this wrapper is also ZST and can be boxed
+/// without heap allocation.
+struct TypedValueMethod<T, F> {
+    build_fn: F,
+    signature: PhantomData<fn(T)>,
+}
+
+impl<'a, L, T, F> BuildValueMethod<'a, L> for TypedValueMethod<T, F>
+where
+    L: TemplateLanguage<'a> + ?Sized,
+    T: TemplateValue,
+    F: Fn(
+        &L,
+        &mut TemplateDiagnostics,
+        &BuildContext<'a, '_>,
+        BoxedTemplateProperty<'a, T>,
+        &FunctionCallNode,
+    ) -> TemplateParseResult<TemplatePropertyKind<'a>>,
+{
+    fn build(
+        &self,
+        language: &L,
+        diagnostics: &mut TemplateDiagnostics,
+        build_ctx: &BuildContext<'a, '_>,
+        self_property: BoxedTemplateProperty<'a, TemplateValueRepr>,
+        function: &FunctionCallNode,
+    ) -> TemplateParseResult<TemplatePropertyKind<'a>> {
+        // Boxing here because the converted self_property type can't be named
+        let self_property =
+            cast_value_property::<T>(self_property, language.type_registry()).into_dyn();
+        (self.build_fn)(language, diagnostics, build_ctx, self_property, function)
     }
 }
 
-impl<L: ?Sized, P> CoreTemplateBuildFnTable<'_, L, P> {
+/// Translates a method call node on dynamic `List<T>`.
+type BuildValueListMethodFn<'a, L> = fn(
+    &L,
+    &mut TemplateDiagnostics,
+    &BuildContext<'a, '_>,
+    &TemplateValueTypeSpec,
+    BoxedTemplateProperty<'a, TemplateValueRepr>,
+    &FunctionCallNode,
+) -> TemplateParseResult<TemplatePropertyKind<'a>>;
+
+/// Table of functions that translate method call node of dynamic `List<T>`.
+type BuildValueListMethodFnMap<'a, L> = HashMap<&'static str, BuildValueListMethodFn<'a, L>>;
+
+/// Table of functions that translate method call node of `ListTemplate`.
+type BuildListTemplateMethodFnMap<'a, L> = HashMap<&'static str, BuildListTemplateMethodFn<'a, L>>;
+
+/// Symbol table of functions and methods.
+pub struct TemplateSymbolTable<'a, L: ?Sized> {
+    functions: BuildFunctionFnMap<'a, L>,
+    methods: HashMap<TemplateValueType, BuildValueMethodMap<'a, L>>,
+    value_list_methods: BuildValueListMethodFnMap<'a, L>,
+    list_template_methods: BuildListTemplateMethodFnMap<'a, L>,
+}
+
+fn value_type_name(
+    ty_spec: &TemplateValueTypeSpec,
+    registry: &TemplateTypeRegistry,
+) -> &'static str {
+    match ty_spec {
+        TemplateValueTypeSpec::Type(ty) => match ty {
+            TemplateValueType::Scalar(_) | TemplateValueType::Option(_) => {
+                registry.get_type_name(ty).expect("registered type")
+            }
+            TemplateValueType::List(_) => "AnyList", // TODO: "List<{item_ty_spec}>"
+        },
+        TemplateValueTypeSpec::Any(_) => "Any",
+    }
+}
+
+/// Converts a type-erased property back to the concrete type.
+fn cast_value_property<'a, T: TemplateValue>(
+    property: BoxedTemplateProperty<'a, TemplateValueRepr>,
+    registry: &TemplateTypeRegistry,
+) -> impl TemplateProperty<Output = T> + use<'a, T> {
+    let ty = T::value_type();
+    let type_name = registry.get_type_name(&ty).expect("registered type");
+    property.and_then(move |repr| reject_missing_value(T::try_from_repr(repr), type_name))
+}
+
+/// Coerces a type-erased property of type `ty` to `T` if its inner type
+/// matches.
+fn try_unwrap_value_property<'a, T: TemplateValue>(
+    ty_spec: &TemplateValueTypeSpec,
+    property: BoxedTemplateProperty<'a, TemplateValueRepr>,
+    registry: &TemplateTypeRegistry,
+) -> Result<BoxedTemplateProperty<'a, T>, BoxedTemplateProperty<'a, TemplateValueRepr>> {
+    try_unwrap_value_property_with(ty_spec, property, registry, reject_missing_value)
+}
+
+/// Coerces a type-erased property of type `ty` to `T` if its inner type
+/// matches, falling back to a default value if the value is missing.
+///
+/// For example, a `None` value of a string newtype can be converted to `""`.
+fn try_unwrap_value_property_or_default<'a, T: Default + TemplateValue>(
+    ty_spec: &TemplateValueTypeSpec,
+    property: BoxedTemplateProperty<'a, TemplateValueRepr>,
+    registry: &TemplateTypeRegistry,
+) -> Result<BoxedTemplateProperty<'a, T>, BoxedTemplateProperty<'a, TemplateValueRepr>> {
+    try_unwrap_value_property_with(ty_spec, property, registry, |r, _| {
+        Ok(ignore_missing_value(r))
+    })
+}
+
+fn try_unwrap_value_property_with<'a, T, F>(
+    ty_spec: &TemplateValueTypeSpec,
+    property: BoxedTemplateProperty<'a, TemplateValueRepr>,
+    registry: &TemplateTypeRegistry,
+    process: F,
+) -> Result<BoxedTemplateProperty<'a, T>, BoxedTemplateProperty<'a, TemplateValueRepr>>
+where
+    T: TemplateValue,
+    F: Fn(Result<T, TemplateValueExtractionError>, &str) -> Result<T, TemplatePropertyError> + 'a,
+{
+    let ty = match ty_spec {
+        TemplateValueTypeSpec::Type(ty) => ty,
+        TemplateValueTypeSpec::Any(_) => return Err(property),
+    };
+    let unwrapped_ty = match ty {
+        TemplateValueType::Scalar(_) => ty,
+        TemplateValueType::Option(id) => &TemplateValueType::Scalar(*id),
+        TemplateValueType::List(_) => return Err(property),
+    };
+    let type_name = registry
+        .get_type_name(unwrapped_ty)
+        .expect("registered type");
+    if *unwrapped_ty == T::value_type() {
+        let inner_property =
+            property.and_then(move |repr| process(T::try_from_repr(repr), type_name));
+        Ok(inner_property.into_dyn())
+    } else if let Some((inner_ty, cast)) = registry.get_newtype(unwrapped_ty)
+        && *inner_ty == T::value_type()
+    {
+        let inner_property = property
+            .and_then(move |repr| process(cast(repr).and_then(T::try_from_repr), type_name));
+        Ok(inner_property.into_dyn())
+    } else {
+        Err(property)
+    }
+}
+
+fn reject_missing_value<T>(
+    result: Result<T, TemplateValueExtractionError>,
+    type_name: &str,
+) -> Result<T, TemplatePropertyError> {
+    result.map_err(|err| match err {
+        TemplateValueExtractionError::UnexpectedType(ty) => panic!("unexpected type: {ty:?}"),
+        TemplateValueExtractionError::MissingValue => {
+            TemplatePropertyError(format!("No value set to Option<{type_name}>").into())
+        }
+    })
+}
+
+fn ignore_missing_value<T: Default>(result: Result<T, TemplateValueExtractionError>) -> T {
+    result.unwrap_or_else(|err| match err {
+        TemplateValueExtractionError::UnexpectedType(ty) => {
+            panic!("unexpected type: {ty:?}")
+        }
+        TemplateValueExtractionError::MissingValue => T::default(),
+    })
+}
+
+type ValueSerializeFn = dyn Fn(TemplateValueRepr) -> Box<dyn erased_serde::Serialize>;
+type ValueTemplateFn = dyn Fn(TemplateValueRepr) -> Box<dyn Template>;
+
+fn try_make_value_serialize_fn(
+    ty_spec: &TemplateValueTypeSpec,
+    registry: &Rc<TemplateTypeRegistry>,
+) -> Option<Box<ValueSerializeFn>> {
+    fn serialize_list(
+        repr: TemplateValueRepr,
+        serialize_item: &ValueSerializeFn,
+    ) -> Box<dyn erased_serde::Serialize> {
+        let list = TemplateValueList::try_from_repr(repr).expect("list type");
+        Box::new(list.items.into_iter().map(serialize_item).collect_vec())
+    }
+    match ty_spec {
+        TemplateValueTypeSpec::Type(ty) => match ty {
+            TemplateValueType::Scalar(_) | TemplateValueType::Option(_) => {
+                let cast = registry.get_to_serialize_fn(ty)?;
+                Some(Box::new(move |repr| cast(repr).expect("valid type")))
+            }
+            TemplateValueType::List(item_ty_spec) => {
+                let serialize_item = try_make_value_serialize_fn(item_ty_spec, registry)?;
+                Some(Box::new(move |repr| serialize_list(repr, &serialize_item)))
+            }
+        },
+        TemplateValueTypeSpec::Any(ops) if ops.serialize => {
+            let registry = registry.clone();
+            Some(Box::new(move |repr| {
+                let ty = repr.actual_value_type();
+                match &ty {
+                    TemplateValueType::Scalar(_) | TemplateValueType::Option(_) => {
+                        let cast =
+                            try_this_or_scalar_ty(&ty, |ty| registry.get_to_serialize_fn(ty))
+                                .expect("supported type");
+                        cast(repr).expect("valid type")
+                    }
+                    TemplateValueType::List(item_ty_spec) => {
+                        let serialize_item = try_make_value_serialize_fn(item_ty_spec, &registry)
+                            .expect("supported type");
+                        serialize_list(repr, &serialize_item)
+                    }
+                }
+            }))
+        }
+        TemplateValueTypeSpec::Any(_) => None,
+    }
+}
+
+fn try_make_value_template_fn(
+    ty_spec: &TemplateValueTypeSpec,
+    registry: &Rc<TemplateTypeRegistry>,
+) -> Option<Box<ValueTemplateFn>> {
+    fn format_list(repr: TemplateValueRepr, format_item: &ValueTemplateFn) -> Box<dyn Template> {
+        let list = TemplateValueList::try_from_repr(repr).expect("list type");
+        let contents = list.items.into_iter().map(format_item).collect();
+        Box::new(JoinTemplate::new(Literal(" "), contents))
+    }
+    fn maybe_labeled(template: Box<dyn Template>, labels: Vec<String>) -> Box<dyn Template> {
+        match &labels[..] {
+            &[] => template,
+            _ => Box::new(LabelTemplate::new(template, Literal(labels))),
+        }
+    }
+    match ty_spec {
+        TemplateValueTypeSpec::Type(ty) => match ty {
+            TemplateValueType::Scalar(_) | TemplateValueType::Option(_) => {
+                let cast = registry.get_to_template_fn(ty)?;
+                Some(Box::new(move |repr| {
+                    let labeled = repr.flatten_labels();
+                    maybe_labeled(cast(labeled.repr).expect("valid type"), labeled.labels)
+                }))
+            }
+            TemplateValueType::List(item_ty_spec) => {
+                let format_item = try_make_value_template_fn(item_ty_spec, registry)?;
+                Some(Box::new(move |repr| {
+                    let labeled = repr.flatten_labels();
+                    maybe_labeled(format_list(labeled.repr, &format_item), labeled.labels)
+                }))
+            }
+        },
+        TemplateValueTypeSpec::Any(ops) if ops.template => {
+            let registry = registry.clone();
+            Some(Box::new(move |repr| {
+                let labeled = repr.flatten_labels();
+                let ty = labeled.repr.actual_value_type();
+                let template = match &ty {
+                    TemplateValueType::Scalar(_) | TemplateValueType::Option(_) => {
+                        let cast = try_this_or_scalar_ty(&ty, |ty| registry.get_to_template_fn(ty))
+                            .expect("supported type");
+                        cast(labeled.repr).expect("valid type")
+                    }
+                    TemplateValueType::List(item_ty_spec) => {
+                        let format_item = try_make_value_template_fn(item_ty_spec, &registry)
+                            .expect("supported type");
+                        format_list(labeled.repr, &format_item)
+                    }
+                };
+                maybe_labeled(template, labeled.labels)
+            }))
+        }
+        TemplateValueTypeSpec::Any(_) => None,
+    }
+}
+
+/// Looks up an operation for the runtime type, falling back to the scalar type.
+///
+/// See [`TemplateValueRepr::actual_value_type()`] for why a scalar value can
+/// have an optional runtime type.
+fn try_this_or_scalar_ty<T>(
+    ty: &TemplateValueType,
+    f: impl Fn(&TemplateValueType) -> Option<T>,
+) -> Option<T> {
+    f(ty).or_else(|| match ty {
+        TemplateValueType::Scalar(_) => None,
+        TemplateValueType::Option(id) => f(&TemplateValueType::Scalar(*id)),
+        TemplateValueType::List(_) => None,
+    })
+}
+
+impl<L: ?Sized> TemplateSymbolTable<'_, L> {
     pub fn empty() -> Self {
         Self {
             functions: HashMap::new(),
-            byte_string_methods: HashMap::new(),
-            byte_string_list_methods: HashMap::new(),
-            string_methods: HashMap::new(),
-            string_list_methods: HashMap::new(),
-            boolean_methods: HashMap::new(),
-            integer_methods: HashMap::new(),
-            config_value_methods: HashMap::new(),
-            fs_path_methods: HashMap::new(),
-            signature_methods: HashMap::new(),
-            email_methods: HashMap::new(),
-            size_hint_methods: HashMap::new(),
-            regex_captures_methods: HashMap::new(),
-            timestamp_methods: HashMap::new(),
-            timestamp_range_methods: HashMap::new(),
-            template_methods: HashMap::new(),
-            any_methods: HashMap::new(),
-            any_list_methods: HashMap::new(),
+            methods: HashMap::new(),
+            value_list_methods: HashMap::new(),
+            list_template_methods: HashMap::new(),
         }
-    }
-
-    pub fn merge(&mut self, other: Self) {
-        let Self {
-            functions,
-            byte_string_methods,
-            byte_string_list_methods,
-            string_methods,
-            string_list_methods,
-            boolean_methods,
-            integer_methods,
-            config_value_methods,
-            fs_path_methods,
-            signature_methods,
-            email_methods,
-            size_hint_methods,
-            regex_captures_methods,
-            timestamp_methods,
-            timestamp_range_methods,
-            template_methods,
-            any_methods,
-            any_list_methods,
-        } = other;
-
-        merge_fn_map(&mut self.functions, functions);
-        merge_fn_map(&mut self.byte_string_methods, byte_string_methods);
-        merge_fn_map(&mut self.byte_string_list_methods, byte_string_list_methods);
-        merge_fn_map(&mut self.string_methods, string_methods);
-        merge_fn_map(&mut self.string_list_methods, string_list_methods);
-        merge_fn_map(&mut self.boolean_methods, boolean_methods);
-        merge_fn_map(&mut self.integer_methods, integer_methods);
-        merge_fn_map(&mut self.config_value_methods, config_value_methods);
-        merge_fn_map(&mut self.fs_path_methods, fs_path_methods);
-        merge_fn_map(&mut self.signature_methods, signature_methods);
-        merge_fn_map(&mut self.email_methods, email_methods);
-        merge_fn_map(&mut self.size_hint_methods, size_hint_methods);
-        merge_fn_map(&mut self.regex_captures_methods, regex_captures_methods);
-        merge_fn_map(&mut self.timestamp_methods, timestamp_methods);
-        merge_fn_map(&mut self.timestamp_range_methods, timestamp_range_methods);
-        merge_fn_map(&mut self.template_methods, template_methods);
-        merge_fn_map(&mut self.any_methods, any_methods);
-        merge_fn_map(&mut self.any_list_methods, any_list_methods);
     }
 }
 
-impl<'a, L> CoreTemplateBuildFnTable<'a, L, L::Property>
+impl<'a, L> TemplateSymbolTable<'a, L>
 where
     L: TemplateLanguage<'a> + ?Sized,
 {
     /// Creates new symbol table containing the builtin functions and methods.
     pub fn builtin() -> Self {
-        Self {
-            functions: builtin_functions(),
-            byte_string_methods: builtin_byte_string_methods(),
-            byte_string_list_methods: builtin_formattable_list_methods(),
-            string_methods: builtin_string_methods(),
-            string_list_methods: builtin_formattable_list_methods(),
-            boolean_methods: HashMap::new(),
-            integer_methods: HashMap::new(),
-            config_value_methods: builtin_config_value_methods(),
-            fs_path_methods: builtin_fs_path_methods(),
-            signature_methods: builtin_signature_methods(),
-            email_methods: builtin_email_methods(),
-            size_hint_methods: builtin_size_hint_methods(),
-            regex_captures_methods: builtin_regex_captures_methods(),
-            timestamp_methods: builtin_timestamp_methods(),
-            timestamp_range_methods: builtin_timestamp_range_methods(),
-            template_methods: HashMap::new(),
-            any_methods: HashMap::new(),
-            any_list_methods: builtin_any_list_methods(),
+        let mut table = Self {
+            functions: HashMap::new(),
+            methods: HashMap::new(),
+            value_list_methods: HashMap::new(),
+            list_template_methods: builtin_list_template_methods(),
+        };
+        register_symbols(&mut table);
+        table
+    }
+
+    /// Registers global functions.
+    pub fn register_functions(&mut self) -> TemplateFunctionTableRegistration<'a, '_, L> {
+        TemplateFunctionTableRegistration {
+            map: &mut self.functions,
+        }
+    }
+
+    /// Registers methods on `T`. Inserts a new empty method table as needed.
+    ///
+    /// Since optional values are implicitly unwrapped, the receiver type must
+    /// not be `Option`.
+    #[track_caller]
+    pub fn register_methods<T: TemplateValue>(
+        &mut self,
+    ) -> TemplateMethodTableRegistration<'a, '_, L, T> {
+        let ty = T::value_type();
+        assert_matches!(ty, TemplateValueType::Scalar(_));
+        let map = self.methods.entry(ty).or_default();
+        TemplateMethodTableRegistration {
+            map,
+            signature: PhantomData,
         }
     }
 
@@ -723,9 +952,9 @@ where
         &self,
         language: &L,
         diagnostics: &mut TemplateDiagnostics,
-        build_ctx: &BuildContext<L::Property>,
+        build_ctx: &BuildContext<'a, '_>,
         function: &FunctionCallNode,
-    ) -> TemplateParseResult<L::Property> {
+    ) -> TemplateParseResult<TemplatePropertyKind<'a>> {
         let table = &self.functions;
         let build = template_parser::lookup_function(table, function)?;
         build(language, diagnostics, build_ctx, function)
@@ -737,176 +966,218 @@ where
         &self,
         language: &L,
         diagnostics: &mut TemplateDiagnostics,
-        build_ctx: &BuildContext<L::Property>,
-        property: CoreTemplatePropertyKind<'a>,
+        build_ctx: &BuildContext<'a, '_>,
+        property: TemplatePropertyKind<'a>,
         function: &FunctionCallNode,
-    ) -> TemplateParseResult<L::Property> {
-        let type_name = property.type_name();
+    ) -> TemplateParseResult<TemplatePropertyKind<'a>> {
+        let type_name = property.type_name(language.type_registry());
+        let no_method_err = || {
+            TemplateParseError::with_span(
+                TemplateParseErrorKind::NoSuchMethod {
+                    type_name: type_name.to_owned(),
+                    name: function.name.to_owned(),
+                    candidates: vec![],
+                },
+                function.name_span,
+            )
+        };
         match property {
-            CoreTemplatePropertyKind::ByteString(property) => {
-                let table = &self.byte_string_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(language, diagnostics, build_ctx, property, function)
-            }
-            CoreTemplatePropertyKind::ByteStringList(property) => {
-                let table = &self.byte_string_list_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(language, diagnostics, build_ctx, property, function)
-            }
-            CoreTemplatePropertyKind::String(property) => {
-                let table = &self.string_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(language, diagnostics, build_ctx, property, function)
-            }
-            CoreTemplatePropertyKind::StringList(property) => {
-                let table = &self.string_list_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(language, diagnostics, build_ctx, property, function)
-            }
-            CoreTemplatePropertyKind::Boolean(property) => {
-                let table = &self.boolean_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(language, diagnostics, build_ctx, property, function)
-            }
-            CoreTemplatePropertyKind::Integer(property) => {
-                let table = &self.integer_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(language, diagnostics, build_ctx, property, function)
-            }
-            CoreTemplatePropertyKind::IntegerOpt(property) => {
-                let inner_property = property.try_unwrap(type_name).into_dyn_wrapped();
-                self.build_method(language, diagnostics, build_ctx, inner_property, function)
-            }
-            CoreTemplatePropertyKind::ConfigValue(property) => {
-                let table = &self.config_value_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(language, diagnostics, build_ctx, property, function)
-            }
-            CoreTemplatePropertyKind::ConfigValueOpt(property) => {
-                let inner_property = property.try_unwrap(type_name).into_dyn_wrapped();
-                self.build_method(language, diagnostics, build_ctx, inner_property, function)
-            }
-            CoreTemplatePropertyKind::FsPath(property) => {
-                let table = &self.fs_path_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(language, diagnostics, build_ctx, property, function)
-            }
-            CoreTemplatePropertyKind::FsPathOpt(property) => {
-                let inner_property = property.try_unwrap(type_name).into_dyn_wrapped();
-                self.build_method(language, diagnostics, build_ctx, inner_property, function)
-            }
-            CoreTemplatePropertyKind::Signature(property) => {
-                let table = &self.signature_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(language, diagnostics, build_ctx, property, function)
-            }
-            CoreTemplatePropertyKind::Email(property) => {
-                let table = &self.email_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(language, diagnostics, build_ctx, property, function)
-            }
-            CoreTemplatePropertyKind::SizeHint(property) => {
-                let table = &self.size_hint_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(language, diagnostics, build_ctx, property, function)
-            }
-            CoreTemplatePropertyKind::RegexCaptures(property) => {
-                let table = &self.regex_captures_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(language, diagnostics, build_ctx, property, function)
-            }
-            CoreTemplatePropertyKind::Timestamp(property) => {
-                let table = &self.timestamp_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(language, diagnostics, build_ctx, property, function)
-            }
-            CoreTemplatePropertyKind::TimestampRange(property) => {
-                let table = &self.timestamp_range_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(language, diagnostics, build_ctx, property, function)
-            }
-            CoreTemplatePropertyKind::Template(template) => {
-                let table = &self.template_methods;
+            TemplatePropertyKind::Value(ValueProperty {
+                ty_spec: TemplateValueTypeSpec::Type(ty),
+                property,
+            }) => self.build_value_method(language, diagnostics, build_ctx, ty, property, function),
+            TemplatePropertyKind::Value(ValueProperty {
+                ty_spec: TemplateValueTypeSpec::Any(_),
+                ..
+            }) => Err(no_method_err()),
+            TemplatePropertyKind::Template(_) => Err(no_method_err()),
+            TemplatePropertyKind::ListTemplate(template) => {
+                let table = &self.list_template_methods;
                 let build = template_parser::lookup_method(type_name, table, function)?;
                 build(language, diagnostics, build_ctx, template, function)
             }
-            CoreTemplatePropertyKind::Any(property) => {
-                let table = &self.any_methods;
+        }
+    }
+
+    fn build_value_method(
+        &self,
+        language: &L,
+        diagnostics: &mut TemplateDiagnostics,
+        build_ctx: &BuildContext<'a, '_>,
+        ty: TemplateValueType,
+        property: BoxedTemplateProperty<'a, TemplateValueRepr>,
+        function: &FunctionCallNode,
+    ) -> TemplateParseResult<TemplatePropertyKind<'a>> {
+        let registry = language.type_registry();
+        let unwrapped_ty = match ty {
+            TemplateValueType::Scalar(_) => ty,
+            TemplateValueType::Option(id) => TemplateValueType::Scalar(id),
+            TemplateValueType::List(spec) => {
+                let type_name = "AnyList"; // TODO: "List<{spec}>"
+                let table = &self.value_list_methods;
                 let build = template_parser::lookup_method(type_name, table, function)?;
-                build(language, diagnostics, build_ctx, property, function)
+                return build(language, diagnostics, build_ctx, &spec, property, function);
             }
-            CoreTemplatePropertyKind::AnyList(property) => {
-                let table = &self.any_list_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(language, diagnostics, build_ctx, property, function)
-            }
+        };
+        let type_name = registry
+            .get_type_name(&unwrapped_ty)
+            .expect("registered type");
+        if let Some(table) = self.methods.get(&unwrapped_ty) {
+            let method = template_parser::lookup_method(type_name, table, function)?;
+            method.build(language, diagnostics, build_ctx, property, function)
+        } else if let Some((inner_ty, cast)) = registry.get_newtype(&unwrapped_ty)
+            && let Some(table) = self.methods.get(inner_ty)
+        {
+            // Use the original type name for error
+            let method = template_parser::lookup_method(type_name, table, function)?;
+            let inner_property = property
+                .and_then(move |repr| reject_missing_value(cast(repr), type_name))
+                .into_dyn();
+            method.build(language, diagnostics, build_ctx, inner_property, function)
+        } else {
+            panic!("no method table registered for type: {unwrapped_ty:?}");
         }
     }
 }
 
+/// Registers global functions.
+pub struct TemplateFunctionTableRegistration<'a, 'b, L: ?Sized> {
+    map: &'b mut BuildFunctionFnMap<'a, L>,
+}
+
+impl<'a, L> TemplateFunctionTableRegistration<'a, '_, L>
+where
+    L: TemplateLanguage<'a> + ?Sized,
+{
+    /// Registers a new global function builder.
+    #[track_caller]
+    pub fn insert<F>(&mut self, name: &'static str, build_fn: F)
+    where
+        F: Fn(
+            &L,
+            &mut TemplateDiagnostics,
+            &BuildContext<'a, '_>,
+            &FunctionCallNode,
+        ) -> TemplateParseResult<TemplatePropertyKind<'a>>,
+        F: 'static,
+    {
+        let old = self.map.insert(name, Box::new(build_fn));
+        assert!(old.is_none(), "function already registered: {name}");
+    }
+}
+
+/// Registers methods on `T`.
+pub struct TemplateMethodTableRegistration<'a, 'b, L: ?Sized, T> {
+    map: &'b mut BuildValueMethodMap<'a, L>,
+    signature: PhantomData<fn(T)>,
+}
+
+impl<'a, L, T> TemplateMethodTableRegistration<'a, '_, L, T>
+where
+    L: TemplateLanguage<'a> + ?Sized,
+    T: TemplateValue,
+{
+    /// Registers a new method builder.
+    #[track_caller]
+    pub fn insert<F>(&mut self, name: &'static str, build_fn: F)
+    where
+        F: Fn(
+            &L,
+            &mut TemplateDiagnostics,
+            &BuildContext<'a, '_>,
+            BoxedTemplateProperty<'a, T>,
+            &FunctionCallNode,
+        ) -> TemplateParseResult<TemplatePropertyKind<'a>>,
+        F: 'static,
+    {
+        let wrapper = TypedValueMethod {
+            build_fn,
+            signature: PhantomData,
+        };
+        let old = self.map.insert(name, Box::new(wrapper));
+        assert!(old.is_none(), "method already registered: {name}");
+    }
+}
+
 /// Opaque struct that represents a template value.
-pub struct Expression<P> {
-    property: P,
+pub struct Expression<'a> {
+    property: TemplatePropertyKind<'a>,
     labels: Vec<String>,
 }
 
-impl<P> Expression<P> {
-    fn unlabeled(property: P) -> Self {
+impl<'a> Expression<'a> {
+    fn unlabeled(property: TemplatePropertyKind<'a>) -> Self {
         let labels = vec![];
         Self { property, labels }
     }
 
-    fn with_label(property: P, label: impl Into<String>) -> Self {
+    fn with_label(property: TemplatePropertyKind<'a>, label: impl Into<String>) -> Self {
         let labels = vec![label.into()];
         Self { property, labels }
     }
 }
 
-impl<'a, P: CoreTemplatePropertyVar<'a>> Expression<P> {
-    pub fn type_name(&self) -> &'static str {
-        self.property.type_name()
+impl<'a> Expression<'a> {
+    pub fn type_name(&self, registry: &TemplateTypeRegistry) -> &'static str {
+        self.property.type_name(registry)
     }
 
-    pub fn try_into_boolean(self) -> Option<BoxedTemplateProperty<'a, bool>> {
-        self.property.try_into_boolean().ok()
+    // TODO: rename try_into_boolean() because it isn't a pure extraction fn?
+    pub fn try_into_boolean(
+        self,
+        registry: &Rc<TemplateTypeRegistry>,
+    ) -> Option<BoxedTemplateProperty<'a, bool>> {
+        self.property.try_into_boolean(registry).ok()
     }
 
-    pub fn try_into_integer(self) -> Option<BoxedTemplateProperty<'a, i64>> {
-        self.property.try_into_integer().ok()
+    pub fn try_into_integer(
+        self,
+        registry: &TemplateTypeRegistry,
+    ) -> Option<BoxedTemplateProperty<'a, i64>> {
+        self.property.try_into_integer(registry).ok()
     }
 
-    pub fn try_into_timestamp(self) -> Option<BoxedTemplateProperty<'a, Timestamp>> {
-        self.property.try_into_timestamp().ok()
+    pub fn try_into_timestamp(
+        self,
+        registry: &TemplateTypeRegistry,
+    ) -> Option<BoxedTemplateProperty<'a, Timestamp>> {
+        self.property.try_into_timestamp(registry).ok()
     }
 
     /// Transforms into a byte string property by formatting the value if
     /// needed.
-    pub fn try_into_byte_stringify(self) -> Option<BoxedTemplateProperty<'a, BString>> {
-        let property = match self.property.try_into_byte_string() {
+    pub fn try_into_byte_stringify(
+        self,
+        registry: &Rc<TemplateTypeRegistry>,
+    ) -> Option<BoxedTemplateProperty<'a, BString>> {
+        let property = match self.property.try_into_byte_string(registry) {
             Ok(bytes_property) => return Some(bytes_property),
             Err(property) => property,
         };
-        let property = match property.try_into_string() {
+        let property = match property.try_into_string(registry) {
             Ok(string_property) => return Some(string_property.map(BString::from).into_dyn()),
             Err(property) => property,
         };
-        let template = property.try_into_template()?;
+        let template = property.try_into_template(registry)?;
         Some(PlainTextFormattedProperty::new(template).into_dyn())
     }
 
     /// Transforms into a string property by formatting the value if needed.
-    pub fn try_into_stringify(self) -> Option<BoxedTemplateProperty<'a, String>> {
+    pub fn try_into_stringify(
+        self,
+        registry: &Rc<TemplateTypeRegistry>,
+    ) -> Option<BoxedTemplateProperty<'a, String>> {
         let from_bytes =
             |s: BString| Ok(String::from_utf8(s.into()).map_err(|err| err.utf8_error())?);
-        let property = match self.property.try_into_string() {
+        let property = match self.property.try_into_string(registry) {
             Ok(string_property) => return Some(string_property),
             Err(property) => property,
         };
-        let property = match property.try_into_byte_string() {
+        let property = match property.try_into_byte_string(registry) {
             Ok(bytes_property) => return Some(bytes_property.and_then(from_bytes).into_dyn()),
             Err(property) => property,
         };
-        let template = property.try_into_template()?;
+        let template = property.try_into_template(registry)?;
         Some(
             PlainTextFormattedProperty::new(template)
                 .and_then(from_bytes)
@@ -914,12 +1185,34 @@ impl<'a, P: CoreTemplatePropertyVar<'a>> Expression<P> {
         )
     }
 
-    pub fn try_into_serialize(self) -> Option<BoxedSerializeProperty<'a>> {
-        self.property.try_into_serialize()
+    fn into_value_wrapper(self) -> MaybeLegacyExpression<'a> {
+        match self.property {
+            TemplatePropertyKind::Value(value) if self.labels.is_empty() => {
+                MaybeLegacy::Value(value)
+            }
+            TemplatePropertyKind::Value(ValueProperty { ty_spec, property }) => {
+                let labels = self.labels;
+                let property = property
+                    .map(move |repr| repr.labeled(labels.clone()))
+                    .into_dyn();
+                MaybeLegacy::Value(ValueProperty { ty_spec, property })
+            }
+            _ => MaybeLegacy::Legacy(self),
+        }
     }
 
-    pub fn try_into_template(self) -> Option<Box<dyn Template + 'a>> {
-        let template = self.property.try_into_template()?;
+    pub fn try_into_serialize(
+        self,
+        registry: &Rc<TemplateTypeRegistry>,
+    ) -> Option<BoxedSerializeProperty<'a>> {
+        self.property.try_into_serialize(registry)
+    }
+
+    pub fn try_into_template(
+        self,
+        registry: &Rc<TemplateTypeRegistry>,
+    ) -> Option<Box<dyn Template + 'a>> {
+        let template = self.property.try_into_template(registry)?;
         if self.labels.is_empty() {
             Some(template)
         } else {
@@ -927,48 +1220,94 @@ impl<'a, P: CoreTemplatePropertyVar<'a>> Expression<P> {
         }
     }
 
-    pub fn try_into_eq(self, other: Self) -> Option<BoxedTemplateProperty<'a, bool>> {
-        self.property.try_into_eq(other.property)
+    /// Transforms into a property that will evaluate to `self == other`.
+    pub fn try_into_eq(
+        self,
+        other: Self,
+        registry: &TemplateTypeRegistry,
+    ) -> Option<BoxedTemplateProperty<'a, bool>> {
+        self.property.try_into_eq(other.property, registry)
     }
 
-    pub fn try_into_cmp(self, other: Self) -> Option<BoxedTemplateProperty<'a, Ordering>> {
-        self.property.try_into_cmp(other.property)
+    pub fn try_into_cmp(
+        self,
+        other: Self,
+        registry: &TemplateTypeRegistry,
+    ) -> Option<BoxedTemplateProperty<'a, Ordering>> {
+        self.property.try_into_cmp(other.property, registry)
     }
 }
 
-impl<'a, P: CoreTemplatePropertyVar<'a>> AnyTemplateProperty<'a> for Expression<P> {
-    fn try_into_serialize(self: Box<Self>) -> Option<BoxedSerializeProperty<'a>> {
-        (*self).try_into_serialize()
-    }
+/// Represents either a value property or a legacy opaque object.
+enum MaybeLegacy<V, L> {
+    /// `TemplateProperty<'a, Output = T<'static>>`
+    Value(V),
+    /// `T<'a>`
+    Legacy(L),
+}
 
-    fn try_into_template(self: Box<Self>) -> Option<Box<dyn Template + 'a>> {
-        (*self).try_into_template()
-    }
+type MaybeLegacyExpression<'a> = MaybeLegacy<ValueProperty<'a>, Expression<'a>>;
+type MaybeLegacyExpressionVec<'a> = MaybeLegacy<Vec<ValueProperty<'a>>, Vec<Expression<'a>>>;
 
-    fn try_join(self: Box<Self>, _: Box<dyn Template + 'a>) -> Option<Box<dyn Template + 'a>> {
-        None
+impl<'a> MaybeLegacyExpression<'a> {
+    fn into_legacy(self) -> Expression<'a> {
+        match self {
+            Self::Value(value) => {
+                let property = TemplatePropertyKind::Value(value);
+                Expression::unlabeled(property)
+            }
+            Self::Legacy(expression) => expression,
+        }
     }
+}
+
+impl<'a> FromIterator<MaybeLegacyExpression<'a>> for MaybeLegacyExpressionVec<'a> {
+    fn from_iter<I: IntoIterator<Item = MaybeLegacyExpression<'a>>>(iter: I) -> Self {
+        collect_maybe_legacy(iter, MaybeLegacyExpression::into_legacy)
+    }
+}
+
+fn collect_maybe_legacy<V, L>(
+    iter: impl IntoIterator<Item = MaybeLegacy<V, L>>,
+    into_legacy: impl FnMut(MaybeLegacy<V, L>) -> L,
+) -> MaybeLegacy<Vec<V>, Vec<L>> {
+    let mut values = Vec::new();
+    let mut iter = iter.into_iter();
+    while let Some(item) = iter.next() {
+        match item {
+            MaybeLegacy::Value(v) => values.push(v),
+            MaybeLegacy::Legacy(_) => {
+                let objects =
+                    itertools::chain!(values.into_iter().map(MaybeLegacy::Value), [item], iter)
+                        .map(into_legacy)
+                        .collect();
+                return MaybeLegacy::Legacy(objects);
+            }
+        }
+    }
+    MaybeLegacy::Value(values)
 }
 
 /// Environment (locals and self) in a stack frame.
-pub struct BuildContext<'i, P> {
-    /// Map of functions to create `L::Property`.
-    local_variables: HashMap<&'i str, &'i dyn Fn() -> P>,
-    /// Function to create `L::Property` representing `self`.
+pub struct BuildContext<'a, 'i> {
+    /// Map of functions to create `Expression`.
+    local_variables: HashMap<&'i str, &'i dyn Fn() -> Expression<'a>>,
+    /// Function to create a `self` property.
     ///
     /// This could be `local_variables["self"]`, but keyword lookup shouldn't be
     /// overridden by a user-defined `self` variable.
-    self_variable: &'i dyn Fn() -> P,
+    self_variable: &'i dyn Fn() -> TemplatePropertyKind<'a>,
 }
 
 fn build_keyword<'a, L: TemplateLanguage<'a> + ?Sized>(
     language: &L,
     diagnostics: &mut TemplateDiagnostics,
-    build_ctx: &BuildContext<L::Property>,
+    build_ctx: &BuildContext<'a, '_>,
     name: &str,
     name_span: pest::Span<'_>,
-) -> TemplateParseResult<L::Property> {
+) -> TemplateParseResult<TemplatePropertyKind<'a>> {
     // Keyword is a 0-ary method on the "self" property
+    let table = language.symbol_table();
     let self_property = (build_ctx.self_variable)();
     let function = FunctionCallNode {
         name,
@@ -977,8 +1316,8 @@ fn build_keyword<'a, L: TemplateLanguage<'a> + ?Sized>(
         keyword_args: vec![],
         args_span: name_span.end_pos().span(&name_span.end_pos()),
     };
-    language
-        .build_method(diagnostics, build_ctx, self_property, &function)
+    table
+        .build_method(language, diagnostics, build_ctx, self_property, &function)
         .map_err(|err| match err.kind() {
             TemplateParseErrorKind::NoSuchMethod { candidates, .. } => {
                 let kind = TemplateParseErrorKind::NoSuchKeyword {
@@ -1006,10 +1345,10 @@ fn build_keyword<'a, L: TemplateLanguage<'a> + ?Sized>(
 fn build_unary_operation<'a, L: TemplateLanguage<'a> + ?Sized>(
     language: &L,
     diagnostics: &mut TemplateDiagnostics,
-    build_ctx: &BuildContext<L::Property>,
+    build_ctx: &BuildContext<'a, '_>,
     op: UnaryOp,
     arg_node: &ExpressionNode,
-) -> TemplateParseResult<L::Property> {
+) -> TemplateParseResult<TemplatePropertyKind<'a>> {
     match op {
         UnaryOp::LogicalNot => {
             let arg = expect_boolean_expression(language, diagnostics, build_ctx, arg_node)?;
@@ -1029,12 +1368,13 @@ fn build_unary_operation<'a, L: TemplateLanguage<'a> + ?Sized>(
 fn build_binary_operation<'a, L: TemplateLanguage<'a> + ?Sized>(
     language: &L,
     diagnostics: &mut TemplateDiagnostics,
-    build_ctx: &BuildContext<L::Property>,
+    build_ctx: &BuildContext<'a, '_>,
     op: BinaryOp,
     lhs_node: &ExpressionNode,
     rhs_node: &ExpressionNode,
     span: pest::Span<'_>,
-) -> TemplateParseResult<L::Property> {
+) -> TemplateParseResult<TemplatePropertyKind<'a>> {
+    type P<'a> = TemplatePropertyKind<'a>;
     match op {
         BinaryOp::LogicalOr => {
             let lhs = expect_boolean_expression(language, diagnostics, build_ctx, lhs_node)?;
@@ -1051,28 +1391,32 @@ fn build_binary_operation<'a, L: TemplateLanguage<'a> + ?Sized>(
         BinaryOp::Eq | BinaryOp::Ne => {
             let lhs = build_expression(language, diagnostics, build_ctx, lhs_node)?;
             let rhs = build_expression(language, diagnostics, build_ctx, rhs_node)?;
-            let lty = lhs.type_name();
-            let rty = rhs.type_name();
-            let eq = lhs.try_into_eq(rhs).ok_or_else(|| {
-                let message = format!("Cannot compare expressions of type `{lty}` and `{rty}`");
-                TemplateParseError::expression(message, span)
-            })?;
+            let lty = lhs.type_name(language.type_registry());
+            let rty = rhs.type_name(language.type_registry());
+            let eq = lhs
+                .try_into_eq(rhs, language.type_registry())
+                .ok_or_else(|| {
+                    let message = format!("Cannot compare expressions of type `{lty}` and `{rty}`");
+                    TemplateParseError::expression(message, span)
+                })?;
             let out = match op {
                 BinaryOp::Eq => eq.into_dyn(),
                 BinaryOp::Ne => eq.map(|eq| !eq).into_dyn(),
                 _ => unreachable!(),
             };
-            Ok(L::Property::wrap_property(out))
+            Ok(P::wrap_property(out))
         }
         BinaryOp::Ge | BinaryOp::Gt | BinaryOp::Le | BinaryOp::Lt => {
             let lhs = build_expression(language, diagnostics, build_ctx, lhs_node)?;
             let rhs = build_expression(language, diagnostics, build_ctx, rhs_node)?;
-            let lty = lhs.type_name();
-            let rty = rhs.type_name();
-            let cmp = lhs.try_into_cmp(rhs).ok_or_else(|| {
-                let message = format!("Cannot compare expressions of type `{lty}` and `{rty}`");
-                TemplateParseError::expression(message, span)
-            })?;
+            let lty = lhs.type_name(language.type_registry());
+            let rty = rhs.type_name(language.type_registry());
+            let cmp = lhs
+                .try_into_cmp(rhs, language.type_registry())
+                .ok_or_else(|| {
+                    let message = format!("Cannot compare expressions of type `{lty}` and `{rty}`");
+                    TemplateParseError::expression(message, span)
+                })?;
             let out = match op {
                 BinaryOp::Ge => cmp.map(|ordering| ordering.is_ge()).into_dyn(),
                 BinaryOp::Gt => cmp.map(|ordering| ordering.is_gt()).into_dyn(),
@@ -1080,7 +1424,7 @@ fn build_binary_operation<'a, L: TemplateLanguage<'a> + ?Sized>(
                 BinaryOp::Lt => cmp.map(|ordering| ordering.is_lt()).into_dyn(),
                 _ => unreachable!(),
             };
-            Ok(L::Property::wrap_property(out))
+            Ok(P::wrap_property(out))
         }
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
             let lhs = expect_integer_expression(language, diagnostics, build_ctx, lhs_node)?;
@@ -1115,12 +1459,12 @@ fn build_binary_operation<'a, L: TemplateLanguage<'a> + ?Sized>(
     }
 }
 
-fn builtin_byte_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
--> TemplateBuildMethodFnMap<'a, L, BString> {
-    // Not using maplit::hashmap!{} or custom declarative macro here because
-    // code completion inside macro is quite restricted.
-    let mut map = TemplateBuildMethodFnMap::<L, BString>::new();
-    map.insert(
+fn register_byte_string_methods<'a, L>(table: &mut TemplateSymbolTable<'a, L>)
+where
+    L: TemplateLanguage<'a> + ?Sized,
+{
+    let mut methods = table.register_methods::<BString>();
+    methods.insert(
         "len",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1128,7 +1472,7 @@ fn builtin_byte_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "contains",
         |language, diagnostics, build_ctx, self_property, function| {
             let [needle_node] = function.expect_exact_arguments()?;
@@ -1140,7 +1484,7 @@ fn builtin_byte_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "match",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             let [needle_node] = function.expect_exact_arguments()?;
@@ -1149,7 +1493,7 @@ fn builtin_byte_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "starts_with",
         |language, diagnostics, build_ctx, self_property, function| {
             let [needle_node] = function.expect_exact_arguments()?;
@@ -1160,7 +1504,7 @@ fn builtin_byte_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "ends_with",
         |language, diagnostics, build_ctx, self_property, function| {
             let [needle_node] = function.expect_exact_arguments()?;
@@ -1171,7 +1515,7 @@ fn builtin_byte_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "remove_prefix",
         |language, diagnostics, build_ctx, self_property, function| {
             let [needle_node] = function.expect_exact_arguments()?;
@@ -1186,7 +1530,7 @@ fn builtin_byte_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "remove_suffix",
         |language, diagnostics, build_ctx, self_property, function| {
             let [needle_node] = function.expect_exact_arguments()?;
@@ -1201,7 +1545,7 @@ fn builtin_byte_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "trim",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1209,7 +1553,7 @@ fn builtin_byte_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "trim_start",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1217,7 +1561,7 @@ fn builtin_byte_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "trim_end",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1225,7 +1569,7 @@ fn builtin_byte_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "substr",
         |language, diagnostics, build_ctx, self_property, function| {
             let ([start_idx_node], [end_idx_node]) = function.expect_arguments()?;
@@ -1244,7 +1588,7 @@ fn builtin_byte_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "first_line",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1253,7 +1597,7 @@ fn builtin_byte_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "lines",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1261,7 +1605,7 @@ fn builtin_byte_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "split",
         |language, diagnostics, build_ctx, self_property, function| {
             let ([separator_node], [limit_node]) = function.expect_arguments()?;
@@ -1277,7 +1621,7 @@ fn builtin_byte_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             }
         },
     );
-    map.insert(
+    methods.insert(
         "replace",
         |language, diagnostics, build_ctx, self_property, function| {
             let ([pattern_node, replacement_node], [limit_node]) = function.expect_arguments()?;
@@ -1305,7 +1649,7 @@ fn builtin_byte_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             }
         },
     );
-    map.insert(
+    methods.insert(
         "upper",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1313,7 +1657,7 @@ fn builtin_byte_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "lower",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1321,15 +1665,14 @@ fn builtin_byte_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
 }
 
-fn builtin_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
--> TemplateBuildMethodFnMap<'a, L, String> {
-    // Not using maplit::hashmap!{} or custom declarative macro here because
-    // code completion inside macro is quite restricted.
-    let mut map = TemplateBuildMethodFnMap::<L, String>::new();
-    map.insert(
+fn register_string_methods<'a, L>(table: &mut TemplateSymbolTable<'a, L>)
+where
+    L: TemplateLanguage<'a> + ?Sized,
+{
+    let mut methods = table.register_methods::<String>();
+    methods.insert(
         "len",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1337,7 +1680,7 @@ fn builtin_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "contains",
         |language, diagnostics, build_ctx, self_property, function| {
             let [needle_node] = function.expect_exact_arguments()?;
@@ -1349,7 +1692,7 @@ fn builtin_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "match",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             let [needle_node] = function.expect_exact_arguments()?;
@@ -1358,7 +1701,7 @@ fn builtin_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "starts_with",
         |language, diagnostics, build_ctx, self_property, function| {
             let [needle_node] = function.expect_exact_arguments()?;
@@ -1369,7 +1712,7 @@ fn builtin_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "ends_with",
         |language, diagnostics, build_ctx, self_property, function| {
             let [needle_node] = function.expect_exact_arguments()?;
@@ -1380,7 +1723,7 @@ fn builtin_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "remove_prefix",
         |language, diagnostics, build_ctx, self_property, function| {
             let [needle_node] = function.expect_exact_arguments()?;
@@ -1395,7 +1738,7 @@ fn builtin_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "remove_suffix",
         |language, diagnostics, build_ctx, self_property, function| {
             let [needle_node] = function.expect_exact_arguments()?;
@@ -1410,7 +1753,7 @@ fn builtin_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "trim",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1418,7 +1761,7 @@ fn builtin_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "trim_start",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1426,7 +1769,7 @@ fn builtin_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "trim_end",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1434,7 +1777,7 @@ fn builtin_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "substr",
         |language, diagnostics, build_ctx, self_property, function| {
             let ([start_idx_node], [end_idx_node]) = function.expect_arguments()?;
@@ -1454,7 +1797,7 @@ fn builtin_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "first_line",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1463,7 +1806,7 @@ fn builtin_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "lines",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1471,7 +1814,7 @@ fn builtin_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "split",
         |language, diagnostics, build_ctx, self_property, function| {
             let ([separator_node], [limit_node]) = function.expect_arguments()?;
@@ -1487,7 +1830,7 @@ fn builtin_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             }
         },
     );
-    map.insert(
+    methods.insert(
         "replace",
         |language, diagnostics, build_ctx, self_property, function| {
             let ([pattern_node, replacement_node], [limit_node]) = function.expect_arguments()?;
@@ -1511,7 +1854,7 @@ fn builtin_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             }
         },
     );
-    map.insert(
+    methods.insert(
         "upper",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1519,7 +1862,7 @@ fn builtin_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "lower",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1527,7 +1870,7 @@ fn builtin_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "escape_json",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1535,7 +1878,6 @@ fn builtin_string_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
 }
 
 trait StringLike: AsRef<[u8]> + Sized {
@@ -1643,64 +1985,57 @@ fn string_index_to_char_boundary(s: &str, i: isize) -> usize {
     }
 }
 
-fn builtin_config_value_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
--> TemplateBuildMethodFnMap<'a, L, ConfigValue> {
-    fn extract<'de, T: Deserialize<'de>>(value: ConfigValue) -> Result<T, TemplatePropertyError> {
-        T::deserialize(value.into_deserializer())
-            // map to err.message() because TomlError appends newline to it
-            .map_err(|err| TemplatePropertyError(err.message().into()))
-    }
-
-    // Not using maplit::hashmap!{} or custom declarative macro here because
-    // code completion inside macro is quite restricted.
-    let mut map = TemplateBuildMethodFnMap::<L, ConfigValue>::new();
+fn register_config_value_methods<'a, L>(table: &mut TemplateSymbolTable<'a, L>)
+where
+    L: TemplateLanguage<'a> + ?Sized,
+{
+    let mut methods = table.register_methods::<ConfigValueWrapper>();
     // These methods are called "as_<type>", not "to_<type>" to clarify that
     // they'll never convert types (e.g. integer to string.) Since templater
     // doesn't provide binding syntax, there's no need to distinguish between
     // reference and consuming access.
-    map.insert(
+    methods.insert(
         "as_boolean",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
-            let out_property = self_property.and_then(extract::<bool>);
+            let out_property = self_property.and_then(ConfigValueWrapper::extract::<bool>);
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "as_integer",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
-            let out_property = self_property.and_then(extract::<i64>);
+            let out_property = self_property.and_then(ConfigValueWrapper::extract::<i64>);
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "as_string",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
-            let out_property = self_property.and_then(extract::<String>);
+            let out_property = self_property.and_then(ConfigValueWrapper::extract::<String>);
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "as_string_list",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
-            let out_property = self_property.and_then(extract::<Vec<String>>);
+            let out_property = self_property.and_then(ConfigValueWrapper::extract::<Vec<String>>);
             Ok(out_property.into_dyn_wrapped())
         },
     );
     // TODO: add is_<type>() -> Boolean?
     // TODO: add .get(key) -> ConfigValue or Option<ConfigValue>?
-    map
 }
 
-fn builtin_fs_path_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
--> TemplateBuildMethodFnMap<'a, L, PathBuf> {
-    // Not using maplit::hashmap!{} or custom declarative macro here because
-    // code completion inside macro is quite restricted.
-    let mut map = TemplateBuildMethodFnMap::<L, PathBuf>::new();
-    map.insert(
+fn register_fs_path_methods<'a, L>(table: &mut TemplateSymbolTable<'a, L>)
+where
+    L: TemplateLanguage<'a> + ?Sized,
+{
+    let mut methods = table.register_methods::<PathBuf>();
+    methods.insert(
         "absolute",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1709,7 +2044,7 @@ fn builtin_fs_path_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "relative",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1718,15 +2053,14 @@ fn builtin_fs_path_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
 }
 
-fn builtin_signature_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
--> TemplateBuildMethodFnMap<'a, L, Signature> {
-    // Not using maplit::hashmap!{} or custom declarative macro here because
-    // code completion inside macro is quite restricted.
-    let mut map = TemplateBuildMethodFnMap::<L, Signature>::new();
-    map.insert(
+fn register_signature_methods<'a, L>(table: &mut TemplateSymbolTable<'a, L>)
+where
+    L: TemplateLanguage<'a> + ?Sized,
+{
+    let mut methods = table.register_methods::<Signature>();
+    methods.insert(
         "name",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1734,7 +2068,7 @@ fn builtin_signature_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "email",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1742,7 +2076,7 @@ fn builtin_signature_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "timestamp",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1750,15 +2084,14 @@ fn builtin_signature_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
 }
 
-fn builtin_email_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
--> TemplateBuildMethodFnMap<'a, L, Email> {
-    // Not using maplit::hashmap!{} or custom declarative macro here because
-    // code completion inside macro is quite restricted.
-    let mut map = TemplateBuildMethodFnMap::<L, Email>::new();
-    map.insert(
+fn register_email_methods<'a, L>(table: &mut TemplateSymbolTable<'a, L>)
+where
+    L: TemplateLanguage<'a> + ?Sized,
+{
+    let mut methods = table.register_methods::<Email>();
+    methods.insert(
         "local",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1769,7 +2102,7 @@ fn builtin_email_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "domain",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1780,15 +2113,14 @@ fn builtin_email_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
 }
 
-fn builtin_size_hint_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
--> TemplateBuildMethodFnMap<'a, L, SizeHint> {
-    // Not using maplit::hashmap!{} or custom declarative macro here because
-    // code completion inside macro is quite restricted.
-    let mut map = TemplateBuildMethodFnMap::<L, SizeHint>::new();
-    map.insert(
+fn register_size_hint_methods<'a, L>(table: &mut TemplateSymbolTable<'a, L>)
+where
+    L: TemplateLanguage<'a> + ?Sized,
+{
+    let mut methods = table.register_methods::<SizeHint>();
+    methods.insert(
         "lower",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1796,7 +2128,7 @@ fn builtin_size_hint_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "upper",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1805,7 +2137,7 @@ fn builtin_size_hint_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "exact",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1816,7 +2148,7 @@ fn builtin_size_hint_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "zero",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1824,15 +2156,14 @@ fn builtin_size_hint_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
 }
 
-fn builtin_regex_captures_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
--> TemplateBuildMethodFnMap<'a, L, RegexCaptures> {
-    // Not using maplit::hashmap!{} or custom declarative macro here because
-    // code completion inside macro is quite restricted.
-    let mut map = TemplateBuildMethodFnMap::<L, RegexCaptures>::new();
-    map.insert(
+fn register_regex_captures_methods<'a, L>(table: &mut TemplateSymbolTable<'a, L>)
+where
+    L: TemplateLanguage<'a> + ?Sized,
+{
+    let mut methods = table.register_methods::<RegexCaptures>();
+    methods.insert(
         "len",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1841,7 +2172,7 @@ fn builtin_regex_captures_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "get",
         |language, diagnostics, build_ctx, self_property, function| {
             let [index_node] = function.expect_exact_arguments()?;
@@ -1856,7 +2187,7 @@ fn builtin_regex_captures_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "name",
         |language, diagnostics, build_ctx, self_property, function| {
             let [name_node] = function.expect_exact_arguments()?;
@@ -1871,15 +2202,14 @@ fn builtin_regex_captures_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
 }
 
-fn builtin_timestamp_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
--> TemplateBuildMethodFnMap<'a, L, Timestamp> {
-    // Not using maplit::hashmap!{} or custom declarative macro here because
-    // code completion inside macro is quite restricted.
-    let mut map = TemplateBuildMethodFnMap::<L, Timestamp>::new();
-    map.insert(
+fn register_timestamp_methods<'a, L>(table: &mut TemplateSymbolTable<'a, L>)
+where
+    L: TemplateLanguage<'a> + ?Sized,
+{
+    let mut methods = table.register_methods::<Timestamp>();
+    methods.insert(
         "ago",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1891,23 +2221,19 @@ fn builtin_timestamp_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "format",
         |language, diagnostics, build_ctx, self_property, function| {
             let [format_node] = function.expect_exact_arguments()?;
             let format_property =
                 expect_stringify_expression(language, diagnostics, build_ctx, format_node)?;
             if let Ok(format) = format_property.extract() {
-                let format = template_parser::catch_aliases(
-                    diagnostics,
-                    format_node,
-                    |_diagnostics, node| {
-                        time_util::FormattingItems::parse(&format).ok_or_else(|| {
-                            TemplateParseError::expression("Invalid time format", node.span)
-                        })
-                    },
-                )?
-                .into_owned();
+                template_parser::catch_aliases(diagnostics, format_node, |_diagnostics, node| {
+                    time_util::validate_format(&format).map_err(|err| {
+                        TemplateParseError::expression("Invalid time format", node.span)
+                            .with_source(err)
+                    })
+                })?;
                 let out_property = self_property.and_then(move |timestamp| {
                     Ok(time_util::format_absolute_timestamp_with(
                         &timestamp, &format,
@@ -1917,11 +2243,7 @@ fn builtin_timestamp_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             } else {
                 let out_property =
                     (self_property, format_property).and_then(move |(timestamp, format)| {
-                        let format =
-                            time_util::FormattingItems::parse(&format).ok_or_else(|| {
-                                let message = format!("Invalid time format: {format}");
-                                TemplatePropertyError(message.into())
-                            })?;
+                        time_util::validate_format(&format)?;
                         Ok(time_util::format_absolute_timestamp_with(
                             &timestamp, &format,
                         )?)
@@ -1930,7 +2252,7 @@ fn builtin_timestamp_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             }
         },
     );
-    map.insert(
+    methods.insert(
         "utc",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1941,14 +2263,14 @@ fn builtin_timestamp_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "local",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
             let tz_offset = std::env::var("JJ_TZ_OFFSET_MINS")
                 .ok()
                 .and_then(|tz_string| tz_string.parse::<i32>().ok())
-                .unwrap_or_else(|| chrono::Local::now().offset().local_minus_utc() / 60);
+                .unwrap_or_else(|| jiff::ZonedDateTime::now().offset().seconds() / 60);
             let out_property = self_property.map(move |mut timestamp| {
                 timestamp.tz_offset = tz_offset;
                 timestamp
@@ -1956,28 +2278,32 @@ fn builtin_timestamp_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
-        "after",
-        |_language, diagnostics, _build_ctx, self_property, function| {
-            let [date_pattern_node] = function.expect_exact_arguments()?;
-            let now = chrono::Local::now();
-            let date_pattern = template_parser::catch_aliases(
-                diagnostics,
-                date_pattern_node,
-                |_diagnostics, node| {
-                    let date_pattern = template_parser::expect_string_literal(node)?;
-                    DatePattern::from_str_kind(date_pattern, function.name, now).map_err(|err| {
-                        TemplateParseError::expression("Invalid date pattern", node.span)
-                            .with_source(err)
-                    })
-                },
-            )?;
-            let out_property = self_property.map(move |timestamp| date_pattern.matches(&timestamp));
-            Ok(out_property.into_dyn_wrapped())
-        },
-    );
-    map.insert("before", map["after"]);
-    map.insert(
+    for name in ["after", "before"] {
+        methods.insert(
+            name,
+            |_language, diagnostics, _build_ctx, self_property, function| {
+                let [date_pattern_node] = function.expect_exact_arguments()?;
+                let now = jiff::ZonedDateTime::now();
+                let date_pattern = template_parser::catch_aliases(
+                    diagnostics,
+                    date_pattern_node,
+                    |_diagnostics, node| {
+                        let date_pattern = template_parser::expect_string_literal(node)?;
+                        DatePattern::from_str_kind(date_pattern, function.name, now).map_err(
+                            |err| {
+                                TemplateParseError::expression("Invalid date pattern", node.span)
+                                    .with_source(err)
+                            },
+                        )
+                    },
+                )?;
+                let out_property =
+                    self_property.map(move |timestamp| date_pattern.matches(&timestamp));
+                Ok(out_property.into_dyn_wrapped())
+            },
+        );
+    }
+    methods.insert(
         "since",
         |language, diagnostics, build_ctx, self_property, function| {
             let [date_node] = function.expect_exact_arguments()?;
@@ -1993,15 +2319,14 @@ fn builtin_timestamp_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
 }
 
-fn builtin_timestamp_range_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
--> TemplateBuildMethodFnMap<'a, L, TimestampRange> {
-    // Not using maplit::hashmap!{} or custom declarative macro here because
-    // code completion inside macro is quite restricted.
-    let mut map = TemplateBuildMethodFnMap::<L, TimestampRange>::new();
-    map.insert(
+fn register_timestamp_range_methods<'a, L>(table: &mut TemplateSymbolTable<'a, L>)
+where
+    L: TemplateLanguage<'a> + ?Sized,
+{
+    let mut methods = table.register_methods::<TimestampRange>();
+    methods.insert(
         "start",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2009,7 +2334,7 @@ fn builtin_timestamp_range_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "end",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2017,7 +2342,7 @@ fn builtin_timestamp_range_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "duration",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2035,42 +2360,69 @@ fn builtin_timestamp_range_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
 }
 
-fn builtin_any_list_methods<'a, L: TemplateLanguage<'a> + ?Sized>() -> BuildAnyMethodFnMap<'a, L> {
+fn builtin_list_template_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
+-> BuildListTemplateMethodFnMap<'a, L> {
     // Not using maplit::hashmap!{} or custom declarative macro here because
     // code completion inside macro is quite restricted.
-    let mut map = BuildAnyMethodFnMap::<L>::new();
+    let mut map = BuildListTemplateMethodFnMap::<L>::new();
     map.insert(
         "join",
         |language, diagnostics, build_ctx, self_template, function| {
             let [separator_node] = function.expect_exact_arguments()?;
             let separator =
                 expect_template_expression(language, diagnostics, build_ctx, separator_node)?;
-            Ok(L::Property::wrap_template(
-                self_template.try_join(separator).ok_or_else(|| {
-                    // FIXME: This error should probably be reported on the type
-                    // within the AnyListTemplateProperty.
-                    TemplateParseError::expected_type("Template", "AnyList", function.name_span)
-                })?,
+            Ok(TemplatePropertyKind::wrap_template(
+                self_template.join(separator),
             ))
         },
     );
     map
 }
 
-/// Creates new symbol table for printable list property.
-pub fn builtin_formattable_list_methods<'a, L, O>() -> TemplateBuildMethodFnMap<'a, L, Vec<O>>
+/// Registers methods for dynamically typed lists.
+fn register_value_list_methods<'a, L>(table: &mut TemplateSymbolTable<'a, L>)
 where
     L: TemplateLanguage<'a> + ?Sized,
-    L::Property: WrapTemplateProperty<'a, O>,
-    L::Property: WrapTemplateProperty<'a, Vec<O>>,
-    L::Property: WrapTemplateProperty<'a, O::Optional>,
-    O: OptionalTemplateValue + Template + Clone + 'a,
 {
-    let mut map = builtin_unformattable_list_methods::<L, O>();
-    map.insert(
+    let methods = &mut table.value_list_methods;
+    methods.insert(
+        "join",
+        |language, diagnostics, build_ctx, item_ty_spec, self_property, function| {
+            let registry = language.type_registry();
+            let [separator_node] = function.expect_exact_arguments()?;
+            let separator =
+                expect_template_expression(language, diagnostics, build_ctx, separator_node)?;
+            let format_item =
+                try_make_value_template_fn(item_ty_spec, registry).ok_or_else(|| {
+                    let actual = value_type_name(item_ty_spec, registry);
+                    TemplateParseError::expected_type("Template", actual, function.name_span)
+                })?;
+            let list_property = self_property.map(|repr| {
+                let list = TemplateValueList::try_from_repr(repr).expect("list type");
+                list.items
+            });
+            let template =
+                ListPropertyTemplate::new(list_property, separator, move |formatter, repr| {
+                    format_item(repr).format(formatter)
+                });
+            Ok(TemplatePropertyKind::wrap_template(Box::new(template)))
+        },
+    );
+}
+
+/// Registers list methods for formattable values.
+pub fn register_formattable_list_methods<'a, L, O>(table: &mut TemplateSymbolTable<'a, L>)
+where
+    L: TemplateLanguage<'a> + ?Sized,
+    O: OptionalTemplateValue + TemplateValue + Template + Clone,
+    O::Optional: TemplateValue,
+    Vec<O>: TemplateValue,
+{
+    register_unformattable_list_methods::<L, O>(table);
+    let mut methods = table.register_methods::<Vec<O>>();
+    methods.insert(
         "join",
         |language, diagnostics, build_ctx, self_property, function| {
             let [separator_node] = function.expect_exact_arguments()?;
@@ -2080,25 +2432,22 @@ where
                 ListPropertyTemplate::new(self_property, separator, |formatter, item| {
                     item.format(formatter)
                 });
-            Ok(L::Property::wrap_template(Box::new(template)))
+            Ok(TemplatePropertyKind::wrap_template(Box::new(template)))
         },
     );
-    map
 }
 
-/// Creates new symbol table for unprintable list property.
-pub fn builtin_unformattable_list_methods<'a, L, O>() -> TemplateBuildMethodFnMap<'a, L, Vec<O>>
+/// Registers list methods for unformattable values.
+pub fn register_unformattable_list_methods<'a, L, O>(table: &mut TemplateSymbolTable<'a, L>)
 where
     L: TemplateLanguage<'a> + ?Sized,
-    L::Property: WrapTemplateProperty<'a, O>,
-    L::Property: WrapTemplateProperty<'a, Vec<O>>,
-    L::Property: WrapTemplateProperty<'a, O::Optional>,
-    O: OptionalTemplateValue + Clone + 'a,
+    O: OptionalTemplateValue + TemplateValue + Clone,
+    O::Optional: TemplateValue,
+    Vec<O>: TemplateValue,
 {
-    // Not using maplit::hashmap!{} or custom declarative macro here because
-    // code completion inside macro is quite restricted.
-    let mut map = TemplateBuildMethodFnMap::<L, Vec<O>>::new();
-    map.insert(
+    let mut methods = table.register_methods::<Vec<O>>();
+    type P<'a> = TemplatePropertyKind<'a>;
+    methods.insert(
         "len",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2106,23 +2455,21 @@ where
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "filter",
         |language, diagnostics, build_ctx, self_property, function| {
             let out_property: BoxedTemplateProperty<'a, Vec<O>> =
                 build_filter_operation(language, diagnostics, build_ctx, self_property, function)?;
-            Ok(L::Property::wrap_property(out_property))
+            Ok(P::wrap_property(out_property))
         },
     );
-    map.insert(
+    methods.insert(
         "map",
         |language, diagnostics, build_ctx, self_property, function| {
-            let map_result =
-                build_map_operation(language, diagnostics, build_ctx, self_property, function)?;
-            Ok(L::Property::wrap_any_list(map_result))
+            build_map_operation(language, diagnostics, build_ctx, self_property, function)
         },
     );
-    map.insert(
+    methods.insert(
         "any",
         |language, diagnostics, build_ctx, self_property, function| {
             let out_property =
@@ -2130,7 +2477,7 @@ where
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "all",
         |language, diagnostics, build_ctx, self_property, function| {
             let out_property =
@@ -2138,23 +2485,23 @@ where
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "first",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
             let out_property = self_property.map(|items| O::from_option(items.into_iter().next()));
-            Ok(L::Property::wrap_property(out_property.into_dyn()))
+            Ok(P::wrap_property(out_property.into_dyn()))
         },
     );
-    map.insert(
+    methods.insert(
         "last",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
             let out_property = self_property.map(|mut items| O::from_option(items.pop()));
-            Ok(L::Property::wrap_property(out_property.into_dyn()))
+            Ok(P::wrap_property(out_property.into_dyn()))
         },
     );
-    map.insert(
+    methods.insert(
         "get",
         |language, diagnostics, build_ctx, self_property, function| {
             let [index_node] = function.expect_exact_arguments()?;
@@ -2162,10 +2509,10 @@ where
             let out_property = (self_property, index).map(|(mut items, index)| {
                 O::from_option((index < items.len()).then(|| items.remove(index)))
             });
-            Ok(L::Property::wrap_property(out_property.into_dyn()))
+            Ok(P::wrap_property(out_property.into_dyn()))
         },
     );
-    map.insert(
+    methods.insert(
         "reverse",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2173,46 +2520,44 @@ where
                 items.reverse();
                 items
             });
-            Ok(L::Property::wrap_property(out_property.into_dyn()))
+            Ok(P::wrap_property(out_property.into_dyn()))
         },
     );
-    map.insert(
+    methods.insert(
         "skip",
         |language, diagnostics, build_ctx, self_property, function| {
             let [count_node] = function.expect_exact_arguments()?;
             let count = expect_usize_expression(language, diagnostics, build_ctx, count_node)?;
             let out_property = (self_property, count)
                 .map(|(items, count)| items.into_iter().skip(count).collect_vec());
-            Ok(L::Property::wrap_property(out_property.into_dyn()))
+            Ok(P::wrap_property(out_property.into_dyn()))
         },
     );
-    map.insert(
+    methods.insert(
         "take",
         |language, diagnostics, build_ctx, self_property, function| {
             let [count_node] = function.expect_exact_arguments()?;
             let count = expect_usize_expression(language, diagnostics, build_ctx, count_node)?;
             let out_property = (self_property, count)
                 .map(|(items, count)| items.into_iter().take(count).collect_vec());
-            Ok(L::Property::wrap_property(out_property.into_dyn()))
+            Ok(P::wrap_property(out_property.into_dyn()))
         },
     );
-    map
 }
 
 /// Builds expression that extracts iterable property and filters its items.
 fn build_filter_operation<'a, L, O, P, B>(
     language: &L,
     diagnostics: &mut TemplateDiagnostics,
-    build_ctx: &BuildContext<L::Property>,
+    build_ctx: &BuildContext<'a, '_>,
     self_property: P,
     function: &FunctionCallNode,
 ) -> TemplateParseResult<BoxedTemplateProperty<'a, B>>
 where
     L: TemplateLanguage<'a> + ?Sized,
-    L::Property: WrapTemplateProperty<'a, O>,
+    O: TemplateValue + Clone,
     P: TemplateProperty + 'a,
     P::Output: IntoIterator<Item = O>,
-    O: Clone + 'a,
     B: FromIterator<O>,
 {
     let [lambda_node] = function.expect_exact_arguments()?;
@@ -2223,7 +2568,7 @@ where
             build_lambda_expression(
                 build_ctx,
                 lambda,
-                &[&|| item_placeholder.clone().into_dyn_wrapped()],
+                &[&|| Expression::unlabeled(item_placeholder.clone().into_dyn_wrapped())],
                 |build_ctx, body| expect_boolean_expression(language, diagnostics, build_ctx, body),
             )
         })?;
@@ -2247,16 +2592,15 @@ where
 fn build_map_operation<'a, L, O, P>(
     language: &L,
     diagnostics: &mut TemplateDiagnostics,
-    build_ctx: &BuildContext<L::Property>,
+    build_ctx: &BuildContext<'a, '_>,
     self_property: P,
     function: &FunctionCallNode,
-) -> TemplateParseResult<BoxedAnyProperty<'a>>
+) -> TemplateParseResult<TemplatePropertyKind<'a>>
 where
     L: TemplateLanguage<'a> + ?Sized,
-    L::Property: WrapTemplateProperty<'a, O>,
+    O: TemplateValue + Clone,
     P: TemplateProperty + 'a,
     P::Output: IntoIterator<Item = O>,
-    O: Clone + 'a,
 {
     let [lambda_node] = function.expect_exact_arguments()?;
     let item_placeholder = PropertyPlaceholder::new();
@@ -2266,12 +2610,42 @@ where
             build_lambda_expression(
                 build_ctx,
                 lambda,
-                &[&|| item_placeholder.clone().into_dyn_wrapped()],
-                |build_ctx, body| expect_any_expression(language, diagnostics, build_ctx, body),
+                &[&|| Expression::unlabeled(item_placeholder.clone().into_dyn_wrapped())],
+                |build_ctx, body| {
+                    expect_value_wrapper_expression(language, diagnostics, build_ctx, body)
+                },
             )
         })?;
-    let mapped_list = ListMapProperty::new(self_property, item_placeholder, mapped_item);
-    Ok(Box::new(mapped_list))
+    match mapped_item {
+        MaybeLegacy::Value(mapped_value) => {
+            let list = TemplateValueList::empty(mapped_value.ty_spec.into());
+            let ty_spec = TemplateValueTypeSpec::Type(list.value_type());
+            let mapped = mapped_value.property;
+            let property = self_property
+                .and_then(move |values| {
+                    let items = values
+                        .into_iter()
+                        .map(|v| item_placeholder.with_value(v, || mapped.extract()))
+                        .try_collect()?;
+                    Ok(list.with_items(items).into_repr())
+                })
+                .into_dyn();
+            let value = ValueProperty { ty_spec, property };
+            Ok(TemplatePropertyKind::Value(value))
+        }
+        MaybeLegacy::Legacy(mapped_item) => {
+            let mapped =
+                expect_legacy_template(mapped_item, language.type_registry(), lambda_node.span)?;
+            let mapped_list = ListPropertyTemplate::new(
+                self_property,
+                Literal(" "), // separator
+                move |formatter, item| {
+                    item_placeholder.with_value(item, || mapped.format(formatter))
+                },
+            );
+            Ok(TemplatePropertyKind::ListTemplate(Box::new(mapped_list)))
+        }
+    }
 }
 
 /// Builds expression that checks if any item in the list satisfies the
@@ -2279,16 +2653,15 @@ where
 fn build_any_operation<'a, L, O, P>(
     language: &L,
     diagnostics: &mut TemplateDiagnostics,
-    build_ctx: &BuildContext<L::Property>,
+    build_ctx: &BuildContext<'a, '_>,
     self_property: P,
     function: &FunctionCallNode,
 ) -> TemplateParseResult<BoxedTemplateProperty<'a, bool>>
 where
     L: TemplateLanguage<'a> + ?Sized,
-    L::Property: WrapTemplateProperty<'a, O>,
+    O: TemplateValue + Clone,
     P: TemplateProperty + 'a,
     P::Output: IntoIterator<Item = O>,
-    O: Clone + 'a,
 {
     let [lambda_node] = function.expect_exact_arguments()?;
     let item_placeholder = PropertyPlaceholder::new();
@@ -2298,7 +2671,7 @@ where
             build_lambda_expression(
                 build_ctx,
                 lambda,
-                &[&|| item_placeholder.clone().into_dyn_wrapped()],
+                &[&|| Expression::unlabeled(item_placeholder.clone().into_dyn_wrapped())],
                 |build_ctx, body| expect_boolean_expression(language, diagnostics, build_ctx, body),
             )
         })?;
@@ -2317,16 +2690,15 @@ where
 fn build_all_operation<'a, L, O, P>(
     language: &L,
     diagnostics: &mut TemplateDiagnostics,
-    build_ctx: &BuildContext<L::Property>,
+    build_ctx: &BuildContext<'a, '_>,
     self_property: P,
     function: &FunctionCallNode,
 ) -> TemplateParseResult<BoxedTemplateProperty<'a, bool>>
 where
     L: TemplateLanguage<'a> + ?Sized,
-    L::Property: WrapTemplateProperty<'a, O>,
+    O: TemplateValue + Clone,
     P: TemplateProperty + 'a,
     P::Output: IntoIterator<Item = O>,
-    O: Clone + 'a,
 {
     let [lambda_node] = function.expect_exact_arguments()?;
     let item_placeholder = PropertyPlaceholder::new();
@@ -2336,7 +2708,7 @@ where
             build_lambda_expression(
                 build_ctx,
                 lambda,
-                &[&|| item_placeholder.clone().into_dyn_wrapped()],
+                &[&|| Expression::unlabeled(item_placeholder.clone().into_dyn_wrapped())],
                 |build_ctx, body| expect_boolean_expression(language, diagnostics, build_ctx, body),
             )
         })?;
@@ -2352,11 +2724,11 @@ where
 
 /// Builds lambda expression to be evaluated with the provided arguments.
 /// `arg_fns` is usually an array of wrapped [`PropertyPlaceholder`]s.
-fn build_lambda_expression<'i, P, T>(
-    build_ctx: &BuildContext<'i, P>,
+fn build_lambda_expression<'a, 'i, T>(
+    build_ctx: &BuildContext<'a, 'i>,
     lambda: &LambdaNode<'i>,
-    arg_fns: &[&'i dyn Fn() -> P],
-    build_body: impl FnOnce(&BuildContext<'i, P>, &ExpressionNode<'i>) -> TemplateParseResult<T>,
+    arg_fns: &[&'i dyn Fn() -> Expression<'a>],
+    build_body: impl FnOnce(&BuildContext<'a, 'i>, &ExpressionNode<'i>) -> TemplateParseResult<T>,
 ) -> TemplateParseResult<T> {
     if lambda.params.len() != arg_fns.len() {
         return Err(TemplateParseError::expression(
@@ -2373,11 +2745,13 @@ fn build_lambda_expression<'i, P, T>(
     build_body(&inner_build_ctx, &lambda.body)
 }
 
-fn builtin_functions<'a, L: TemplateLanguage<'a> + ?Sized>() -> TemplateBuildFunctionFnMap<'a, L> {
-    // Not using maplit::hashmap!{} or custom declarative macro here because
-    // code completion inside macro is quite restricted.
-    let mut map = TemplateBuildFunctionFnMap::<L>::new();
-    map.insert("fill", |language, diagnostics, build_ctx, function| {
+fn register_functions<'a, L>(table: &mut TemplateSymbolTable<'a, L>)
+where
+    L: TemplateLanguage<'a> + ?Sized,
+{
+    type P<'a> = TemplatePropertyKind<'a>;
+    let mut functions = table.register_functions();
+    functions.insert("fill", |language, diagnostics, build_ctx, function| {
         let ([width_node, content_node], [break_words_node]) =
             function.expect_named_arguments(&["", "", "break_words"])?;
         let width = expect_usize_expression(language, diagnostics, build_ctx, width_node)?;
@@ -2396,9 +2770,9 @@ fn builtin_functions<'a, L: TemplateLanguage<'a> + ?Sized>() -> TemplateBuildFun
                 (Err(err), _) | (_, Err(err)) => formatter.handle_error(err),
             }
         });
-        Ok(L::Property::wrap_template(Box::new(template)))
+        Ok(P::wrap_template(Box::new(template)))
     });
-    map.insert("indent", |language, diagnostics, build_ctx, function| {
+    functions.insert("indent", |language, diagnostics, build_ctx, function| {
         let [prefix_node, content_node] = function.expect_exact_arguments()?;
         let prefix = expect_template_expression(language, diagnostics, build_ctx, prefix_node)?;
         let content = expect_template_expression(language, diagnostics, build_ctx, content_node)?;
@@ -2408,9 +2782,9 @@ fn builtin_functions<'a, L: TemplateLanguage<'a> + ?Sized>() -> TemplateBuildFun
                 prefix.format(&mut rewrap(formatter))
             })
         });
-        Ok(L::Property::wrap_template(Box::new(template)))
+        Ok(P::wrap_template(Box::new(template)))
     });
-    map.insert("pad_start", |language, diagnostics, build_ctx, function| {
+    functions.insert("pad_start", |language, diagnostics, build_ctx, function| {
         let ([width_node, content_node], [fill_char_node]) =
             function.expect_named_arguments(&["", "", "fill_char"])?;
         let width = expect_usize_expression(language, diagnostics, build_ctx, width_node)?;
@@ -2419,9 +2793,9 @@ fn builtin_functions<'a, L: TemplateLanguage<'a> + ?Sized>() -> TemplateBuildFun
             .map(|node| expect_template_expression(language, diagnostics, build_ctx, node))
             .transpose()?;
         let template = new_pad_template(content, fill_char, width, text_util::write_padded_start);
-        Ok(L::Property::wrap_template(template))
+        Ok(P::wrap_template(template))
     });
-    map.insert("pad_end", |language, diagnostics, build_ctx, function| {
+    functions.insert("pad_end", |language, diagnostics, build_ctx, function| {
         let ([width_node, content_node], [fill_char_node]) =
             function.expect_named_arguments(&["", "", "fill_char"])?;
         let width = expect_usize_expression(language, diagnostics, build_ctx, width_node)?;
@@ -2430,9 +2804,9 @@ fn builtin_functions<'a, L: TemplateLanguage<'a> + ?Sized>() -> TemplateBuildFun
             .map(|node| expect_template_expression(language, diagnostics, build_ctx, node))
             .transpose()?;
         let template = new_pad_template(content, fill_char, width, text_util::write_padded_end);
-        Ok(L::Property::wrap_template(template))
+        Ok(P::wrap_template(template))
     });
-    map.insert(
+    functions.insert(
         "pad_centered",
         |language, diagnostics, build_ctx, function| {
             let ([width_node, content_node], [fill_char_node]) =
@@ -2445,10 +2819,10 @@ fn builtin_functions<'a, L: TemplateLanguage<'a> + ?Sized>() -> TemplateBuildFun
                 .transpose()?;
             let template =
                 new_pad_template(content, fill_char, width, text_util::write_padded_centered);
-            Ok(L::Property::wrap_template(template))
+            Ok(P::wrap_template(template))
         },
     );
-    map.insert(
+    functions.insert(
         "truncate_start",
         |language, diagnostics, build_ctx, function| {
             let ([width_node, content_node], [ellipsis_node]) =
@@ -2461,10 +2835,10 @@ fn builtin_functions<'a, L: TemplateLanguage<'a> + ?Sized>() -> TemplateBuildFun
                 .transpose()?;
             let template =
                 new_truncate_template(content, ellipsis, width, text_util::write_truncated_start);
-            Ok(L::Property::wrap_template(template))
+            Ok(P::wrap_template(template))
         },
     );
-    map.insert(
+    functions.insert(
         "truncate_end",
         |language, diagnostics, build_ctx, function| {
             let ([width_node, content_node], [ellipsis_node]) =
@@ -2477,49 +2851,49 @@ fn builtin_functions<'a, L: TemplateLanguage<'a> + ?Sized>() -> TemplateBuildFun
                 .transpose()?;
             let template =
                 new_truncate_template(content, ellipsis, width, text_util::write_truncated_end);
-            Ok(L::Property::wrap_template(template))
+            Ok(P::wrap_template(template))
         },
     );
-    map.insert("hash", |language, diagnostics, build_ctx, function| {
+    functions.insert("hash", |language, diagnostics, build_ctx, function| {
         let [content_node] = function.expect_exact_arguments()?;
         let content = expect_stringify_expression(language, diagnostics, build_ctx, content_node)?;
         let result = content.map(|c| hex_util::encode_hex(blake2b_hash(&c).as_ref()));
         Ok(result.into_dyn_wrapped())
     });
-    map.insert("label", |language, diagnostics, build_ctx, function| {
+    functions.insert("label", |language, diagnostics, build_ctx, function| {
         let [label_node, content_node] = function.expect_exact_arguments()?;
         let label_property =
             expect_stringify_expression(language, diagnostics, build_ctx, label_node)?;
         let content = expect_template_expression(language, diagnostics, build_ctx, content_node)?;
         let labels =
             label_property.map(|s| s.split_whitespace().map(ToString::to_string).collect());
-        Ok(L::Property::wrap_template(Box::new(LabelTemplate::new(
+        Ok(P::wrap_template(Box::new(LabelTemplate::new(
             content, labels,
         ))))
     });
-    map.insert(
+    functions.insert(
         "raw_escape_sequence",
         |language, diagnostics, build_ctx, function| {
             let [content_node] = function.expect_exact_arguments()?;
             let content =
                 expect_template_expression(language, diagnostics, build_ctx, content_node)?;
-            Ok(L::Property::wrap_template(Box::new(
-                RawEscapeSequenceTemplate(content),
-            )))
+            Ok(P::wrap_template(Box::new(RawEscapeSequenceTemplate(
+                content,
+            ))))
         },
     );
-    map.insert("hyperlink", |language, diagnostics, build_ctx, function| {
+    functions.insert("hyperlink", |language, diagnostics, build_ctx, function| {
         let ([url_node, text_node], [fallback_node]) = function.expect_arguments()?;
         let url = expect_stringify_expression(language, diagnostics, build_ctx, url_node)?;
         let text = expect_template_expression(language, diagnostics, build_ctx, text_node)?;
         let fallback = fallback_node
             .map(|node| expect_template_expression(language, diagnostics, build_ctx, node))
             .transpose()?;
-        Ok(L::Property::wrap_template(Box::new(
-            HyperlinkTemplate::new(url, text, fallback),
-        )))
+        Ok(P::wrap_template(Box::new(HyperlinkTemplate::new(
+            url, text, fallback,
+        ))))
     });
-    map.insert("replace", |language, diagnostics, build_ctx, function| {
+    functions.insert("replace", |language, diagnostics, build_ctx, function| {
         let ([pattern_node, content_node, replacement_lambda_node], []) =
             function.expect_arguments()?;
         let content = expect_template_expression(language, diagnostics, build_ctx, content_node)?;
@@ -2536,7 +2910,7 @@ fn builtin_functions<'a, L: TemplateLanguage<'a> + ?Sized>() -> TemplateBuildFun
                 build_lambda_expression(
                     build_ctx,
                     lambda,
-                    &[&|| captures_placeholder.clone().into_dyn_wrapped()],
+                    &[&|| Expression::unlabeled(captures_placeholder.clone().into_dyn_wrapped())],
                     |build_ctx, body| {
                         expect_template_expression(language, diagnostics, build_ctx, body)
                     },
@@ -2550,59 +2924,169 @@ fn builtin_functions<'a, L: TemplateLanguage<'a> + ?Sized>() -> TemplateBuildFun
             captures_placeholder.clone(),
             move |formatter| replacement_template.format(formatter),
         );
-        Ok(L::Property::wrap_template(template))
+        Ok(P::wrap_template(template))
     });
-    map.insert("stringify", |language, diagnostics, build_ctx, function| {
+    functions.insert("stringify", |language, diagnostics, build_ctx, function| {
         let [content_node] = function.expect_exact_arguments()?;
         let content = expect_stringify_expression(language, diagnostics, build_ctx, content_node)?;
-        Ok(L::Property::wrap_property(content))
+        Ok(P::wrap_property(content))
     });
-    map.insert("json", |language, diagnostics, build_ctx, function| {
+    functions.insert("json", |language, diagnostics, build_ctx, function| {
         // TODO: Add pretty=true|false?
         let [value_node] = function.expect_exact_arguments()?;
         let value = expect_serialize_expression(language, diagnostics, build_ctx, value_node)?;
         let out_property = value.and_then(|v| Ok(serde_json::to_string(&v)?));
         Ok(out_property.into_dyn_wrapped())
     });
-    map.insert("if", |language, diagnostics, build_ctx, function| {
+    functions.insert("if", |language, diagnostics, build_ctx, function| {
         let ([condition_node, true_node], [false_node]) = function.expect_arguments()?;
+        let registry = language.type_registry();
         let condition =
             expect_boolean_expression(language, diagnostics, build_ctx, condition_node)?;
-        let true_any = expect_any_expression(language, diagnostics, build_ctx, true_node)?;
-        let false_any = false_node
-            .map(|node| expect_any_expression(language, diagnostics, build_ctx, node))
+        let true_exp =
+            expect_value_wrapper_expression(language, diagnostics, build_ctx, true_node)?;
+        let false_exp = false_node
+            .map(|node| expect_value_wrapper_expression(language, diagnostics, build_ctx, node))
             .transpose()?;
-        let property = ConditionalProperty::new(condition, true_any, false_any);
-        Ok(L::Property::wrap_any(Box::new(property)))
+        match (true_exp, false_exp) {
+            (MaybeLegacy::Value(then_arm), Some(MaybeLegacy::Value(else_arm))) => {
+                let ty_spec = then_arm.ty_spec.and(else_arm.ty_spec, registry);
+                let property = condition
+                    .and_then(move |condition| match condition {
+                        true => then_arm.property.extract(),
+                        false => else_arm.property.extract(),
+                    })
+                    .into_dyn();
+                let value = ValueProperty { ty_spec, property };
+                Ok(TemplatePropertyKind::Value(value))
+            }
+            (MaybeLegacy::Value(then_arm), None) => {
+                let ty_spec = TemplateValueTypeSpec::Any(AnyTemplateTypeOps {
+                    serialize: false,
+                    template: then_arm.ty_spec.to_any_ops(registry).template,
+                });
+                let property = condition
+                    .and_then(move |condition| match condition {
+                        true => then_arm.property.extract(),
+                        // TODO: Represent the missing branch as None of the then-arm type.
+                        // Until then, the empty string is only a placeholder for rendering.
+                        // It must not imply that the result has String capabilities.
+                        false => Ok(String::new().into_repr()),
+                    })
+                    .into_dyn();
+                let value = ValueProperty { ty_spec, property };
+                Ok(TemplatePropertyKind::Value(value))
+            }
+            (true_exp, false_exp) => {
+                let true_template =
+                    expect_legacy_template(true_exp.into_legacy(), registry, true_node.span)?;
+                let false_template = false_exp
+                    .map(|any| {
+                        let node = false_node.unwrap();
+                        expect_legacy_template(any.into_legacy(), registry, node.span)
+                    })
+                    .transpose()?;
+                let template = ConditionalTemplate::new(condition, true_template, false_template);
+                Ok(P::wrap_template(Box::new(template)))
+            }
+        }
     });
-    map.insert("try", |language, diagnostics, build_ctx, function| {
+    functions.insert("try", |language, diagnostics, build_ctx, function| {
         let ([node], nodes) = function.expect_some_arguments()?;
-        let properties = itertools::chain([node], nodes)
-            .map(|node| expect_any_expression(language, diagnostics, build_ctx, node))
+        let registry = language.type_registry();
+        let properties: MaybeLegacyExpressionVec = itertools::chain([node], nodes)
+            .map(|node| expect_value_wrapper_expression(language, diagnostics, build_ctx, node))
             .try_collect()?;
-        Ok(L::Property::wrap_any(Box::new(TryList::new(properties))))
+        match properties {
+            MaybeLegacy::Value(values) => {
+                let ty_spec = values
+                    .iter()
+                    .map(|v| &v.ty_spec)
+                    .cloned()
+                    .reduce(|lty, rty| lty.and(rty, registry))
+                    .expect("non-empty");
+                let contents = values.into_iter().map(|v| v.property).collect();
+                let property = TryList::new(contents).into_dyn();
+                let value = ValueProperty { ty_spec, property };
+                Ok(TemplatePropertyKind::Value(value))
+            }
+            MaybeLegacy::Legacy(properties) => {
+                let contents = itertools::zip_eq(properties, itertools::chain([node], nodes))
+                    .map(|(x, node)| expect_legacy_template(x, registry, node.span))
+                    .try_collect()?;
+                Ok(P::wrap_template(Box::new(TryList::new(contents))))
+            }
+        }
     });
-    map.insert("coalesce", |language, diagnostics, build_ctx, function| {
+    functions.insert("with", |language, diagnostics, build_ctx, function| {
+        let ([_, _], _) = function.expect_some_arguments()?;
+        let (lambda_node, value_nodes) = function.args.split_last().unwrap();
+        // Eagerly validate each argument expression once so errors/diagnostics are reported, even
+        // if the corresponding name binding is unused. Do not pass diagnostics to the arg closures
+        // so that multiple usages don't duplicate any diagnostics.
+        for value_node in value_nodes {
+            drop(build_expression(
+                language,
+                diagnostics,
+                build_ctx,
+                value_node,
+            )?);
+        }
+        // TODO: This is currently not as efficient because it does not cache
+        // any computed values. The name bindings essentially act as temporary
+        // template aliases, and the value expressions are re-evaluated on every
+        // use. (Suggestion: maybe type-erased `PropertyPlaceholder`?)
+        let arg_closures = value_nodes
+            .iter()
+            .map(|value_node| {
+                move || {
+                    build_expression(
+                        language,
+                        &mut TemplateDiagnostics::new(),
+                        build_ctx,
+                        value_node,
+                    )
+                    .unwrap()
+                }
+            })
+            .collect_vec();
+        let arg_fns = arg_closures
+            .iter()
+            .map(|f| f as &dyn Fn() -> Expression<'a>)
+            .collect_vec();
+        let body =
+            template_parser::catch_aliases(diagnostics, lambda_node, |diagnostics, node| {
+                let lambda = template_parser::expect_lambda(node)?;
+                build_lambda_expression(build_ctx, lambda, &arg_fns, |build_ctx, body| {
+                    expect_value_wrapper_expression(language, diagnostics, build_ctx, body)
+                })
+            })?;
+        match body {
+            MaybeLegacy::Value(body) => Ok(TemplatePropertyKind::Value(body)),
+            MaybeLegacy::Legacy(body) => {
+                let registry = language.type_registry();
+                let template = expect_legacy_template(body, registry, lambda_node.span)?;
+                Ok(P::wrap_template(template))
+            }
+        }
+    });
+    functions.insert("coalesce", |language, diagnostics, build_ctx, function| {
         let ([], content_nodes) = function.expect_some_arguments()?;
         let contents = content_nodes
             .iter()
             .map(|node| expect_template_expression(language, diagnostics, build_ctx, node))
             .try_collect()?;
-        Ok(L::Property::wrap_template(Box::new(CoalesceTemplate(
-            contents,
-        ))))
+        Ok(P::wrap_template(Box::new(CoalesceTemplate(contents))))
     });
-    map.insert("concat", |language, diagnostics, build_ctx, function| {
+    functions.insert("concat", |language, diagnostics, build_ctx, function| {
         let ([], content_nodes) = function.expect_some_arguments()?;
         let contents = content_nodes
             .iter()
             .map(|node| expect_template_expression(language, diagnostics, build_ctx, node))
             .try_collect()?;
-        Ok(L::Property::wrap_template(Box::new(ConcatTemplate(
-            contents,
-        ))))
+        Ok(P::wrap_template(Box::new(ConcatTemplate(contents))))
     });
-    map.insert("join", |language, diagnostics, build_ctx, function| {
+    functions.insert("join", |language, diagnostics, build_ctx, function| {
         let ([separator_node], content_nodes) = function.expect_some_arguments()?;
         let separator =
             expect_template_expression(language, diagnostics, build_ctx, separator_node)?;
@@ -2610,11 +3094,11 @@ fn builtin_functions<'a, L: TemplateLanguage<'a> + ?Sized>() -> TemplateBuildFun
             .iter()
             .map(|node| expect_template_expression(language, diagnostics, build_ctx, node))
             .try_collect()?;
-        Ok(L::Property::wrap_template(Box::new(JoinTemplate::new(
+        Ok(P::wrap_template(Box::new(JoinTemplate::new(
             separator, contents,
         ))))
     });
-    map.insert("separate", |language, diagnostics, build_ctx, function| {
+    functions.insert("separate", |language, diagnostics, build_ctx, function| {
         let ([separator_node], content_nodes) = function.expect_some_arguments()?;
         let separator =
             expect_template_expression(language, diagnostics, build_ctx, separator_node)?;
@@ -2622,11 +3106,11 @@ fn builtin_functions<'a, L: TemplateLanguage<'a> + ?Sized>() -> TemplateBuildFun
             .iter()
             .map(|node| expect_template_expression(language, diagnostics, build_ctx, node))
             .try_collect()?;
-        Ok(L::Property::wrap_template(Box::new(SeparateTemplate::new(
+        Ok(P::wrap_template(Box::new(SeparateTemplate::new(
             separator, contents,
         ))))
     });
-    map.insert("surround", |language, diagnostics, build_ctx, function| {
+    functions.insert("surround", |language, diagnostics, build_ctx, function| {
         let [prefix_node, suffix_node, content_node] = function.expect_exact_arguments()?;
         let prefix = expect_template_expression(language, diagnostics, build_ctx, prefix_node)?;
         let suffix = expect_template_expression(language, diagnostics, build_ctx, suffix_node)?;
@@ -2640,9 +3124,9 @@ fn builtin_functions<'a, L: TemplateLanguage<'a> + ?Sized>() -> TemplateBuildFun
             suffix.format(formatter)?;
             Ok(())
         });
-        Ok(L::Property::wrap_template(Box::new(template)))
+        Ok(P::wrap_template(Box::new(template)))
     });
-    map.insert("config", |language, diagnostics, build_ctx, function| {
+    functions.insert("config", |language, diagnostics, build_ctx, function| {
         let [name_node] = function.expect_exact_arguments()?;
         let name_expression =
             expect_stringify_expression(language, diagnostics, build_ctx, name_node)?;
@@ -2662,19 +3146,17 @@ fn builtin_functions<'a, L: TemplateLanguage<'a> + ?Sized>() -> TemplateBuildFun
                     TemplateParseError::expression("Failed to get config value", function.name_span)
                         .with_source(err)
                 })?;
-            // .decorated("", "") to trim leading/trailing whitespace
-            Ok(Literal(value.map(|v| v.decorated("", ""))).into_dyn_wrapped())
+            Ok(Literal(value.map(ConfigValueWrapper::new)).into_dyn_wrapped())
         } else {
             let settings = language.settings().clone();
             let out_property = name_expression.and_then(move |name| {
                 let config_path: ConfigNamePathBuf = name.parse()?;
                 let value = settings.get_value(config_path).optional()?;
-                Ok(value.map(|v| v.decorated("", "")))
+                Ok(value.map(ConfigValueWrapper::new))
             });
             Ok(out_property.into_dyn_wrapped())
         }
     });
-    map
 }
 
 fn new_pad_template<'a, W>(
@@ -2794,14 +3276,13 @@ where
 pub fn build_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
     language: &L,
     diagnostics: &mut TemplateDiagnostics,
-    build_ctx: &BuildContext<L::Property>,
+    build_ctx: &BuildContext<'a, '_>,
     node: &ExpressionNode,
-) -> TemplateParseResult<Expression<L::Property>> {
+) -> TemplateParseResult<Expression<'a>> {
     template_parser::catch_aliases(diagnostics, node, |diagnostics, node| match &node.kind {
         ExpressionKind::Identifier(name) => {
             if let Some(make) = build_ctx.local_variables.get(name) {
-                // Don't label a local variable with its name
-                Ok(Expression::unlabeled(make()))
+                Ok(make())
             } else if *name == "self" {
                 // "self" is a special variable, so don't label it
                 let make = build_ctx.self_variable;
@@ -2854,17 +3335,20 @@ pub fn build_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
                 .iter()
                 .map(|node| expect_template_expression(language, diagnostics, build_ctx, node))
                 .try_collect()?;
-            let property = L::Property::wrap_template(Box::new(ConcatTemplate(templates)));
+            let property = TemplatePropertyKind::wrap_template(Box::new(ConcatTemplate(templates)));
             Ok(Expression::unlabeled(property))
         }
         ExpressionKind::FunctionCall(function) => {
-            let property = language.build_function(diagnostics, build_ctx, function)?;
+            let table = language.symbol_table();
+            let property = table.build_function(language, diagnostics, build_ctx, function)?;
             Ok(Expression::unlabeled(property))
         }
         ExpressionKind::MethodCall(method) => {
+            let table = language.symbol_table();
             let mut expression =
                 build_expression(language, diagnostics, build_ctx, &method.object)?;
-            expression.property = language.build_method(
+            expression.property = table.build_method(
+                language,
                 diagnostics,
                 build_ctx,
                 expression.property,
@@ -2892,9 +3376,8 @@ pub fn build<'a, C, L>(
     node: &ExpressionNode,
 ) -> TemplateParseResult<TemplateRenderer<'a, C>>
 where
-    C: Clone + 'a,
+    C: Clone + TemplateValue,
     L: TemplateLanguage<'a> + ?Sized,
-    L::Property: WrapTemplateProperty<'a, C>,
 {
     let self_placeholder = PropertyPlaceholder::new();
     let build_ctx = BuildContext {
@@ -2913,9 +3396,8 @@ pub fn parse<'a, C, L>(
     aliases_map: &TemplateAliasesMap,
 ) -> TemplateParseResult<TemplateRenderer<'a, C>>
 where
-    C: Clone + 'a,
+    C: Clone + TemplateValue,
     L: TemplateLanguage<'a> + ?Sized,
-    L::Property: WrapTemplateProperty<'a, C>,
 {
     let node = template_parser::parse(template_text, aliases_map)?;
     build(language, diagnostics, &node).map_err(|err| err.extend_alias_candidates(aliases_map))
@@ -2924,7 +3406,7 @@ where
 pub fn expect_boolean_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
     language: &L,
     diagnostics: &mut TemplateDiagnostics,
-    build_ctx: &BuildContext<L::Property>,
+    build_ctx: &BuildContext<'a, '_>,
     node: &ExpressionNode,
 ) -> TemplateParseResult<BoxedTemplateProperty<'a, bool>> {
     expect_expression_of_type(
@@ -2933,14 +3415,14 @@ pub fn expect_boolean_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
         build_ctx,
         node,
         "Boolean",
-        |expression| expression.try_into_boolean(),
+        |expression| expression.try_into_boolean(language.type_registry()),
     )
 }
 
 pub fn expect_integer_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
     language: &L,
     diagnostics: &mut TemplateDiagnostics,
-    build_ctx: &BuildContext<L::Property>,
+    build_ctx: &BuildContext<'a, '_>,
     node: &ExpressionNode,
 ) -> TemplateParseResult<BoxedTemplateProperty<'a, i64>> {
     expect_expression_of_type(
@@ -2949,7 +3431,7 @@ pub fn expect_integer_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
         build_ctx,
         node,
         "Integer",
-        |expression| expression.try_into_integer(),
+        |expression| expression.try_into_integer(language.type_registry()),
     )
 }
 
@@ -2957,7 +3439,7 @@ pub fn expect_integer_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
 pub fn expect_isize_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
     language: &L,
     diagnostics: &mut TemplateDiagnostics,
-    build_ctx: &BuildContext<L::Property>,
+    build_ctx: &BuildContext<'a, '_>,
     node: &ExpressionNode,
 ) -> TemplateParseResult<BoxedTemplateProperty<'a, isize>> {
     let i64_property = expect_integer_expression(language, diagnostics, build_ctx, node)?;
@@ -2973,7 +3455,7 @@ pub fn expect_isize_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
 pub fn expect_usize_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
     language: &L,
     diagnostics: &mut TemplateDiagnostics,
-    build_ctx: &BuildContext<L::Property>,
+    build_ctx: &BuildContext<'a, '_>,
     node: &ExpressionNode,
 ) -> TemplateParseResult<BoxedTemplateProperty<'a, usize>> {
     let i64_property = expect_integer_expression(language, diagnostics, build_ctx, node)?;
@@ -2988,7 +3470,7 @@ pub fn expect_usize_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
 pub fn expect_byte_stringify_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
     language: &L,
     diagnostics: &mut TemplateDiagnostics,
-    build_ctx: &BuildContext<L::Property>,
+    build_ctx: &BuildContext<'a, '_>,
     node: &ExpressionNode,
 ) -> TemplateParseResult<BoxedTemplateProperty<'a, BString>> {
     // Since any formattable type can be converted to a string property, the
@@ -2999,14 +3481,14 @@ pub fn expect_byte_stringify_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
         build_ctx,
         node,
         "ByteStringify",
-        |expression| expression.try_into_byte_stringify(),
+        |expression| expression.try_into_byte_stringify(language.type_registry()),
     )
 }
 
 pub fn expect_stringify_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
     language: &L,
     diagnostics: &mut TemplateDiagnostics,
-    build_ctx: &BuildContext<L::Property>,
+    build_ctx: &BuildContext<'a, '_>,
     node: &ExpressionNode,
 ) -> TemplateParseResult<BoxedTemplateProperty<'a, String>> {
     // Since any formattable type can be converted to a string property, the
@@ -3017,14 +3499,14 @@ pub fn expect_stringify_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
         build_ctx,
         node,
         "Stringify",
-        |expression| expression.try_into_stringify(),
+        |expression| expression.try_into_stringify(language.type_registry()),
     )
 }
 
 pub fn expect_timestamp_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
     language: &L,
     diagnostics: &mut TemplateDiagnostics,
-    build_ctx: &BuildContext<L::Property>,
+    build_ctx: &BuildContext<'a, '_>,
     node: &ExpressionNode,
 ) -> TemplateParseResult<BoxedTemplateProperty<'a, Timestamp>> {
     expect_expression_of_type(
@@ -3033,14 +3515,14 @@ pub fn expect_timestamp_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
         build_ctx,
         node,
         "Timestamp",
-        |expression| expression.try_into_timestamp(),
+        |expression| expression.try_into_timestamp(language.type_registry()),
     )
 }
 
 pub fn expect_serialize_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
     language: &L,
     diagnostics: &mut TemplateDiagnostics,
-    build_ctx: &BuildContext<L::Property>,
+    build_ctx: &BuildContext<'a, '_>,
     node: &ExpressionNode,
 ) -> TemplateParseResult<BoxedSerializeProperty<'a>> {
     template_parser::catch_aliases(diagnostics, node, |diagnostics, node| match &node.kind {
@@ -3059,10 +3541,12 @@ pub fn expect_serialize_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
         }
         _ => {
             let expression = build_expression(language, diagnostics, build_ctx, node)?;
-            let actual_type = expression.type_name();
-            expression.try_into_serialize().ok_or_else(|| {
-                TemplateParseError::expected_type("Serialize", actual_type, node.span)
-            })
+            let actual_type = expression.type_name(language.type_registry());
+            expression
+                .try_into_serialize(language.type_registry())
+                .ok_or_else(|| {
+                    TemplateParseError::expected_type("Serialize", actual_type, node.span)
+                })
         }
     })
 }
@@ -3070,7 +3554,7 @@ pub fn expect_serialize_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
 pub fn expect_template_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
     language: &L,
     diagnostics: &mut TemplateDiagnostics,
-    build_ctx: &BuildContext<L::Property>,
+    build_ctx: &BuildContext<'a, '_>,
     node: &ExpressionNode,
 ) -> TemplateParseResult<Box<dyn Template + 'a>> {
     expect_expression_of_type(
@@ -3079,65 +3563,103 @@ pub fn expect_template_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
         build_ctx,
         node,
         "Template",
-        |expression| expression.try_into_template(),
+        |expression| expression.try_into_template(language.type_registry()),
     )
 }
 
-pub fn expect_any_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
+fn expect_value_wrapper_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
     language: &L,
     diagnostics: &mut TemplateDiagnostics,
-    build_ctx: &BuildContext<L::Property>,
+    build_ctx: &BuildContext<'a, '_>,
     node: &ExpressionNode,
-) -> TemplateParseResult<BoxedAnyProperty<'a>> {
+) -> TemplateParseResult<MaybeLegacyExpression<'a>> {
     template_parser::catch_aliases(diagnostics, node, |diagnostics, node| {
-        Ok(
-            Box::new(build_expression(language, diagnostics, build_ctx, node)?)
-                as BoxedAnyProperty<'a>,
-        )
+        let expression = build_expression(language, diagnostics, build_ctx, node)?;
+        Ok(expression.into_value_wrapper())
     })
 }
 
 fn expect_expression_of_type<'a, L: TemplateLanguage<'a> + ?Sized, T>(
     language: &L,
     diagnostics: &mut TemplateDiagnostics,
-    build_ctx: &BuildContext<L::Property>,
+    build_ctx: &BuildContext<'a, '_>,
     node: &ExpressionNode,
     expected_type: &str,
-    f: impl FnOnce(Expression<L::Property>) -> Option<T>,
+    f: impl FnOnce(Expression<'a>) -> Option<T>,
 ) -> TemplateParseResult<T> {
     template_parser::catch_aliases(diagnostics, node, |diagnostics, node| {
         let expression = build_expression(language, diagnostics, build_ctx, node)?;
-        let actual_type = expression.type_name();
+        let actual_type = expression.type_name(language.type_registry());
         f(expression)
             .ok_or_else(|| TemplateParseError::expected_type(expected_type, actual_type, node.span))
     })
 }
 
+fn expect_legacy_template<'a>(
+    expression: Expression<'a>,
+    registry: &Rc<TemplateTypeRegistry>,
+    span: pest::Span<'_>,
+) -> TemplateParseResult<Box<dyn Template + 'a>> {
+    let actual_type = expression.type_name(registry);
+    expression
+        .try_into_template(registry)
+        .ok_or_else(|| TemplateParseError::expected_type("Template", actual_type, span))
+}
+
 #[cfg(test)]
 mod tests {
-    use std::assert_matches;
     use std::path::Component;
 
     use jj_lib::backend::MillisSinceEpoch;
+    use jj_lib::config::ConfigValue;
     use jj_lib::config::StackedConfig;
 
     use super::*;
     use crate::formatter;
     use crate::formatter::ColorFormatter;
-    use crate::generic_templater;
-    use crate::generic_templater::GenericTemplateLanguage;
+
+    struct TestTemplateLanguage {
+        settings: UserSettings,
+        current_dir: PathBuf,
+        type_registry: Rc<TemplateTypeRegistry>,
+        symbol_table: TemplateSymbolTable<'static, Self>,
+    }
+
+    impl TemplateLanguage<'static> for TestTemplateLanguage {
+        fn settings(&self) -> &UserSettings {
+            &self.settings
+        }
+
+        fn current_dir(&self) -> &Path {
+            &self.current_dir
+        }
+
+        fn type_registry(&self) -> &Rc<TemplateTypeRegistry> {
+            &self.type_registry
+        }
+
+        fn symbol_table(&self) -> &TemplateSymbolTable<'static, Self> {
+            &self.symbol_table
+        }
+    }
 
     #[derive(Clone, Debug, serde::Serialize)]
     struct Context;
 
-    type TestTemplateLanguage = GenericTemplateLanguage<'static, Context>;
-    type TestTemplatePropertyKind = <TestTemplateLanguage as TemplateLanguage<'static>>::Property;
+    impl OpaqueTemplateValue for Context {}
 
-    generic_templater::impl_self_property_wrapper!(Context);
+    #[derive(Clone)]
+    enum TestKeywordValue {
+        Static(TemplateValueRepr),
+        Dynamic(TemplateValueRepr),
+        Error(&'static str),
+    }
 
     /// Helper to set up template evaluation environment.
     struct TestTemplateEnv {
-        language: TestTemplateLanguage,
+        settings: UserSettings,
+        current_dir: PathBuf,
+        keywords: HashMap<&'static str, (TemplateValueType, TestKeywordValue)>,
         aliases_map: TemplateAliasesMap,
         color_rules: Vec<(Vec<String>, formatter::Style)>,
     }
@@ -3152,9 +3674,10 @@ mod tests {
         }
 
         fn with_config_and_current_dir(config: StackedConfig, current_dir: PathBuf) -> Self {
-            let settings = testutils::user_settings_from_config(config);
             Self {
-                language: TestTemplateLanguage::new(&settings, &current_dir),
+                settings: testutils::user_settings_from_config(config),
+                current_dir,
+                keywords: HashMap::new(),
                 aliases_map: TemplateAliasesMap::new(),
                 color_rules: Vec::new(),
             }
@@ -3166,25 +3689,58 @@ mod tests {
     }
 
     impl TestTemplateEnv {
-        fn add_keyword<F>(&mut self, name: &'static str, build: F)
-        where
-            F: Fn() -> TestTemplatePropertyKind + 'static,
-        {
-            self.language.add_keyword(name, move |_| Ok(build()));
+        fn add_literal<O: TemplateValue>(&mut self, name: &'static str, value: O) {
+            let value = TestKeywordValue::Static(value.into_repr());
+            self.keywords.insert(name, (O::value_type(), value));
         }
 
-        /// Like `add_keyword`, but the value depends on the `self` context
+        /// Like `add_literal`, but the value depends on the `self` context
         /// property, making it not statically extractable.
-        fn add_dynamic_keyword<O, F>(&mut self, name: &'static str, build: F)
-        where
-            O: 'static,
-            F: Fn() -> O + Clone + 'static,
-            TestTemplatePropertyKind: WrapTemplateProperty<'static, O>,
-        {
-            self.language.add_keyword(name, move |self_property| {
-                let build = build.clone();
-                Ok(self_property.map(move |_| build()).into_dyn_wrapped())
-            });
+        fn add_dynamic_literal<O: TemplateValue>(&mut self, name: &'static str, value: O) {
+            let value = TestKeywordValue::Dynamic(value.into_repr());
+            self.keywords.insert(name, (O::value_type(), value));
+        }
+
+        fn add_error<O: TemplateValue>(&mut self, name: &'static str, message: &'static str) {
+            let value = TestKeywordValue::Error(message);
+            self.keywords.insert(name, (O::value_type(), value));
+        }
+
+        fn language(&self) -> TestTemplateLanguage {
+            let mut type_registry = new_core_type_registry();
+            type_registry.register::<Context>("Context").serializable();
+            let mut symbol_table = TemplateSymbolTable::builtin();
+            let mut methods = symbol_table.register_methods::<Context>();
+            for (name, (ty, value)) in &self.keywords {
+                let ty = ty.clone();
+                let value = value.clone();
+                methods.insert(
+                    name,
+                    move |_language, _diagnostics, _build_ctx, self_property, function| {
+                        function.expect_no_arguments()?;
+                        let ty_spec = TemplateValueTypeSpec::Type(ty.clone());
+                        let property = match value.clone() {
+                            TestKeywordValue::Static(repr) => Literal(repr).into_dyn(),
+                            TestKeywordValue::Dynamic(repr) => {
+                                self_property.map(move |_| repr.clone()).into_dyn()
+                            }
+                            TestKeywordValue::Error(message) => Literal(())
+                                .and_then(move |()| -> Result<TemplateValueRepr, _> {
+                                    Err(TemplatePropertyError(message.into()))
+                                })
+                                .into_dyn(),
+                        };
+                        let value = ValueProperty { ty_spec, property };
+                        Ok(TemplatePropertyKind::Value(value))
+                    },
+                );
+            }
+            TestTemplateLanguage {
+                settings: self.settings.clone(),
+                current_dir: self.current_dir.clone(),
+                type_registry: Rc::new(type_registry),
+                symbol_table,
+            }
         }
 
         fn add_alias(&mut self, decl: impl AsRef<str>, defn: impl Into<String>) {
@@ -3202,13 +3758,14 @@ mod tests {
 
         fn parse(&self, template: &str) -> TemplateParseResult<TemplateRenderer<'static, Context>> {
             parse(
-                &self.language,
+                &self.language(),
                 &mut TemplateDiagnostics::new(),
                 template,
                 &self.aliases_map,
             )
         }
 
+        #[track_caller]
         fn parse_err(&self, template: &str) -> String {
             let err = self
                 .parse(template)
@@ -3218,6 +3775,7 @@ mod tests {
             iter::successors(Some(&err as &dyn std::error::Error), |e| e.source()).join("\n")
         }
 
+        #[track_caller]
         fn parse_err_kind(&self, template: &str) -> TemplateParseErrorKind {
             self.parse(template)
                 .err()
@@ -3226,37 +3784,56 @@ mod tests {
                 .clone()
         }
 
+        #[track_caller]
         fn render_ok(&self, template: &str) -> BString {
+            self.render_color_impl(template, false)
+        }
+
+        #[track_caller]
+        fn render_labels(&self, template: &str) -> BString {
+            self.render_color_impl(template, true)
+        }
+
+        #[track_caller]
+        fn render_color_impl(&self, template: &str, debug: bool) -> BString {
             let template = self.parse(template).unwrap();
             let mut output = Vec::new();
             let mut formatter =
-                ColorFormatter::new(&mut output, self.color_rules.clone().into(), false);
+                ColorFormatter::new(&mut output, self.color_rules.clone().into(), debug);
             template.format(&Context, &mut formatter).unwrap();
             drop(formatter);
             output.into()
         }
 
+        #[track_caller]
         fn render_plain(&self, template: &str) -> BString {
             let template = self.parse(template).unwrap();
             template.format_plain_text(&Context).into()
         }
     }
 
-    fn literal<'a, O>(value: O) -> TestTemplatePropertyKind
+    fn new_config_value<T>(value: T) -> ConfigValueWrapper
     where
-        O: Clone + 'a,
-        TestTemplatePropertyKind: WrapTemplateProperty<'a, O>,
+        T: Into<ConfigValue>,
     {
-        Literal(value).into_dyn_wrapped()
+        ConfigValueWrapper::new(value.into())
     }
 
-    fn new_error_property<'a, O>(message: &'a str) -> TestTemplatePropertyKind
+    fn new_config_array<I, V>(values: I) -> ConfigValueWrapper
     where
-        TestTemplatePropertyKind: WrapTemplateProperty<'a, O>,
+        I: IntoIterator<Item = V>,
+        V: Into<ConfigValue>,
     {
-        Literal(())
-            .and_then(|()| Err(TemplatePropertyError(message.into())))
-            .into_dyn_wrapped()
+        ConfigValueWrapper::new(values.into_iter().collect())
+    }
+
+    fn new_config_table<I, K, V>(values: I) -> ConfigValueWrapper
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<toml_edit::Key>,
+        V: Into<ConfigValue>,
+    {
+        ConfigValueWrapper::new(values.into_iter().collect())
     }
 
     fn new_signature(name: &str, email: &str) -> Signature {
@@ -3277,9 +3854,9 @@ mod tests {
     #[test]
     fn test_parsed_tree() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("divergent", || literal(false));
-        env.add_keyword("empty", || literal(true));
-        env.add_keyword("hello", || literal("Hello".to_owned()));
+        env.add_literal("divergent", false);
+        env.add_literal("empty", true);
+        env.add_literal("hello", "Hello".to_owned());
 
         // Empty
         insta::assert_snapshot!(env.render_ok(r#"  "#), @"");
@@ -3309,8 +3886,9 @@ mod tests {
     #[test]
     fn test_parse_error() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("description", || literal("".to_owned()));
-        env.add_keyword("empty", || literal(true));
+        env.add_literal("description", "".to_owned());
+        env.add_literal("empty", true);
+        env.add_literal("none_i64", None::<i64>);
 
         insta::assert_snapshot!(env.parse_err(r#"foo bar"#), @"
          --> 1:5
@@ -3318,7 +3896,7 @@ mod tests {
         1 | foo bar
           |     ^---
           |
-          = expected <EOI>, `++`, `||`, `&&`, `==`, `!=`, `>=`, `>`, `<=`, `<`, `+`, `-`, `*`, `/`, or `%`
+          = expected <EOI>, `++`, `||`, `&&`, `==`, `!=`, `>=`, `>`, `<=`, `<`, `+`, `-`, `*`, `/`, `%`, or `.`
         ");
         insta::assert_snapshot!(env.parse_err("1 +"), @"
          --> 1:4
@@ -3470,6 +4048,14 @@ mod tests {
           |
           = Method `foo` doesn't exist for type `Integer`
         ");
+        insta::assert_snapshot!(env.parse_err(r#"none_i64.foo()"#), @"
+         --> 1:10
+          |
+        1 | none_i64.foo()
+          |          ^-^
+          |
+          = Method `foo` doesn't exist for type `Integer`
+        ");
         insta::assert_snapshot!(env.parse_err(r#"(-empty)"#), @"
          --> 1:3
           |
@@ -3571,7 +4157,7 @@ mod tests {
     #[test]
     fn test_self_keyword() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("say_hello", || literal("Hello".to_owned()));
+        env.add_literal("say_hello", "Hello".to_owned());
 
         insta::assert_snapshot!(env.render_ok(r#"self.say_hello()"#), @"Hello");
         insta::assert_snapshot!(env.parse_err(r#"self"#), @"
@@ -3580,7 +4166,7 @@ mod tests {
         1 | self
           | ^--^
           |
-          = Expected expression of type `Template`, but actual type is `Self`
+          = Expected expression of type `Template`, but actual type is `Context`
         ");
     }
 
@@ -3588,25 +4174,25 @@ mod tests {
     fn test_boolean_cast() {
         let mut env = TestTemplateEnv::new();
 
-        env.add_keyword("empty_bstr", || literal(BString::from("")));
-        env.add_keyword("nonempty_bstr", || literal(BString::from("a")));
+        env.add_literal("empty_bstr", BString::from(""));
+        env.add_literal("nonempty_bstr", BString::from("a"));
         insta::assert_snapshot!(env.render_ok("if(empty_bstr, true, false)"), @"false");
         insta::assert_snapshot!(env.render_ok("if(nonempty_bstr, true, false)"), @"true");
 
-        env.add_keyword("empty_bstr_list", || literal::<Vec<BString>>(vec![]));
-        env.add_keyword("nonempty_bstr_list", || literal(vec![BString::from("")]));
+        env.add_literal::<Vec<BString>>("empty_bstr_list", vec![]);
+        env.add_literal("nonempty_bstr_list", vec![BString::from("")]);
         insta::assert_snapshot!(env.render_ok("if(empty_bstr_list, true, false)"), @"false");
         insta::assert_snapshot!(env.render_ok("if(nonempty_bstr_list, true, false)"), @"true");
 
         insta::assert_snapshot!(env.render_ok(r#"if("", true, false)"#), @"false");
         insta::assert_snapshot!(env.render_ok(r#"if("a", true, false)"#), @"true");
 
-        env.add_keyword("sl0", || literal::<Vec<String>>(vec![]));
-        env.add_keyword("sl1", || literal(vec!["".to_owned()]));
+        env.add_literal::<Vec<String>>("sl0", vec![]);
+        env.add_literal("sl1", vec!["".to_owned()]);
         insta::assert_snapshot!(env.render_ok(r#"if(sl0, true, false)"#), @"false");
         insta::assert_snapshot!(env.render_ok(r#"if(sl1, true, false)"#), @"true");
 
-        env.add_keyword("fs_path", || literal(PathBuf::from("/repo/workspace")));
+        env.add_literal("fs_path", PathBuf::from("/repo/workspace"));
         insta::assert_snapshot!(env.parse_err(r#"if(fs_path, true, false)"#), @"
          --> 1:4
           |
@@ -3616,10 +4202,8 @@ mod tests {
           = Expected expression of type `Boolean`, but actual type is `FsPath`
         ");
 
-        env.add_keyword("none_fs_path", || literal(None::<PathBuf>));
-        env.add_keyword("some_fs_path", || {
-            literal(Some(PathBuf::from("/repo/workspace")))
-        });
+        env.add_literal("none_fs_path", None::<PathBuf>);
+        env.add_literal("some_fs_path", Some(PathBuf::from("/repo/workspace")));
         insta::assert_snapshot!(env.render_ok(r#"if(none_fs_path, true, false)"#), @"false");
         insta::assert_snapshot!(env.render_ok(r#"if(some_fs_path, true, false)"#), @"true");
 
@@ -3634,8 +4218,8 @@ mod tests {
         ");
 
         // Optional integer can be converted to boolean, and Some(0) is truthy.
-        env.add_keyword("none_i64", || literal(None::<i64>));
-        env.add_keyword("some_i64", || literal(Some(0)));
+        env.add_literal("none_i64", None::<i64>);
+        env.add_literal("some_i64", Some(0));
         insta::assert_snapshot!(env.render_ok(r#"if(none_i64, true, false)"#), @"false");
         insta::assert_snapshot!(env.render_ok(r#"if(some_i64, true, false)"#), @"true");
 
@@ -3662,15 +4246,13 @@ mod tests {
           = Expected expression of type `Boolean`, but actual type is `AnyList`
         ");
 
-        env.add_keyword("empty_email", || literal(Email("".to_owned())));
-        env.add_keyword("nonempty_email", || {
-            literal(Email("local@domain".to_owned()))
-        });
+        env.add_literal("empty_email", Email("".to_owned()));
+        env.add_literal("nonempty_email", Email("local@domain".to_owned()));
         insta::assert_snapshot!(env.render_ok(r#"if(empty_email, true, false)"#), @"false");
         insta::assert_snapshot!(env.render_ok(r#"if(nonempty_email, true, false)"#), @"true");
 
         // even boolean config values must be extracted
-        env.add_keyword("config_bool", || literal(ConfigValue::from(true)));
+        env.add_literal("config_bool", new_config_value(true));
         insta::assert_snapshot!(env.parse_err("if(config_bool, true, false)"), @"
          --> 1:4
           |
@@ -3681,17 +4263,19 @@ mod tests {
         ");
 
         // misc uncastable types
-        env.add_keyword("signature", || {
-            literal(new_signature("Test User", "test.user@example.com"))
-        });
-        env.add_keyword("size_hint", || literal((5, None)));
-        env.add_keyword("timestamp", || literal(new_timestamp(0, 0)));
-        env.add_keyword("timestamp_range", || {
-            literal(TimestampRange {
+        env.add_literal(
+            "signature",
+            new_signature("Test User", "test.user@example.com"),
+        );
+        env.add_literal("size_hint", (5, None));
+        env.add_literal("timestamp", new_timestamp(0, 0));
+        env.add_literal(
+            "timestamp_range",
+            TimestampRange {
                 start: new_timestamp(0, 0),
                 end: new_timestamp(0, 0),
-            })
-        });
+            },
+        );
         assert_matches!(
             env.parse_err_kind("if(signature, true, false)"),
             TemplateParseErrorKind::Expression(_)
@@ -3721,10 +4305,10 @@ mod tests {
     #[test]
     fn test_arithmetic_operation() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("none_i64", || literal(None::<i64>));
-        env.add_keyword("some_i64", || literal(Some(1)));
-        env.add_keyword("i64_min", || literal(i64::MIN));
-        env.add_keyword("i64_max", || literal(i64::MAX));
+        env.add_literal("none_i64", None::<i64>);
+        env.add_literal("some_i64", Some(1));
+        env.add_literal("i64_min", i64::MIN);
+        env.add_literal("i64_max", i64::MAX);
 
         insta::assert_snapshot!(env.render_ok(r#"-1"#), @"-1");
         insta::assert_snapshot!(env.render_ok(r#"--2"#), @"2");
@@ -3780,11 +4364,8 @@ mod tests {
             cwd.clone(),
         );
         let path = cwd.join("workspace");
-        env.add_keyword("fs_path", {
-            let path = path.clone();
-            move || literal(path.clone())
-        });
-        env.add_keyword("none_fs_path", || literal(None::<PathBuf>));
+        env.add_literal("fs_path", path.clone());
+        env.add_literal("none_fs_path", None::<PathBuf>);
 
         assert_eq!(
             env.render_ok("fs_path"),
@@ -3827,14 +4408,8 @@ mod tests {
         }
         path_bytes.extend(b"\x80workspace");
         let path = PathBuf::from(OsString::from_vec(path_bytes.clone()));
-        env.add_keyword("fs_path", {
-            let path = path.clone();
-            move || literal(path.clone())
-        });
-        env.add_keyword("some_fs_path", {
-            let path = path.clone();
-            move || literal(Some(path.clone()))
-        });
+        env.add_literal("fs_path", path.clone());
+        env.add_literal("some_fs_path", Some(path.clone()));
 
         // Direct rendering should preserve non-UTF-8 path bytes. This is the
         // path used by templates like `workspace_list`'s `root`.
@@ -3868,9 +4443,9 @@ mod tests {
     #[test]
     fn test_relational_operation() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("none_i64", || literal(None::<i64>));
-        env.add_keyword("some_i64_0", || literal(Some(0_i64)));
-        env.add_keyword("some_i64_1", || literal(Some(1_i64)));
+        env.add_literal("none_i64", None::<i64>);
+        env.add_literal("some_i64_0", Some(0_i64));
+        env.add_literal("some_i64_1", Some(1_i64));
 
         insta::assert_snapshot!(env.render_ok(r#"1 >= 1"#), @"true");
         insta::assert_snapshot!(env.render_ok(r#"0 >= 1"#), @"false");
@@ -3898,25 +4473,20 @@ mod tests {
         );
 
         // un-comparable types
-        env.add_keyword("str_list", || {
-            literal(vec!["foo".to_owned(), "bar".to_owned()])
-        });
-        env.add_keyword("cfg_val", || {
-            literal(ConfigValue::from_iter([("foo", "bar")]))
-        });
-        env.add_keyword("some_cfg", || literal(Some(ConfigValue::from(1))));
-        env.add_keyword("signature", || {
-            literal(new_signature("User", "user@example.com"))
-        });
-        env.add_keyword("email", || literal(Email("me@example.com".to_owned())));
-        env.add_keyword("size_hint", || literal((10, None)));
-        env.add_keyword("timestamp", || literal(new_timestamp(0, 0)));
-        env.add_keyword("timestamp_range", || {
-            literal(TimestampRange {
+        env.add_literal("str_list", vec!["foo".to_owned(), "bar".to_owned()]);
+        env.add_literal("cfg_val", new_config_table([("foo", "bar")]));
+        env.add_literal("some_cfg", Some(new_config_value(1)));
+        env.add_literal("signature", new_signature("User", "user@example.com"));
+        env.add_literal("email", Email("me@example.com".to_owned()));
+        env.add_literal("size_hint", (10, None));
+        env.add_literal("timestamp", new_timestamp(0, 0));
+        env.add_literal(
+            "timestamp_range",
+            TimestampRange {
                 start: new_timestamp(0, 0),
                 end: new_timestamp(0, 0),
-            })
-        });
+            },
+        );
         assert_matches!(
             env.parse_err_kind("'a' >= 'a'"),
             TemplateParseErrorKind::Expression(_)
@@ -3974,13 +4544,13 @@ mod tests {
     #[test]
     fn test_logical_operation() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("none_i64", || literal::<Option<i64>>(None));
-        env.add_keyword("some_i64_0", || literal(Some(0_i64)));
-        env.add_keyword("some_i64_1", || literal(Some(1_i64)));
-        env.add_keyword("bstr1", || literal(BString::from("1")));
-        env.add_keyword("bstr2", || literal(BString::from("2")));
-        env.add_keyword("email1", || literal(Email("local-1@domain".to_owned())));
-        env.add_keyword("email2", || literal(Email("local-2@domain".to_owned())));
+        env.add_literal::<Option<i64>>("none_i64", None);
+        env.add_literal("some_i64_0", Some(0_i64));
+        env.add_literal("some_i64_1", Some(1_i64));
+        env.add_literal("bstr1", BString::from("1"));
+        env.add_literal("bstr2", BString::from("2"));
+        env.add_literal("email1", Email("local-1@domain".to_owned()));
+        env.add_literal("email2", Email("local-2@domain".to_owned()));
 
         insta::assert_snapshot!(env.render_ok(r#"!false"#), @"true");
         insta::assert_snapshot!(env.render_ok(r#"false || !false"#), @"true");
@@ -4020,7 +4590,7 @@ mod tests {
         insta::assert_snapshot!(env.render_ok(r#" "" || "a".lines() "#), @"true");
 
         // Short-circuiting
-        env.add_keyword("bad_bool", || new_error_property::<bool>("Bad"));
+        env.add_error::<bool>("bad_bool", "Bad");
         insta::assert_snapshot!(env.render_ok(r#"false && bad_bool"#), @"false");
         insta::assert_snapshot!(env.render_ok(r#"true && bad_bool"#), @"<Error: Bad>");
         insta::assert_snapshot!(env.render_ok(r#"false || bad_bool"#), @"<Error: Bad>");
@@ -4037,24 +4607,19 @@ mod tests {
         );
 
         // Un-comparable types
-        env.add_keyword("str_list", || {
-            literal(vec!["foo".to_owned(), "bar".to_owned()])
-        });
-        env.add_keyword("cfg_val", || {
-            literal(ConfigValue::from_iter([("foo", "bar")]))
-        });
-        env.add_keyword("some_cfg", || literal(Some(ConfigValue::from(true))));
-        env.add_keyword("signature", || {
-            literal(new_signature("User", "user@example.com"))
-        });
-        env.add_keyword("size_hint", || literal((10, None)));
-        env.add_keyword("timestamp", || literal(new_timestamp(0, 0)));
-        env.add_keyword("timestamp_range", || {
-            literal(TimestampRange {
+        env.add_literal("str_list", vec!["foo".to_owned(), "bar".to_owned()]);
+        env.add_literal("cfg_val", new_config_table([("foo", "bar")]));
+        env.add_literal("some_cfg", Some(new_config_value(true)));
+        env.add_literal("signature", new_signature("User", "user@example.com"));
+        env.add_literal("size_hint", (10, None));
+        env.add_literal("timestamp", new_timestamp(0, 0));
+        env.add_literal(
+            "timestamp_range",
+            TimestampRange {
                 start: new_timestamp(0, 0),
                 end: new_timestamp(0, 0),
-            })
-        });
+            },
+        );
         assert_matches!(
             env.parse_err_kind("str_list == str_list"),
             TemplateParseErrorKind::Expression(_)
@@ -4100,8 +4665,8 @@ mod tests {
     #[test]
     fn test_list_method() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("empty", || literal(true));
-        env.add_keyword("sep", || literal("sep".to_owned()));
+        env.add_literal("empty", true);
+        env.add_literal("sep", "sep".to_owned());
 
         insta::assert_snapshot!(env.render_ok(r#""".lines().len()"#), @"0");
         insta::assert_snapshot!(env.render_ok(r#""a\nb\nc".lines().len()"#), @"3");
@@ -4343,16 +4908,16 @@ mod tests {
     #[test]
     fn test_byte_string_method() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("empty", || literal(BString::from("")));
-        env.add_keyword("foo", || literal(BString::from("foo")));
-        env.add_keyword("bar", || literal(BString::from("bar")));
-        env.add_keyword("foobar", || literal(BString::from("foobar")));
-        env.add_keyword("foo_ws", || literal(BString::from(" \n \r foo \t \r ")));
-        env.add_keyword("foo_bar_nl", || literal(BString::from("foo\nbar\n")));
-        env.add_keyword("foo_bar_case", || literal(BString::from("foo BAR")));
-        env.add_keyword("odd", || literal(BString::from(b"\x80")));
-        env.add_keyword("odd_ws", || literal(BString::from(b" \x80 ")));
-        env.add_keyword("odd_case", || literal(BString::from(b"A\x80z")));
+        env.add_literal("empty", BString::from(""));
+        env.add_literal("foo", BString::from("foo"));
+        env.add_literal("bar", BString::from("bar"));
+        env.add_literal("foobar", BString::from("foobar"));
+        env.add_literal("foo_ws", BString::from(" \n \r foo \t \r "));
+        env.add_literal("foo_bar_nl", BString::from("foo\nbar\n"));
+        env.add_literal("foo_bar_case", BString::from("foo BAR"));
+        env.add_literal("odd", BString::from(b"\x80"));
+        env.add_literal("odd_ws", BString::from(b" \x80 "));
+        env.add_literal("odd_case", BString::from(b"A\x80z"));
 
         insta::assert_snapshot!(env.render_ok("empty.len()"), @"0");
         insta::assert_snapshot!(env.render_ok("foo.len()"), @"3");
@@ -4446,8 +5011,8 @@ mod tests {
     #[test]
     fn test_string_method() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("description", || literal("description 1".to_owned()));
-        env.add_keyword("bad_string", || new_error_property::<String>("Bad"));
+        env.add_literal("description", "description 1".to_owned());
+        env.add_error::<String>("bad_string", "Bad");
 
         insta::assert_snapshot!(env.render_ok(r#""".len()"#), @"0");
         insta::assert_snapshot!(env.render_ok(r#""foo".len()"#), @"3");
@@ -4656,12 +5221,10 @@ mod tests {
     #[test]
     fn test_config_value_method() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("boolean", || literal(ConfigValue::from(true)));
-        env.add_keyword("integer", || literal(ConfigValue::from(42)));
-        env.add_keyword("string", || literal(ConfigValue::from("foo")));
-        env.add_keyword("string_list", || {
-            literal(ConfigValue::from_iter(["foo", "bar"]))
-        });
+        env.add_literal("boolean", new_config_value(true));
+        env.add_literal("integer", new_config_value(42));
+        env.add_literal("string", new_config_value("foo"));
+        env.add_literal("string_list", new_config_array(["foo", "bar"]));
 
         insta::assert_snapshot!(env.render_ok("boolean"), @"true");
         insta::assert_snapshot!(env.render_ok("integer"), @"42");
@@ -4691,9 +5254,10 @@ mod tests {
     fn test_signature_and_email_methods() {
         let mut env = TestTemplateEnv::new();
 
-        env.add_keyword("author", || {
-            literal(new_signature("Test User", "test.user@example.com"))
-        });
+        env.add_literal(
+            "author",
+            new_signature("Test User", "test.user@example.com"),
+        );
         insta::assert_snapshot!(env.render_ok(r#"author"#), @"Test User <test.user@example.com>");
         insta::assert_snapshot!(env.render_ok(r#"author.name()"#), @"Test User");
         insta::assert_snapshot!(env.render_ok(r#"author.email()"#), @"test.user@example.com");
@@ -4701,59 +5265,58 @@ mod tests {
         insta::assert_snapshot!(env.render_ok("author.email().domain()"), @"example.com");
         insta::assert_snapshot!(env.render_ok("author.timestamp()"), @"1970-01-01 00:00:00.000 +00:00");
 
-        env.add_keyword("author", || {
-            literal(new_signature("Another Test User", "test.user@example.com"))
-        });
+        env.add_literal(
+            "author",
+            new_signature("Another Test User", "test.user@example.com"),
+        );
         insta::assert_snapshot!(env.render_ok(r#"author"#), @"Another Test User <test.user@example.com>");
         insta::assert_snapshot!(env.render_ok(r#"author.name()"#), @"Another Test User");
         insta::assert_snapshot!(env.render_ok(r#"author.email()"#), @"test.user@example.com");
 
-        env.add_keyword("author", || {
-            literal(new_signature("Test User", "test.user@invalid@example.com"))
-        });
+        env.add_literal(
+            "author",
+            new_signature("Test User", "test.user@invalid@example.com"),
+        );
         insta::assert_snapshot!(env.render_ok(r#"author"#), @"Test User <test.user@invalid@example.com>");
         insta::assert_snapshot!(env.render_ok(r#"author.name()"#), @"Test User");
         insta::assert_snapshot!(env.render_ok(r#"author.email()"#), @"test.user@invalid@example.com");
         insta::assert_snapshot!(env.render_ok("author.email().local()"), @"test.user");
         insta::assert_snapshot!(env.render_ok("author.email().domain()"), @"invalid@example.com");
 
-        env.add_keyword("author", || {
-            literal(new_signature("Test User", "test.user"))
-        });
+        env.add_literal("author", new_signature("Test User", "test.user"));
         insta::assert_snapshot!(env.render_ok(r#"author"#), @"Test User <test.user>");
         insta::assert_snapshot!(env.render_ok(r#"author.email()"#), @"test.user");
         insta::assert_snapshot!(env.render_ok("author.email().local()"), @"test.user");
         insta::assert_snapshot!(env.render_ok("author.email().domain()"), @"");
 
-        env.add_keyword("author", || {
-            literal(new_signature("Test User", "test.user+tag@example.com"))
-        });
+        env.add_literal(
+            "author",
+            new_signature("Test User", "test.user+tag@example.com"),
+        );
         insta::assert_snapshot!(env.render_ok(r#"author"#), @"Test User <test.user+tag@example.com>");
         insta::assert_snapshot!(env.render_ok(r#"author.email()"#), @"test.user+tag@example.com");
         insta::assert_snapshot!(env.render_ok("author.email().local()"), @"test.user+tag");
         insta::assert_snapshot!(env.render_ok("author.email().domain()"), @"example.com");
 
-        env.add_keyword("author", || literal(new_signature("Test User", "x@y")));
+        env.add_literal("author", new_signature("Test User", "x@y"));
         insta::assert_snapshot!(env.render_ok(r#"author"#), @"Test User <x@y>");
         insta::assert_snapshot!(env.render_ok(r#"author.email()"#), @"x@y");
         insta::assert_snapshot!(env.render_ok("author.email().local()"), @"x");
         insta::assert_snapshot!(env.render_ok("author.email().domain()"), @"y");
 
-        env.add_keyword("author", || {
-            literal(new_signature("", "test.user@example.com"))
-        });
+        env.add_literal("author", new_signature("", "test.user@example.com"));
         insta::assert_snapshot!(env.render_ok(r#"author"#), @"<test.user@example.com>");
         insta::assert_snapshot!(env.render_ok(r#"author.name()"#), @"");
         insta::assert_snapshot!(env.render_ok(r#"author.email()"#), @"test.user@example.com");
 
-        env.add_keyword("author", || literal(new_signature("Test User", "")));
+        env.add_literal("author", new_signature("Test User", ""));
         insta::assert_snapshot!(env.render_ok(r#"author"#), @"Test User");
         insta::assert_snapshot!(env.render_ok(r#"author.name()"#), @"Test User");
         insta::assert_snapshot!(env.render_ok(r#"author.email()"#), @"");
         insta::assert_snapshot!(env.render_ok("author.email().local()"), @"");
         insta::assert_snapshot!(env.render_ok("author.email().domain()"), @"");
 
-        env.add_keyword("author", || literal(new_signature("", "")));
+        env.add_literal("author", new_signature("", ""));
         insta::assert_snapshot!(env.render_ok(r#"author"#), @"");
         insta::assert_snapshot!(env.render_ok(r#"author.name()"#), @"");
         insta::assert_snapshot!(env.render_ok(r#"author.email()"#), @"");
@@ -4763,19 +5326,19 @@ mod tests {
     fn test_size_hint_method() {
         let mut env = TestTemplateEnv::new();
 
-        env.add_keyword("unbounded", || literal((5, None)));
+        env.add_literal("unbounded", (5, None));
         insta::assert_snapshot!(env.render_ok(r#"unbounded.lower()"#), @"5");
         insta::assert_snapshot!(env.render_ok(r#"unbounded.upper()"#), @"");
         insta::assert_snapshot!(env.render_ok(r#"unbounded.exact()"#), @"");
         insta::assert_snapshot!(env.render_ok(r#"unbounded.zero()"#), @"false");
 
-        env.add_keyword("bounded", || literal((0, Some(10))));
+        env.add_literal("bounded", (0, Some(10)));
         insta::assert_snapshot!(env.render_ok(r#"bounded.lower()"#), @"0");
         insta::assert_snapshot!(env.render_ok(r#"bounded.upper()"#), @"10");
         insta::assert_snapshot!(env.render_ok(r#"bounded.exact()"#), @"");
         insta::assert_snapshot!(env.render_ok(r#"bounded.zero()"#), @"false");
 
-        env.add_keyword("zero", || literal((0, Some(0))));
+        env.add_literal("zero", (0, Some(0)));
         insta::assert_snapshot!(env.render_ok(r#"zero.lower()"#), @"0");
         insta::assert_snapshot!(env.render_ok(r#"zero.upper()"#), @"0");
         insta::assert_snapshot!(env.render_ok(r#"zero.exact()"#), @"0");
@@ -4785,10 +5348,10 @@ mod tests {
     #[test]
     fn test_timestamp_method() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("now", || literal(Timestamp::now()));
-        env.add_keyword("t0", || literal(new_timestamp(0, 0)));
-        env.add_keyword("t0_plus1", || literal(new_timestamp(0, 60)));
-        env.add_keyword("tmax", || literal(new_timestamp(i64::MAX, 0)));
+        env.add_literal("now", Timestamp::now());
+        env.add_literal("t0", new_timestamp(0, 0));
+        env.add_literal("t0_plus1", new_timestamp(0, 60));
+        env.add_literal("tmax", new_timestamp(i64::MAX, 0));
 
         // Unformattable timestamp
         insta::assert_snapshot!(env.render_ok("tmax"),
@@ -4806,15 +5369,16 @@ mod tests {
           |           ^--^
           |
           = Invalid time format
+        strftime formatting failed: expected to find specifier directive after flag `_`, but found end of format string
         "#);
 
         // Dynamic format string
-        env.add_dynamic_keyword("good_dyn_format", || "%Y%m".to_owned());
-        env.add_dynamic_keyword("bad_dyn_format", || "%_".to_owned());
+        env.add_dynamic_literal("good_dyn_format", "%Y%m".to_owned());
+        env.add_dynamic_literal("bad_dyn_format", "%_".to_owned());
         insta::assert_snapshot!(env.render_ok("t0.format(good_dyn_format)"), @"197001");
         insta::assert_snapshot!(
             env.render_ok("t0.format(bad_dyn_format)"),
-            @"<Error: Invalid time format: %_>");
+            @"<Error: strftime formatting failed: expected to find specifier directive after flag `_`, but found end of format string>");
 
         // Literal alias expansion
         env.add_alias("time_format", r#""%Y-%m-%d""#);
@@ -4833,6 +5397,7 @@ mod tests {
           | ^--^
           |
           = Invalid time format
+        strftime formatting failed: expected to find specifier directive after flag `_`, but found end of format string
         "#);
 
         insta::assert_snapshot!(env.render_ok("t0_plus1.utc()"), @"1970-01-01 00:00:00.000 +00:00");
@@ -4853,7 +5418,7 @@ mod tests {
           |           ^-------^
           |
           = Invalid date pattern
-        expected unsupported identifier as position 0..7
+        expected a weekday, month name, or relative time unit at position 0..7
         ");
         insta::assert_snapshot!(env.parse_err("t0.before('invalid')"), @"
          --> 1:11
@@ -4862,7 +5427,7 @@ mod tests {
           |           ^-------^
           |
           = Invalid date pattern
-        expected unsupported identifier as position 0..7
+        expected a weekday, month name, or relative time unit at position 0..7
         ");
 
         // Can only compare timestamps against string literals
@@ -4898,25 +5463,27 @@ mod tests {
     #[test]
     fn test_timestamp_range_method() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("instant", || {
-            literal(TimestampRange {
+        env.add_literal(
+            "instant",
+            TimestampRange {
                 start: new_timestamp(0, 0),
                 end: new_timestamp(0, 0),
-            })
-        });
-        env.add_keyword("one_msec", || {
-            literal(TimestampRange {
+            },
+        );
+        env.add_literal(
+            "one_msec",
+            TimestampRange {
                 start: new_timestamp(0, 0),
                 end: new_timestamp(1, -60),
-            })
-        });
+            },
+        );
 
         insta::assert_snapshot!(
             env.render_ok("instant.start().format('%Y%m%d %H:%M:%S %Z')"),
-            @"19700101 00:00:00 +00:00");
+            @"19700101 00:00:00 UTC");
         insta::assert_snapshot!(
             env.render_ok("one_msec.end().format('%Y%m%d %H:%M:%S %Z')"),
-            @"19691231 23:00:00 -01:00");
+            @"19691231 23:00:00 -01");
 
         insta::assert_snapshot!(
             env.render_ok("instant.duration()"), @"less than a microsecond");
@@ -5137,7 +5704,7 @@ mod tests {
     #[test]
     fn test_pad_function() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("bad_string", || new_error_property::<String>("Bad"));
+        env.add_error::<String>("bad_string", "Bad");
         env.add_color("red", crossterm::style::Color::Red);
         env.add_color("cyan", crossterm::style::Color::DarkCyan);
 
@@ -5226,29 +5793,29 @@ mod tests {
     #[test]
     fn test_label_function() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("empty", || literal(true));
+        env.add_literal("empty", true);
         env.add_color("error", crossterm::style::Color::DarkRed);
         env.add_color("warning", crossterm::style::Color::DarkYellow);
 
         // Literal
         insta::assert_snapshot!(
-            env.render_ok(r#"label("error", "text")"#),
-            @"[38;5;1mtext[39m");
+            env.render_labels(r#"label("error", "text")"#),
+            @"[38;5;1m<<error::text>>[39m");
 
         // Evaluated property
         insta::assert_snapshot!(
-            env.render_ok(r#"label("error".first_line(), "text")"#),
-            @"[38;5;1mtext[39m");
+            env.render_labels(r#"label("error".first_line(), "text")"#),
+            @"[38;5;1m<<error::text>>[39m");
 
         // Property evaluation error
         insta::assert_snapshot!(
-            env.render_ok("label(fill(-1, 'foo'), 'text')"),
-            @"[38;5;1m<Error: out of range integral type conversion attempted>[39m");
+            env.render_labels("label(fill(-1, 'foo'), 'text')"),
+            @"[38;5;1m<<error::<>><<error heading::Error: >><<error::out of range integral type conversion attempted>>>[39m");
 
         // Template
         insta::assert_snapshot!(
-            env.render_ok(r#"label(if(empty, "error", "warning"), "text")"#),
-            @"[38;5;1mtext[39m");
+            env.render_labels(r#"label(if(empty, "error", "warning"), "text")"#),
+            @"[38;5;1m<<error::text>>[39m");
     }
 
     #[test]
@@ -5295,7 +5862,7 @@ mod tests {
     #[test]
     fn test_hyperlink_function_with_color() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("bad_string", || new_error_property::<String>("Bad"));
+        env.add_error::<String>("bad_string", "Bad");
         // With ColorFormatter, hyperlink emits OSC 8 escape sequences
         insta::assert_snapshot!(
             env.render_ok(r#"hyperlink("http://example.com", "Example")"#),
@@ -5382,9 +5949,9 @@ mod tests {
     #[test]
     fn test_stringify_function() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("none_i64", || literal(None::<i64>));
-        env.add_keyword("ascii_bstr", || literal(BString::from("foo")));
-        env.add_keyword("odd_bstr", || literal(BString::from(b"\x80")));
+        env.add_literal("none_i64", None::<i64>);
+        env.add_literal("ascii_bstr", BString::from("foo"));
+        env.add_literal("odd_bstr", BString::from(b"\x80"));
         env.add_color("error", crossterm::style::Color::DarkRed);
 
         insta::assert_snapshot!(env.render_ok("stringify(false)"), @"false");
@@ -5400,38 +5967,37 @@ mod tests {
     #[test]
     fn test_json_function() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("none_i64", || literal(None::<i64>));
-        env.add_keyword("ascii_bstr", || literal(BString::from("foo")));
-        env.add_keyword("fs_path", || literal(PathBuf::from("file")));
-        env.add_keyword("none_fs_path", || literal(None::<PathBuf>));
-        env.add_keyword("string_list", || {
-            literal(vec!["foo".to_owned(), "bar".to_owned()])
-        });
-        env.add_keyword("config_value_table", || {
-            literal(ConfigValue::from_iter([("foo", "bar")]))
-        });
-        env.add_keyword("some_cfgval", || literal(Some(ConfigValue::from(1))));
-        env.add_keyword("none_cfgval", || literal(None::<ConfigValue>));
-        env.add_keyword("signature", || {
-            literal(Signature {
+        env.add_literal("none_i64", None::<i64>);
+        env.add_literal("ascii_bstr", BString::from("foo"));
+        env.add_literal("fs_path", PathBuf::from("file"));
+        env.add_literal("none_fs_path", None::<PathBuf>);
+        env.add_literal("string_list", vec!["foo".to_owned(), "bar".to_owned()]);
+        env.add_literal("config_value_table", new_config_table([("foo", "bar")]));
+        env.add_literal("some_cfgval", Some(new_config_value(1)));
+        env.add_literal("none_cfgval", None::<ConfigValueWrapper>);
+        env.add_literal(
+            "signature",
+            Signature {
                 name: "Test User".to_owned(),
                 email: "test.user@example.com".to_owned(),
                 timestamp: Timestamp {
                     timestamp: MillisSinceEpoch(0),
                     tz_offset: 0,
                 },
-            })
-        });
-        env.add_keyword("email", || literal(Email("foo@bar".to_owned())));
-        env.add_keyword("size_hint", || literal((5, None)));
-        env.add_keyword("timestamp", || {
-            literal(Timestamp {
+            },
+        );
+        env.add_literal("email", Email("foo@bar".to_owned()));
+        env.add_literal("size_hint", (5, None));
+        env.add_literal(
+            "timestamp",
+            Timestamp {
                 timestamp: MillisSinceEpoch(0),
                 tz_offset: 0,
-            })
-        });
-        env.add_keyword("timestamp_range", || {
-            literal(TimestampRange {
+            },
+        );
+        env.add_literal(
+            "timestamp_range",
+            TimestampRange {
                 start: Timestamp {
                     timestamp: MillisSinceEpoch(0),
                     tz_offset: 0,
@@ -5440,8 +6006,15 @@ mod tests {
                     timestamp: MillisSinceEpoch(86_400_000),
                     tz_offset: -60,
                 },
-            })
-        });
+            },
+        );
+        env.add_literal(
+            "timestamp_millis",
+            Timestamp {
+                timestamp: MillisSinceEpoch(1_234),
+                tz_offset: 90,
+            },
+        );
 
         insta::assert_snapshot!(env.render_ok(r#"json(ascii_bstr)"#), @"[102,111,111]");
         insta::assert_snapshot!(env.render_ok(r#"json('"quoted"')"#), @r#""\"quoted\"""#);
@@ -5457,12 +6030,15 @@ mod tests {
         insta::assert_snapshot!(env.render_ok("json(email)"), @r#""foo@bar""#);
         insta::assert_snapshot!(
             env.render_ok("json(signature)"),
-            @r#"{"name":"Test User","email":"test.user@example.com","timestamp":"1970-01-01T00:00:00Z"}"#);
+            @r#"{"name":"Test User","email":"test.user@example.com","timestamp":"1970-01-01T00:00:00+00:00"}"#);
         insta::assert_snapshot!(env.render_ok("json(size_hint)"), @"[5,null]");
-        insta::assert_snapshot!(env.render_ok("json(timestamp)"), @r#""1970-01-01T00:00:00Z""#);
+        insta::assert_snapshot!(env.render_ok("json(timestamp)"), @r#""1970-01-01T00:00:00+00:00""#);
+        insta::assert_snapshot!(
+            env.render_ok("json(timestamp_millis)"),
+            @r#""1970-01-01T01:30:01.234+01:30""#);
         insta::assert_snapshot!(
             env.render_ok("json(timestamp_range)"),
-            @r#"{"start":"1970-01-01T00:00:00Z","end":"1970-01-01T23:00:00-01:00"}"#);
+            @r#"{"start":"1970-01-01T00:00:00+00:00","end":"1970-01-01T23:00:00-01:00"}"#);
 
         // AnyList is serializable if the inner type is.
         insta::assert_snapshot!(env.render_ok(r#"json(string_list.map(|s| s))"#), @r#"["foo","bar"]"#);
@@ -5471,6 +6047,9 @@ mod tests {
         // Any is serializable if the inner types are.
         insta::assert_snapshot!(env.render_ok(r#"json(if(true, email, timestamp))"#), @r#""foo@bar""#);
         insta::assert_snapshot!(env.render_ok(r#"json(if(true, size_hint, config_value_table))"#), @"[5,null]");
+        // Any Option is serializable as well.
+        insta::assert_snapshot!(env.render_ok("json(if(true, some_cfgval, none_fs_path))"), @"1");
+        insta::assert_snapshot!(env.render_ok("json(if(false, some_cfgval, none_fs_path))"), @"null");
 
         // The else case missing does prevents the resulting Any expression
         // from being serializable.
@@ -5512,13 +6091,58 @@ mod tests {
     }
 
     #[test]
+    fn test_if_function() {
+        let mut env = TestTemplateEnv::new();
+        env.add_literal("foo", "Foo".to_owned());
+        env.add_literal("bar", "Bar".to_owned());
+
+        // Method labels
+        insta::assert_snapshot!(
+            env.render_labels("if(true, foo.first_line(), bar)"), @"<<foo first_line::Foo>>");
+        insta::assert_snapshot!(env.render_labels("if(false, foo, bar)"), @"<<bar::Bar>>");
+        insta::assert_snapshot!(
+            env.render_labels("if(true, if(true, foo, bar), bar)"), @"<<foo::Foo>>");
+
+        // Method labels are stripped on method call
+        insta::assert_snapshot!(env.render_labels("if(true, foo, bar).upper()"), @"<<upper::FOO>>");
+        insta::assert_snapshot!(
+            env.render_labels("if(true, if(true, foo, bar).upper(), bar)"), @"<<upper::FOO>>");
+        insta::assert_snapshot!(
+            env.render_labels("if(true, if(true, foo, bar).upper(), bar).lower()"), @"<<lower::foo>>");
+
+        insta::assert_snapshot!(env.parse_err("if(true, '0').upper()"), @"
+         --> 1:15
+          |
+        1 | if(true, '0').upper()
+          |               ^---^
+          |
+          = Method `upper` doesn't exist for type `Any`
+        ");
+        insta::assert_snapshot!(env.parse_err("if(false, 0, 1).upper()"), @"
+         --> 1:17
+          |
+        1 | if(false, 0, 1).upper()
+          |                 ^---^
+          |
+          = Method `upper` doesn't exist for type `Integer`
+        ");
+        insta::assert_snapshot!(env.parse_err("if(false, 0, 'a').upper()"), @"
+         --> 1:19
+          |
+        1 | if(false, 0, 'a').upper()
+          |                   ^---^
+          |
+          = Method `upper` doesn't exist for type `Any`
+        ");
+    }
+
+    #[test]
     fn test_try_function() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("bad_string", || new_error_property::<String>("Bad string"));
-        env.add_keyword("bad_i64", || new_error_property::<i64>("Bad i64"));
-        env.add_keyword("bad_size_hint", || {
-            new_error_property::<SizeHint>("Bad size hint")
-        });
+        env.add_literal("foo", "Foo".to_owned());
+        env.add_error::<String>("bad_string", "Bad string");
+        env.add_error::<i64>("bad_i64", "Bad i64");
+        env.add_error::<SizeHint>("bad_size_hint", "Bad size hint");
         env.add_color("red", crossterm::style::Color::Red);
 
         insta::assert_snapshot!(env.render_ok("try(bad_string)"), @"<Error: Bad string>");
@@ -5535,8 +6159,16 @@ mod tests {
         insta::assert_snapshot!(env.render_ok("try(try(bad_string, bad_i64), 'foo')"), @"foo");
 
         // Colorized output
-        insta::assert_snapshot!(env.render_ok("try(bad_string, label('red', 'foo'))"), @"[38;5;9mfoo[39m");
-        insta::assert_snapshot!(env.render_ok("try(label('red', 'foo'), bad_string)"), @"[38;5;9mfoo[39m");
+        insta::assert_snapshot!(
+            env.render_labels("try(bad_string, label('red', 'foo'))"), @"[38;5;9m<<red::foo>>[39m");
+        insta::assert_snapshot!(
+            env.render_labels("try(label('red', 'foo'), bad_string)"), @"[38;5;9m<<red::foo>>[39m");
+
+        // Method labels
+        insta::assert_snapshot!(
+            env.render_labels("try(foo.first_line(), bad_string)"), @"<<foo first_line::Foo>>");
+        insta::assert_snapshot!(env.render_labels("try(bad_i64, foo, foo)"), @"<<foo::Foo>>");
+        insta::assert_snapshot!(env.render_labels("try(bad_string, foo).upper()"), @"<<upper::FOO>>");
 
         // Serialize
         insta::assert_snapshot!(env.render_ok("json(try(bad_string, 'foo'))"), @r#""foo""#);
@@ -5570,7 +6202,7 @@ mod tests {
         1 | json(try('foo' ++ bad_string, ''))
           |      ^--------------------------^
           |
-          = Expected expression of type `Serialize`, but actual type is `Any`
+          = Expected expression of type `Serialize`, but actual type is `Template`
         ");
         insta::assert_snapshot!(env.parse_err("try(bad_size_hint, '')"), @"
          --> 1:1
@@ -5585,9 +6217,9 @@ mod tests {
     #[test]
     fn test_coalesce_function() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("bad_string", || new_error_property::<String>("Bad"));
-        env.add_keyword("empty_string", || literal("".to_owned()));
-        env.add_keyword("non_empty_string", || literal("a".to_owned()));
+        env.add_error::<String>("bad_string", "Bad");
+        env.add_literal("empty_string", "".to_owned());
+        env.add_literal("non_empty_string", "a".to_owned());
 
         insta::assert_snapshot!(env.render_ok(r#"coalesce()"#), @"");
         insta::assert_snapshot!(env.render_ok(r#"coalesce("")"#), @"");
@@ -5617,8 +6249,8 @@ mod tests {
     #[test]
     fn test_concat_function() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("empty", || literal(true));
-        env.add_keyword("hidden", || literal(false));
+        env.add_literal("empty", true);
+        env.add_literal("hidden", false);
         env.add_color("empty", crossterm::style::Color::DarkGreen);
         env.add_color("error", crossterm::style::Color::DarkRed);
         env.add_color("warning", crossterm::style::Color::DarkYellow);
@@ -5645,9 +6277,9 @@ mod tests {
     #[test]
     fn test_join_function() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("description", || literal("".to_owned()));
-        env.add_keyword("empty", || literal(true));
-        env.add_keyword("hidden", || literal(false));
+        env.add_literal("description", "".to_owned());
+        env.add_literal("empty", true);
+        env.add_literal("hidden", false);
         env.add_color("empty", crossterm::style::Color::DarkGreen);
         env.add_color("error", crossterm::style::Color::DarkRed);
         env.add_color("warning", crossterm::style::Color::DarkYellow);
@@ -5717,26 +6349,21 @@ mod tests {
         "#);
 
         // only size hints cannot be templated / joined
-        env.add_keyword("str_list", || {
-            literal(vec!["foo".to_owned(), "bar".to_owned()])
-        });
-        env.add_keyword("none_int", || literal(None::<i64>));
-        env.add_keyword("some_int", || literal(Some(67)));
-        env.add_keyword("cfg_val", || {
-            literal(ConfigValue::from_iter([("foo", "bar")]))
-        });
-        env.add_keyword("email", || literal(Email("me@example.com".to_owned())));
-        env.add_keyword("signature", || {
-            literal(new_signature("User", "user@example.com"))
-        });
-        env.add_keyword("size_hint", || literal((10, None)));
-        env.add_keyword("timestamp", || literal(new_timestamp(0, 0)));
-        env.add_keyword("timestamp_range", || {
-            literal(TimestampRange {
+        env.add_literal("str_list", vec!["foo".to_owned(), "bar".to_owned()]);
+        env.add_literal("none_int", None::<i64>);
+        env.add_literal("some_int", Some(67));
+        env.add_literal("cfg_val", new_config_table([("foo", "bar")]));
+        env.add_literal("email", Email("me@example.com".to_owned()));
+        env.add_literal("signature", new_signature("User", "user@example.com"));
+        env.add_literal("size_hint", (10, None));
+        env.add_literal("timestamp", new_timestamp(0, 0));
+        env.add_literal(
+            "timestamp_range",
+            TimestampRange {
                 start: new_timestamp(0, 0),
                 end: new_timestamp(0, 0),
-            })
-        });
+            },
+        );
         insta::assert_snapshot!(
             env.render_ok("join('|', str_list, 42, none_int, some_int)"),
             @"foo bar|42||67");
@@ -5755,9 +6382,9 @@ mod tests {
     #[test]
     fn test_separate_function() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("description", || literal("".to_owned()));
-        env.add_keyword("empty", || literal(true));
-        env.add_keyword("hidden", || literal(false));
+        env.add_literal("description", "".to_owned());
+        env.add_literal("empty", true);
+        env.add_literal("hidden", false);
         env.add_color("empty", crossterm::style::Color::DarkGreen);
         env.add_color("error", crossterm::style::Color::DarkRed);
         env.add_color("warning", crossterm::style::Color::DarkYellow);
@@ -5823,10 +6450,10 @@ mod tests {
     #[test]
     fn test_surround_function() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("lt", || literal("<".to_owned()));
-        env.add_keyword("gt", || literal(">".to_owned()));
-        env.add_keyword("content", || literal("content".to_owned()));
-        env.add_keyword("empty_content", || literal("".to_owned()));
+        env.add_literal("lt", "<".to_owned());
+        env.add_literal("gt", ">".to_owned());
+        env.add_literal("content", "content".to_owned());
+        env.add_literal("empty_content", "".to_owned());
         env.add_color("error", crossterm::style::Color::DarkRed);
         env.add_color("paren", crossterm::style::Color::Cyan);
 
@@ -5942,17 +6569,17 @@ mod tests {
         ");
 
         // dynamic lookup using a keyword that depends on runtime context
-        env.add_dynamic_keyword("dyn_config_name", || "user.name".to_owned());
+        env.add_dynamic_literal("dyn_config_name", "user.name".to_owned());
         insta::assert_snapshot!(
             env.render_ok(r#"config(dyn_config_name)"#), @"'Test User'"
         );
 
         // dynamic lookup with nonexistent path
-        env.add_dynamic_keyword("dyn_missing", || "non.existent".to_owned());
+        env.add_dynamic_literal("dyn_missing", "non.existent".to_owned());
         insta::assert_snapshot!(env.render_ok(r#"config(dyn_missing)"#), @"");
 
         // dynamic lookup with invalid config path at runtime
-        env.add_dynamic_keyword("dyn_bad_path", || "user|name".to_owned());
+        env.add_dynamic_literal("dyn_bad_path", "user|name".to_owned());
         insta::assert_snapshot!(env.render_ok(r#"config(dyn_bad_path)"#), @"
         <Error: TOML parse error at line 1, column 5
           |
@@ -5963,51 +6590,51 @@ mod tests {
         ");
 
         // dynamic lookup where name expression itself fails at runtime
-        env.add_keyword("bad_string", || new_error_property::<String>("Bad"));
+        env.add_error::<String>("bad_string", "Bad");
         insta::assert_snapshot!(env.render_ok(r#"config(bad_string)"#), @"<Error: Bad>");
     }
 
     #[test]
     fn test_any_type() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("size_hint", || literal((5, None)));
-        env.add_keyword("size_hint_2", || literal((10, None)));
-        env.add_keyword("words", || {
-            literal(vec!["foo".to_owned(), "bar".to_owned()])
-        });
+        env.add_literal("size_hint", (5, None));
+        env.add_literal("size_hint_2", (10, None));
+        env.add_literal("words", vec!["foo".to_owned(), "bar".to_owned()]);
         env.add_color("red", crossterm::style::Color::Red);
 
         // If requires both halves of the statement to support the trait.
-        insta::assert_snapshot!(env.render_ok(r#"if(true, label("red", "a"), "b")"#), @"[38;5;9ma[39m");
-        insta::assert_snapshot!(env.render_ok(r#"if(false, label("red", "a"), "b")"#), @"b");
+        insta::assert_snapshot!(
+            env.render_labels(r#"if(true, label("red", "a"), "b")"#), @"[38;5;9m<<red::a>>[39m");
+        insta::assert_snapshot!(
+            env.render_labels(r#"if(false, label("red", "a"), "b")"#), @"b");
         insta::assert_snapshot!(env.render_ok(r#"json(if(true, size_hint, size_hint_2))"#), @"[5,null]");
         insta::assert_snapshot!(env.render_ok(r#"json(if(false, size_hint, size_hint_2))"#), @"[10,null]");
 
         // If one of the cases does not support Template/Serialize, fail even if
         // that case isn't selected.
         insta::assert_snapshot!(env.parse_err(r#"if(true, label("red", "a"), size_hint)"#), @r#"
-         --> 1:1
+         --> 1:29
           |
         1 | if(true, label("red", "a"), size_hint)
-          | ^------------------------------------^
+          |                             ^-------^
           |
-          = Expected expression of type `Template`, but actual type is `Any`
+          = Expected expression of type `Template`, but actual type is `SizeHint`
         "#);
         insta::assert_snapshot!(env.parse_err(r#"json(if(true, size_hint, label("red", "a")))"#), @r#"
-         --> 1:6
+         --> 1:15
           |
         1 | json(if(true, size_hint, label("red", "a")))
-          |      ^------------------------------------^
+          |               ^-------^
           |
-          = Expected expression of type `Serialize`, but actual type is `Any`
+          = Expected expression of type `Template`, but actual type is `SizeHint`
         "#);
 
         // The `join` method should not be available on `Any`.
-        insta::assert_snapshot!(env.parse_err(r#"if(true,words,words).join(", ")"#), @r#"
-         --> 1:22
+        insta::assert_snapshot!(env.parse_err(r#"if(true,words,size_hint).join(", ")"#), @r#"
+         --> 1:26
           |
-        1 | if(true,words,words).join(", ")
-          |                      ^--^
+        1 | if(true,words,size_hint).join(", ")
+          |                          ^--^
           |
           = Method `join` doesn't exist for type `Any`
         "#);
@@ -6016,22 +6643,48 @@ mod tests {
     #[test]
     fn test_any_list_type() {
         let mut env = TestTemplateEnv::new();
-        env.add_keyword("words", || {
-            literal(vec!["foo".to_owned(), "bar".to_owned()])
-        });
-        env.add_keyword("size_hint", || literal((10, None)));
+        env.add_literal("words", vec!["foo".to_owned(), "bar".to_owned()]);
+        env.add_literal("size_hint", (10, None));
+        env.add_literal(
+            "unserializable",
+            RegexCaptures::new(vec![], vec![], HashMap::new()),
+        );
         env.add_color("red", crossterm::style::Color::Red);
 
         // Map items are not required to implement both Template and Serialize.
-        insta::assert_snapshot!(env.render_ok(
+        insta::assert_snapshot!(env.render_labels(
             r#"words.map(|x| label("red", x))"#),
-            @"[38;5;9mfoo[39m [38;5;9mbar[39m");
-        insta::assert_snapshot!(env.render_ok(
+            @"[38;5;9m<<words map red::foo>>[39m<<words map:: >>[38;5;9m<<words map red::bar>>[39m");
+        insta::assert_snapshot!(env.render_labels(
             r#"words.map(|x| label("red", x)).join(",")"#),
-            @"[38;5;9mfoo[39m,[38;5;9mbar[39m");
+            @"[38;5;9m<<words map join red::foo>>[39m<<words map join::,>>[38;5;9m<<words map join red::bar>>[39m");
         insta::assert_snapshot!(env.render_ok(
             r#"json(words.map(|x| size_hint))"#),
             @"[[10,null],[10,null]]");
+
+        // Method labels in map-joined items.
+        insta::assert_snapshot!(env.render_labels(
+            "words.map(|x| x.upper()).join(',')"),
+            @"<<words map join upper::FOO>><<words map join::,>><<words map join upper::BAR>>");
+        insta::assert_snapshot!(env.render_labels(
+            "if(true, words.map(|x| x.upper()), words.map(|x| x.lower())).join(',')"),
+            @"<<join upper::FOO>><<join::,>><<join upper::BAR>>");
+
+        // Any type can still be formatted and serialized with its item type.
+        insta::assert_snapshot!(env.render_labels(
+            "if(true, words.map(|x| x.upper()), words.map(|x| x == 'foo'))"),
+            @"<<words map upper::FOO>><<words map:: >><<words map upper::BAR>>");
+        insta::assert_snapshot!(env.render_ok(
+            "json(if(false, words.map(|x| size_hint), words.map(|x| x == 'foo')))"),
+            @"[true,false]");
+
+        // Nested list.
+        insta::assert_snapshot!(env.render_ok(
+            r#"json("a\nb".lines().map(|l| stringify(l ++ "\n" ++ l.upper()).lines().map(|l| l.lines())))"#),
+            @r#"[[["a"],["A"]],[["b"],["B"]]]"#);
+        insta::assert_snapshot!(env.render_ok(
+            r#"json("a\nb".lines().map(|l| l.lines().map(|l| if(l == "a", l, l.len()))))"#),
+            @r#"[["a"],[1]]"#);
 
         // You cannot use the result if when the trait is not implemented.
         insta::assert_snapshot!(env.parse_err(r#"words.map(|x| size_hint)"#), @"
@@ -6048,7 +6701,7 @@ mod tests {
         1 | words.map(|x| size_hint).join(",")
           |                          ^--^
           |
-          = Expected expression of type `Template`, but actual type is `AnyList`
+          = Expected expression of type `Template`, but actual type is `SizeHint`
         "#);
         insta::assert_snapshot!(env.parse_err(r#"json(words.map(|x| label("red", x)))"#), @r#"
          --> 1:6
@@ -6057,6 +6710,265 @@ mod tests {
           |      ^----------------------------^
           |
           = Expected expression of type `Serialize`, but actual type is `AnyList`
+        "#);
+        insta::assert_snapshot!(env.parse_err("json(words.map(|x| unserializable))"), @"
+         --> 1:6
+          |
+        1 | json(words.map(|x| unserializable))
+          |      ^---------------------------^
+          |
+          = Expected expression of type `Serialize`, but actual type is `AnyList`
+        ");
+    }
+
+    #[test]
+    fn test_with_function() {
+        let mut env = TestTemplateEnv::new();
+        env.add_literal("author", new_signature("Test Author", "author@example.com"));
+        env.add_literal(
+            "committer",
+            new_signature("Test Committer", "committer@example.com"),
+        );
+        env.add_literal("words", vec!["foo".to_owned(), "bar".to_owned()]);
+        env.add_color("author email", crossterm::style::Color::Cyan);
+        env.add_color("author email local", crossterm::style::Color::Blue);
+        env.add_color("committer email", crossterm::style::Color::Magenta);
+
+        // Single binding.
+        insta::assert_snapshot!(env.render_ok("with(1 + 2, |x| x * 3)"), @"9");
+
+        // Multiple bindings.
+        insta::assert_snapshot!(
+            env.render_ok(r#"with("hello", "world", |a, b| a ++ " " ++ b)"#),
+            @"hello world");
+
+        // Preserves static types and color labels of bound variables.
+        insta::assert_snapshot!(
+            env.render_labels(r#"with(author, |a| a.name() ++ " <" ++ a.email().local() ++ ">")"#),
+            @"<<author name::Test Author>> <[38;5;12m<<author email local::author>>[39m>");
+        insta::assert_snapshot!(
+            env.render_labels("with(author.email().local(), |l| l)"),
+            @"[38;5;12m<<author email local::author>>[39m");
+        insta::assert_snapshot!(
+            env.render_labels(
+                r#"with(author.email(), committer.email(), |author_email, committer_email|
+                    if(author_email == committer_email,
+                        author_email,
+                        author_email ++ "\n" ++ committer_email
+                    )
+                )"#),
+            @"
+        [38;5;12m<<author email local::author>>[38;5;14m<<author email::@>><<author email domain::example.com>>[39m
+        [38;5;13m<<committer email local::committer>><<committer email::@>><<committer email domain::example.com>>[39m
+        ");
+
+        // Method call on output.
+        insta::assert_snapshot!(
+            env.render_labels("with(author, |a| a.email()).local()"),
+            @"<<local::author>>");
+
+        // Nested `with`.
+        insta::assert_snapshot!(
+            env.render_ok(r#"with("hello", |a| with(a.upper(), |b| a ++ " " ++ b))"#),
+            @"hello HELLO");
+        // Names in inner `with` shadow any outer ones.
+        insta::assert_snapshot!(
+            env.render_ok("with(1, |x| with(x + 1, |x| with(x * 10, |x| x)))"),
+            @"20");
+        insta::assert_snapshot!(
+            env.render_ok("with(1, |x| with(5, |x| x) ++ x)"),
+            @"51");
+
+        // Binding names do not collide with function names.
+        insta::assert_snapshot!(env.render_ok("with(1, |with| with)"), @"1");
+        insta::assert_snapshot!(
+            env.render_ok("with(1, |with| with(5, |a| with ++ a))"),
+            @"15");
+        insta::assert_snapshot!(
+            env.render_ok("with(1, |json| json ++ json(1))"),
+            @"11");
+
+        // Interaction with template aliases.
+        env.add_alias("add_one(n)", "n + 1");
+        env.add_alias("use_x", "x * 2");
+        env.add_alias("double_lambda", "|x| x * 2");
+        insta::assert_snapshot!(
+            env.render_ok("with(5, |x| add_one(x))"),
+            @"6");
+        insta::assert_snapshot!(
+            env.render_ok("with(5, |x| use_x)"),
+            @"10");
+        insta::assert_snapshot!(
+            env.render_ok("with(5, double_lambda)"),
+            @"10");
+
+        // Interaction with `.map()` lambdas.
+        insta::assert_snapshot!(
+            env.render_ok(r#"with(":", |sep| words.map(|w| w ++ sep ++ w).join(", "))"#),
+            @"foo:foo, bar:bar");
+        insta::assert_snapshot!(
+            env.render_ok(r#"words.map(|w| with(w.upper(), |u| w ++ "=" ++ u)).join(", ")"#),
+            @"foo=FOO, bar=BAR");
+        insta::assert_snapshot!(
+            env.render_ok(r#"words.map(|w| with(1, |w| w)).join(", ")"#),
+            @"1, 1");
+
+        // Works with `Template`, `Any`, `AnyList`, and `json()` serialization.
+        insta::assert_snapshot!(
+            env.render_ok(r#"with("a" ++ "b", |t| t ++ " " ++ t)"#),
+            @"ab ab");
+        insta::assert_snapshot!(
+            env.render_ok(r#"with(if(true, "yes", "no"), |v| v)"#),
+            @"yes");
+        insta::assert_snapshot!(
+            env.render_ok(r#"with(words.map(|w| w.upper()), |list| list.join("-"))"#),
+            @"FOO-BAR");
+        insta::assert_snapshot!(
+            env.render_ok(r#"with(author.name(), |n| json({"name" => n}))"#),
+            @r#"{"name":"Test Author"}"#);
+        insta::assert_snapshot!(
+            env.render_ok(r#"json(with(author.name(), |n| n))"#),
+            @r#""Test Author""#);
+
+        // Unused bindings are still type-checked.
+        insta::assert_snapshot!(env.parse_err("with(unknown_keyword, |unused| 1)"), @r#"
+         --> 1:6
+          |
+        1 | with(unknown_keyword, |unused| 1)
+          |      ^-------------^
+          |
+          = Keyword `unknown_keyword` doesn't exist
+        "#);
+
+        // Lambdas cannot be bound to variables, and variables cannot be called as functions.
+        env.add_alias("id_lambda", "|y| y");
+        insta::assert_snapshot!(env.parse_err("with(|y| y, |x| words.map(x))"), @r#"
+         --> 1:6
+          |
+        1 | with(|y| y, |x| words.map(x))
+          |      ^---^
+          |
+          = Lambda cannot be defined here
+        "#);
+        insta::assert_snapshot!(env.parse_err("with(id_lambda, |x| words.map(x))"), @r#"
+         --> 1:6
+          |
+        1 | with(id_lambda, |x| words.map(x))
+          |      ^-------^
+          |
+          = In alias `id_lambda`
+         --> 1:1
+          |
+        1 | |y| y
+          | ^---^
+          |
+          = Lambda cannot be defined here
+        "#);
+        insta::assert_snapshot!(env.parse_err("with(1, |x| x(2))"), @r#"
+         --> 1:13
+          |
+        1 | with(1, |x| x(2))
+          |             ^
+          |
+          = Function `x` doesn't exist
+        "#);
+
+        // Error cases.
+        insta::assert_snapshot!(env.parse_err("with()"), @r#"
+         --> 1:6
+          |
+        1 | with()
+          |      ^
+          |
+          = Function `with`: Expected at least 2 arguments
+        "#);
+        insta::assert_snapshot!(env.parse_err("with(|| 1)"), @r#"
+         --> 1:6
+          |
+        1 | with(|| 1)
+          |      ^--^
+          |
+          = Function `with`: Expected at least 2 arguments
+        "#);
+        insta::assert_snapshot!(env.parse_err("with(1)"), @r#"
+         --> 1:6
+          |
+        1 | with(1)
+          |      ^
+          |
+          = Function `with`: Expected at least 2 arguments
+        "#);
+        insta::assert_snapshot!(env.parse_err("with(1, 2)"), @r#"
+         --> 1:9
+          |
+        1 | with(1, 2)
+          |         ^
+          |
+          = Expected lambda expression
+        "#);
+        insta::assert_snapshot!(env.parse_err("with(1, || 2)"), @r#"
+         --> 1:10
+          |
+        1 | with(1, || 2)
+          |          ^
+          |
+          = Expected 1 lambda parameters
+        "#);
+        insta::assert_snapshot!(env.parse_err("with(1, 2, |x| x)"), @r#"
+         --> 1:13
+          |
+        1 | with(1, 2, |x| x)
+          |             ^
+          |
+          = Expected 2 lambda parameters
+        "#);
+        insta::assert_snapshot!(env.parse_err("with(1, |x, y| x)"), @r#"
+         --> 1:10
+          |
+        1 | with(1, |x, y| x)
+          |          ^--^
+          |
+          = Expected 1 lambda parameters
+        "#);
+        insta::assert_snapshot!(env.parse_err("with(1, 2, |x, x| x)"), @r#"
+         --> 1:13
+          |
+        1 | with(1, 2, |x, x| x)
+          |             ^--^
+          |
+          = Redefinition of function parameter
+        "#);
+        insta::assert_snapshot!(env.parse_err("with(x, |x| x)"), @r#"
+         --> 1:6
+          |
+        1 | with(x, |x| x)
+          |      ^
+          |
+          = Keyword `x` doesn't exist
+        "#);
+        insta::assert_snapshot!(env.parse_err("with(1, x, |x, y| x + y)"), @r#"
+         --> 1:9
+          |
+        1 | with(1, x, |x, y| x + y)
+          |         ^
+          |
+          = Keyword `x` doesn't exist
+        "#);
+        insta::assert_snapshot!(env.parse_err("with(1, |x| x) ++ x"), @r#"
+         --> 1:19
+          |
+        1 | with(1, |x| x) ++ x
+          |                   ^
+          |
+          = Keyword `x` doesn't exist
+        "#);
+        insta::assert_snapshot!(env.parse_err("with(1, body=|x| x)"), @r#"
+         --> 1:9
+          |
+        1 | with(1, body=|x| x)
+          |         ^--------^
+          |
+          = Function `with`: Unexpected keyword arguments
         "#);
     }
 }

@@ -30,7 +30,7 @@ use super::diff::show_op_diff;
 use crate::cli_util::CommandHelper;
 use crate::cli_util::LogContentFormat;
 use crate::cli_util::WorkspaceCommandEnvironment;
-use crate::cli_util::format_template;
+use crate::cli_util::check_json_word_wrap_mangling;
 use crate::cli_util::merge_operations;
 use crate::command_error::CommandError;
 use crate::complete;
@@ -161,6 +161,9 @@ async fn do_op_log(
                 &settings.get_string("templates.op_log_node")?,
             )?
             .labeled(["op_log", "operation", "node"]);
+        if with_content_format.word_wrap() {
+            check_json_word_wrap_mangling(ui, workspace_env, &text)?;
+        }
     }
 
     let diff_formats = diff_formats_for_log(settings, &args.diff_format, args.patch)?;
@@ -173,14 +176,13 @@ async fn do_op_log(
                                op: &Operation,
                                with_content_format: &LogContentFormat| {
             let parent_ops = op.parents().await?;
-            let workspace_name = None;
             let transaction_description = None;
             let command_args = [];
             let merged_parent_op = merge_operations(
                 None,
                 repo_loader,
                 parent_ops.clone(),
-                workspace_name,
+                Some(workspace_env.workspace_name()),
                 transaction_description,
                 &command_args,
             )
@@ -239,8 +241,7 @@ async fn do_op_log(
         op_walk::walk_ancestors(slice::from_ref(current_op)).take(args.limit.unwrap_or(usize::MAX));
 
     if !args.no_graph {
-        let mut raw_output = formatter.raw()?;
-        let mut graph = get_graphlog(graph_style, raw_output.as_mut());
+        let mut graph = get_graphlog(ui, graph_style, formatter);
         let stream = stream.map_ok(|op| {
             let ids = op.parent_ids();
             let edges = ids.iter().cloned().map(GraphEdge::direct).collect();
@@ -269,11 +270,10 @@ async fn do_op_log(
                 let mut formatter = ui.new_formatter(&mut buffer);
                 show(ui, formatter.as_mut(), &op, &within_graph).await?;
             }
-            let node_symbol = format_template(ui, &op, &op_node_template);
             graph.add_node(
                 op.id(),
                 &edges,
-                &node_symbol,
+                &|formatter| op_node_template.format(&op, formatter),
                 &String::from_utf8_lossy(&buffer),
             )?;
         }

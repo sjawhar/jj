@@ -65,7 +65,7 @@ fn test_git_clone() {
     ------- stderr -------
     Fetching into new repo in "$TEST_ENV/clone"
     bookmark: main@origin [new] tracked
-    Setting the revset alias `trunk()` to `main@origin`.
+    Setting the revset alias `trunk()` to `remote_bookmark(main@origin)`.
     Working copy  (@) now at: uuqppmxq 3711b3b5 (empty) (no description set)
     Parent commit (@-)      : qomsplrm ebeb70d8 main | message
     Added 1 files, modified 0 files, removed 0 files
@@ -78,6 +78,7 @@ fn test_git_clone() {
     let output = clone_dir.run_jj(["git", "fetch"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
+    Fetching from Git remotes: origin
     Nothing changed.
     [EOF]
     ");
@@ -181,7 +182,7 @@ fn test_git_clone() {
     ------- stderr -------
     Fetching into new repo in "$TEST_ENV/nested/path/to/repo"
     bookmark: main@origin [new] tracked
-    Setting the revset alias `trunk()` to `main@origin`.
+    Setting the revset alias `trunk()` to `remote_bookmark(main@origin)`.
     Working copy  (@) now at: msksykpx 5ed2b734 (empty) (no description set)
     Parent commit (@-)      : qomsplrm ebeb70d8 main | message
     Added 1 files, modified 0 files, removed 0 files
@@ -197,7 +198,7 @@ fn test_git_clone_bad_source() {
     let output = root_dir.run_jj(["git", "clone", "", "dest"]);
     insta::assert_snapshot!(output, @r#"
     ------- stderr -------
-    Error: local path is empty and does not specify a path to a repository, "input"=""
+    Error: local path is empty and does not specify a path to a repository, input=""
     [EOF]
     [exit status: 2]
     "#);
@@ -206,7 +207,7 @@ fn test_git_clone_bad_source() {
     let output = root_dir.run_jj(["git", "clone", "https://", "dest"]);
     insta::assert_snapshot!(output, @r#"
     ------- stderr -------
-    Error: URL can not be parsed as valid URL, "input"="https://"
+    Error: URL can not be parsed as valid URL, input="https://"
     Caused by: Scheme requires host
     [EOF]
     [exit status: 2]
@@ -237,12 +238,29 @@ fn test_git_clone_choose_dest_path() {
         [EOF]
         [exit status: 1]
         ");
+
+        let output = root_dir.run_jj(["git", "clone", "/.git/"]);
+        insta::assert_snapshot!(output, @"
+        ------- stderr -------
+        Error: No destination specified and wasn't able to guess it
+        [EOF]
+        [exit status: 1]
+        ");
     }
 
     let output = root_dir.run_jj(["git", "clone", "source.git"]);
     insta::assert_snapshot!(output, @r#"
     ------- stderr -------
     Fetching into new repo in "$TEST_ENV/source"
+    Nothing changed.
+    [EOF]
+    "#);
+
+    git::init(test_env.env_root().join("source2.git"));
+    let output = root_dir.run_jj(["git", "clone", "source2.git/"]);
+    insta::assert_snapshot!(output, @r#"
+    ------- stderr -------
+    Fetching into new repo in "$TEST_ENV/source2"
     Nothing changed.
     [EOF]
     "#);
@@ -281,7 +299,7 @@ fn test_git_clone_colocate() -> TestResult {
     ------- stderr -------
     Fetching into new repo in "$TEST_ENV/clone"
     bookmark: main@origin [new] tracked
-    Setting the revset alias `trunk()` to `main@origin`.
+    Setting the revset alias `trunk()` to `remote_bookmark(main@origin)`.
     Working copy  (@) now at: uuqppmxq 3711b3b5 (empty) (no description set)
     Parent commit (@-)      : qomsplrm ebeb70d8 main | message
     Added 1 files, modified 0 files, removed 0 files
@@ -344,6 +362,7 @@ fn test_git_clone_colocate() -> TestResult {
     let output = clone_dir.run_jj(["git", "fetch"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
+    Fetching from Git remotes: origin
     Nothing changed.
     [EOF]
     ");
@@ -426,7 +445,7 @@ fn test_git_clone_colocate() -> TestResult {
     ------- stderr -------
     Fetching into new repo in "$TEST_ENV/nested/path/to/repo"
     bookmark: main@origin [new] tracked
-    Setting the revset alias `trunk()` to `main@origin`.
+    Setting the revset alias `trunk()` to `remote_bookmark(main@origin)`.
     Working copy  (@) now at: vzqnnsmr fea36bca (empty) (no description set)
     Parent commit (@-)      : qomsplrm ebeb70d8 main | message
     Added 1 files, modified 0 files, removed 0 files
@@ -451,7 +470,7 @@ fn test_git_clone_colocate_via_config() {
     ------- stderr -------
     Fetching into new repo in "$TEST_ENV/clone"
     bookmark: main@origin [new] tracked
-    Setting the revset alias `trunk()` to `main@origin`.
+    Setting the revset alias `trunk()` to `remote_bookmark(main@origin)`.
     Working copy  (@) now at: sqpuoqvx 1ca44815 (empty) (no description set)
     Parent commit (@-)      : qomsplrm ebeb70d8 main | message
     Added 1 files, modified 0 files, removed 0 files
@@ -478,7 +497,7 @@ fn test_git_clone_no_colocate() {
     ------- stderr -------
     Fetching into new repo in "$TEST_ENV/clone"
     bookmark: main@origin [new] tracked
-    Setting the revset alias `trunk()` to `main@origin`.
+    Setting the revset alias `trunk()` to `remote_bookmark(main@origin)`.
     Working copy  (@) now at: sqpuoqvx 1ca44815 (empty) (no description set)
     Parent commit (@-)      : qomsplrm ebeb70d8 main | message
     Added 1 files, modified 0 files, removed 0 files
@@ -542,6 +561,7 @@ fn test_git_clone_default_bookmarks_and_tags() {
     insta::assert_snapshot!(output, @"
     ------- stderr -------
     Hint: Fetching from the only existing remote: rem3
+    Fetching from Git remotes: rem3
     bookmark: branch1@rem3 [new] untracked
     tag: tag1@rem3 [new] tracked
     [EOF]
@@ -602,7 +622,7 @@ fn test_git_clone_tags() {
     bookmark: main@origin [new] tracked
     tag: v1.0@origin [new] tracked
     tag: v2.0@origin [new] tracked
-    Setting the revset alias `trunk()` to `main@origin`.
+    Setting the revset alias `trunk()` to `remote_bookmark(main@origin)`.
     Working copy  (@) now at: sqpuoqvx 88542a00 (empty) (no description set)
     Parent commit (@-)      : lnmyztun e93ca54d main | message
     Added 2 files, modified 0 files, removed 0 files
@@ -636,7 +656,7 @@ fn test_git_clone_remote_default_bookmark() -> TestResult {
     Fetching into new repo in "$TEST_ENV/clone1"
     bookmark: feature1@origin [new] tracked
     bookmark: main@origin     [new] tracked
-    Setting the revset alias `trunk()` to `main@origin`.
+    Setting the revset alias `trunk()` to `remote_bookmark(main@origin)`.
     Working copy  (@) now at: sqpuoqvx 1ca44815 (empty) (no description set)
     Parent commit (@-)      : qomsplrm ebeb70d8 feature1 main | message
     Added 1 files, modified 0 files, removed 0 files
@@ -654,7 +674,7 @@ fn test_git_clone_remote_default_bookmark() -> TestResult {
     // "trunk()" alias should be set to default bookmark "main"
     let output = clone_dir1.run_jj(["config", "list", "--repo", "revset-aliases.'trunk()'"]);
     insta::assert_snapshot!(output, @r#"
-    revset-aliases.'trunk()' = "main@origin"
+    revset-aliases.'trunk()' = "remote_bookmark(main@origin)"
     [EOF]
     "#);
 
@@ -666,7 +686,7 @@ fn test_git_clone_remote_default_bookmark() -> TestResult {
     Fetching into new repo in "$TEST_ENV/clone2"
     bookmark: feature1@origin [new] untracked
     bookmark: main@origin     [new] tracked
-    Setting the revset alias `trunk()` to `main@origin`.
+    Setting the revset alias `trunk()` to `remote_bookmark(main@origin)`.
     Working copy  (@) now at: rzvqmyuk 27e56779 (empty) (no description set)
     Parent commit (@-)      : qomsplrm ebeb70d8 feature1@origin main | message
     Added 1 files, modified 0 files, removed 0 files
@@ -688,7 +708,7 @@ fn test_git_clone_remote_default_bookmark() -> TestResult {
     Fetching into new repo in "$TEST_ENV/clone3"
     bookmark: feature1@origin [new] tracked
     bookmark: main@origin     [new] untracked
-    Setting the revset alias `trunk()` to `feature1@origin`.
+    Setting the revset alias `trunk()` to `remote_bookmark(feature1@origin)`.
     Working copy  (@) now at: nppvrztz b16020e9 (empty) (no description set)
     Parent commit (@-)      : qomsplrm ebeb70d8 feature1 main@origin | message
     Added 1 files, modified 0 files, removed 0 files
@@ -705,7 +725,7 @@ fn test_git_clone_remote_default_bookmark() -> TestResult {
     // "trunk()" alias should be set to new default bookmark "feature1"
     let output = clone_dir3.run_jj(["config", "list", "--repo", "revset-aliases.'trunk()'"]);
     insta::assert_snapshot!(output, @r#"
-    revset-aliases.'trunk()' = "feature1@origin"
+    revset-aliases.'trunk()' = "remote_bookmark(feature1@origin)"
     [EOF]
     "#);
 
@@ -723,7 +743,7 @@ fn test_git_clone_remote_default_bookmark() -> TestResult {
     Fetching into new repo in "$TEST_ENV/clone4"
     bookmark: feature1@origin [new] untracked
     bookmark: main@origin     [new] untracked
-    Setting the revset alias `trunk()` to `feature1@origin`.
+    Setting the revset alias `trunk()` to `remote_bookmark(feature1@origin)`.
     Working copy  (@) now at: wmwvqwsz 5068d576 (empty) (no description set)
     Parent commit (@-)      : qomsplrm ebeb70d8 feature1@origin main@origin | message
     Added 1 files, modified 0 files, removed 0 files
@@ -765,7 +785,7 @@ fn test_git_clone_remote_default_bookmark_with_escape() {
     ------- stderr -------
     Fetching into new repo in "$TEST_ENV/clone"
     bookmark: "\""@origin [new] tracked
-    Setting the revset alias `trunk()` to `"\""@origin`.
+    Setting the revset alias `trunk()` to `remote_bookmark("\""@origin)`.
     Working copy  (@) now at: sqpuoqvx 1ca44815 (empty) (no description set)
     Parent commit (@-)      : qomsplrm ebeb70d8 "\"" | message
     Added 1 files, modified 0 files, removed 0 files
@@ -776,7 +796,7 @@ fn test_git_clone_remote_default_bookmark_with_escape() {
     let clone_dir = test_env.work_dir("clone");
     let output = clone_dir.run_jj(["config", "list", "--repo", "revset-aliases.'trunk()'"]);
     insta::assert_snapshot!(output, @r#"
-    revset-aliases.'trunk()' = '"\""@origin'
+    revset-aliases.'trunk()' = 'remote_bookmark("\""@origin)'
     [EOF]
     "#);
 }
@@ -795,7 +815,7 @@ fn test_git_clone_ignore_working_copy() {
     ------- stderr -------
     Fetching into new repo in "$TEST_ENV/clone"
     bookmark: main@origin [new] tracked
-    Setting the revset alias `trunk()` to `main@origin`.
+    Setting the revset alias `trunk()` to `remote_bookmark(main@origin)`.
     [EOF]
     "#);
     let clone_dir = test_env.work_dir("clone");
@@ -852,7 +872,7 @@ fn test_git_clone_with_remote_name() {
     ------- stderr -------
     Fetching into new repo in "$TEST_ENV/clone"
     bookmark: main@upstream [new] tracked
-    Setting the revset alias `trunk()` to `main@upstream`.
+    Setting the revset alias `trunk()` to `remote_bookmark(main@upstream)`.
     Working copy  (@) now at: sqpuoqvx 1ca44815 (empty) (no description set)
     Parent commit (@-)      : qomsplrm ebeb70d8 main | message
     Added 1 files, modified 0 files, removed 0 files
@@ -906,7 +926,7 @@ fn test_git_clone_trunk_deleted() {
     ------- stderr -------
     Fetching into new repo in "$TEST_ENV/clone"
     bookmark: main@origin [new] tracked
-    Setting the revset alias `trunk()` to `main@origin`.
+    Setting the revset alias `trunk()` to `remote_bookmark(main@origin)`.
     Working copy  (@) now at: sqpuoqvx 1ca44815 (empty) (no description set)
     Parent commit (@-)      : qomsplrm ebeb70d8 main | message
     Added 1 files, modified 0 files, removed 0 files
@@ -994,7 +1014,7 @@ fn test_git_clone_conditional_config() {
     ------- stderr -------
     Fetching into new repo in "$TEST_ENV/new"
     bookmark: main@origin [new] tracked
-    Setting the revset alias `trunk()` to `main@origin`.
+    Setting the revset alias `trunk()` to `remote_bookmark(main@origin)`.
     Working copy  (@) now at: zxsnswpr 5479cd52 (empty) (no description set)
     Parent commit (@-)      : qomsplrm ebeb70d8 main | message
     Added 1 files, modified 0 files, removed 0 files
@@ -1037,7 +1057,7 @@ fn test_git_clone_with_depth() {
     ------- stderr -------
     Fetching into new repo in "$TEST_ENV/clone"
     bookmark: main@origin [new] tracked
-    Setting the revset alias `trunk()` to `main@origin`.
+    Setting the revset alias `trunk()` to `remote_bookmark(main@origin)`.
     Working copy  (@) now at: sqpuoqvx 1ca44815 (empty) (no description set)
     Parent commit (@-)      : qomsplrm ebeb70d8 main | message
     Added 1 files, modified 0 files, removed 0 files
@@ -1053,6 +1073,55 @@ fn test_git_clone_with_depth() {
     ~
     [EOF]
     ");
+}
+
+#[test]
+fn test_git_clone_object_format() {
+    let test_env = TestEnvironment::default();
+    let root_dir = test_env.work_dir("");
+    let git_repo = gix::ThreadSafeRepository::init_opts(
+        test_env.env_root().join("source"),
+        gix::create::Kind::WithWorktree,
+        gix::create::Options {
+            object_hash: Some(gix::hash::Kind::Sha256),
+            ..Default::default()
+        },
+        gix::open::Options::isolated(),
+    )
+    .unwrap()
+    .to_thread_local();
+    set_up_non_empty_git_repo(&git_repo);
+
+    // The remote's object format is used by default. Colocate to check that the
+    // .git directory of the first attempt is removed too.
+    let output = root_dir.run_jj(["git", "clone", "--colocate", "source", "clone"]);
+    insta::assert_snapshot!(output, @r#"
+    ------- stderr -------
+    Fetching into new repo in "$TEST_ENV/clone"
+    Remote repository uses the sha256 object format. Retrying with it.
+    Fetching into new repo in "$TEST_ENV/clone"
+    bookmark: main@origin [new] tracked
+    Setting the revset alias `trunk()` to `remote_bookmark(main@origin)`.
+    Working copy  (@) now at: zutuyxnq a5baa198 (empty) (no description set)
+    Parent commit (@-)      : tppoysxx 3964b98d main | message
+    Added 1 files, modified 0 files, removed 0 files
+    [EOF]
+    "#);
+    let clone_repo = git::open(test_env.env_root().join("clone"));
+    assert_eq!(clone_repo.object_hash(), gix::hash::Kind::Sha256);
+
+    // An explicit --object-hash must match the remote's
+    let output = root_dir.run_jj(["git", "clone", "--object-hash=sha1", "source", "failed"]);
+    insta::assert_snapshot!(output, @r#"
+    ------- stderr -------
+    Fetching into new repo in "$TEST_ENV/failed"
+    Error: The remote repository uses a different object format
+    Hint: jj cannot convert between object formats. To use this remote, clone it into a new repository with `jj git clone`.
+    Hint: Remove `--object-hash` to clone with the remote's object format.
+    [EOF]
+    [exit status: 1]
+    "#);
+    assert!(!test_env.env_root().join("failed").exists());
 }
 
 #[test]
@@ -1096,7 +1165,7 @@ fn test_git_clone_malformed() {
     ------- stderr -------
     Fetching into new repo in "$TEST_ENV/clone"
     bookmark: main@origin [new] tracked
-    Setting the revset alias `trunk()` to `main@origin`.
+    Setting the revset alias `trunk()` to `remote_bookmark(main@origin)`.
     Internal error: Failed to check out commit 2f4286212884d472a0b2013a961b695a144ac65c
     Caused by: Reserved path component .jj in $TEST_ENV/clone/.jj
     [EOF]
@@ -1107,7 +1176,7 @@ fn test_git_clone_malformed() {
     let output = clone_dir.run_jj(["status"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
-    Error: The working copy is stale (not updated since operation 68cac63e1c80).
+    Error: The working copy is stale (not updated since operation 936e2f396d92).
     Hint: Run `jj workspace update-stale` to update it.
     See https://docs.jj-vcs.dev/latest/working-copy/#stale-working-copy for more information.
     [EOF]
@@ -1157,7 +1226,7 @@ fn test_git_clone_with_global_git_remote_config() {
     ------- stderr -------
     Fetching into new repo in "$TEST_ENV/clone"
     bookmark: main@origin [new] tracked
-    Setting the revset alias `trunk()` to `main@origin`.
+    Setting the revset alias `trunk()` to `remote_bookmark(main@origin)`.
     Working copy  (@) now at: sqpuoqvx 1ca44815 (empty) (no description set)
     Parent commit (@-)      : qomsplrm ebeb70d8 main | message
     Added 1 files, modified 0 files, removed 0 files
@@ -1234,7 +1303,7 @@ fn test_git_clone_branch_or_tag() {
     ------- stderr -------
     Fetching into new repo in "$TEST_ENV/clone"
     bookmark: main@origin [new] tracked
-    Setting the revset alias `trunk()` to `main@origin`.
+    Setting the revset alias `trunk()` to `remote_bookmark(main@origin)`.
     Working copy  (@) now at: sqpuoqvx 1ca44815 (empty) (no description set)
     Parent commit (@-)      : qomsplrm ebeb70d8 main | message
     Added 1 files, modified 0 files, removed 0 files
@@ -1247,7 +1316,7 @@ fn test_git_clone_branch_or_tag() {
     insta::assert_snapshot!(repo_dir.run_jj(["config", "list", "--repo"]), @r#"
     remotes.origin.fetch-bookmarks = "main"
     remotes.origin.fetch-tags = "~*"
-    revset-aliases."trunk()" = "main@origin"
+    revset-aliases."trunk()" = "remote_bookmark(main@origin)"
     [EOF]
     "#);
 
@@ -1291,6 +1360,7 @@ fn test_git_clone_branch_or_tag() {
     let output = repo_dir.run_jj(["git", "fetch"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
+    Fetching from Git remotes: origin
     Nothing changed.
     [EOF]
     ");
@@ -1324,6 +1394,7 @@ fn test_git_clone_branch_or_tag() {
     let output = repo_dir.run_jj(["git", "fetch"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
+    Fetching from Git remotes: origin
     Nothing changed.
     [EOF]
     ");
@@ -1335,7 +1406,7 @@ fn test_git_clone_branch_or_tag() {
     Fetching into new repo in "$TEST_ENV/clone_all"
     bookmark: feature1@origin [new] tracked
     bookmark: main@origin     [new] tracked
-    Setting the revset alias `trunk()` to `main@origin`.
+    Setting the revset alias `trunk()` to `remote_bookmark(main@origin)`.
     Working copy  (@) now at: wmwvqwsz 5068d576 (empty) (no description set)
     Parent commit (@-)      : qomsplrm ebeb70d8 main | message
     Added 1 files, modified 0 files, removed 0 files
@@ -1357,7 +1428,7 @@ fn test_git_clone_branch_or_tag() {
     bookmark: main@origin [new] tracked
     tag: tag2@origin [new] tracked
     tag: tag3@origin [new] tracked
-    Setting the revset alias `trunk()` to `main@origin`.
+    Setting the revset alias `trunk()` to `remote_bookmark(main@origin)`.
     Working copy  (@) now at: uuzqqzqu c871b515 (empty) (no description set)
     Parent commit (@-)      : qomsplrm ebeb70d8 main | message
     Added 1 files, modified 0 files, removed 0 files
@@ -1368,7 +1439,7 @@ fn test_git_clone_branch_or_tag() {
     insta::assert_snapshot!(repo_dir.run_jj(["config", "list", "--repo"]), @r#"
     remotes.origin.fetch-bookmarks = "~feature1"
     remotes.origin.fetch-tags = "~tag1"
-    revset-aliases."trunk()" = "main@origin"
+    revset-aliases."trunk()" = "remote_bookmark(main@origin)"
     [EOF]
     "#);
 
@@ -1376,6 +1447,7 @@ fn test_git_clone_branch_or_tag() {
     let output = repo_dir.run_jj(["git", "fetch"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
+    Fetching from Git remotes: origin
     Nothing changed.
     [EOF]
     ");
@@ -1444,6 +1516,59 @@ fn test_git_clone_auto_track_bookmarks() {
     not-mine/foo@origin: qpvuntsm d7828da8 (empty) foo
     [EOF]
     ");
+}
+
+#[test_case::test_case(gix::hash::Kind::Sha1, "sha1"; "sha1")]
+#[test_case::test_case(gix::hash::Kind::Sha256, "sha256"; "sha256")]
+fn test_git_clone_trunk_uses_bookmark_not_tag(hash: gix::hash::Kind, format: &str) -> TestResult {
+    let test_env = TestEnvironment::default();
+    // The generated alias must not invoke a same-named user function alias.
+    test_env.add_config("revset-aliases.'remote_bookmark(x)' = 'x'");
+    let remote = gix::ThreadSafeRepository::init_opts(
+        test_env.env_root().join("source.git"),
+        gix::create::Kind::Bare,
+        gix::create::Options {
+            object_hash: Some(hash),
+            ..Default::default()
+        },
+        gix::open::Options::isolated(),
+    )?
+    .to_thread_local();
+    git::set_symbolic_reference(&remote, "HEAD", "refs/heads/main");
+    let tagged = git::add_commit(&remote, "refs/heads/main", "file", b"A", "A", &[]).commit_id;
+    remote.reference(
+        "refs/tags/main",
+        tagged,
+        gix::refs::transaction::PreviousValue::MustNotExist,
+        "",
+    )?;
+    let branch =
+        git::add_commit(&remote, "refs/heads/main", "file", b"B", "B", &[tagged]).commit_id;
+
+    test_env
+        .work_dir("")
+        .run_jj([
+            "git",
+            "clone",
+            "--colocate",
+            &format!("--object-hash={format}"),
+            "source.git",
+            "clone",
+        ])
+        .success();
+    let clone_dir = test_env.work_dir("clone");
+    assert_eq!(git::open(clone_dir.root()).object_hash(), hash);
+    let resolve = |revision| {
+        clone_dir
+            .run_jj(["log", "--no-graph", "-T", "commit_id", "-r", revision])
+            .success()
+            .stdout
+            .into_raw()
+    };
+    assert_eq!(resolve("@-"), branch.to_string());
+    assert_eq!(resolve("main@origin"), tagged.to_string());
+    assert_eq!(resolve("trunk()"), branch.to_string());
+    Ok(())
 }
 
 #[must_use]

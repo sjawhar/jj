@@ -172,7 +172,7 @@ To get started, see the tutorial at [`jj help -k tutorial`][tutorial].
 * `gerrit` — Interact with Gerrit Code Review
 * `git` — Commands for working with Git remotes and the underlying Git repo
 * `help` — Print this message or the help of the given subcommand(s)
-* `interdiff` — Show differences between the diffs of two revisions
+* `interdiff` — Show differences between the diffs of two revsets
 * `log` — Show revision history
 * `metaedit` — Modify the metadata of a revision without changing its content
 * `new` — Create a new, empty change and (by default) edit it in the working copy
@@ -610,7 +610,6 @@ If `--from` options are given, bookmarks currently pointing to the specified rev
 * `-t`, `--to <REVSET>` — Move bookmarks to this revision
 
   Default value: `@`
-* `-B`, `--allow-backwards` — Allow moving bookmarks backwards or sideways
 
 
 
@@ -654,7 +653,6 @@ If you want to move bookmarks based on their current location rather than by nam
 * `-r`, `--revision <REVSET>` [alias: `to`] — The bookmark's target revision
 
   Default value: `@`
-* `-B`, `--allow-backwards` — Allow moving the bookmark backwards or sideways
 
 
 
@@ -770,7 +768,7 @@ See [`jj help -k config`][config] to know more about file locations, supported c
 ###### **Subcommands:**
 
 * `edit` — Start an editor on a jj config file
-* `gc` — Find and optionally delete repo-level config directories whose repo path no longer exists
+* `gc` — Find and optionally delete repo and workspace config directories whose paths no longer exist
 * `get` — Get the value of a given config option.
 * `list` — List variables set in config files, along with their values
 * `path` — Print the paths to the config files
@@ -806,7 +804,7 @@ Creates the file if it doesn't already exist regardless of what the editor does.
 
 ## `jj config gc`
 
-Find and optionally delete repo-level config directories whose repo path no longer exists
+Find and optionally delete repo and workspace config directories whose paths no longer exist
 
 **Usage:** `jj config gc`
 
@@ -1353,8 +1351,6 @@ Search for content in files
 
 Prints each line that matches the specified pattern, prefixed by the file path. Use `--name-only` to print only the file paths.
 
-This is an early version of the command. It does not search files concurrently.
-
 **Usage:** `jj file search [OPTIONS] --pattern <PATTERN> [FILESETS]...`
 
 ###### **Arguments:**
@@ -1375,6 +1371,8 @@ This is an early version of the command. It does not search files concurrently.
    [string pattern syntax]: https://docs.jj-vcs.dev/latest/revsets/#string-patterns
 * `--name-only` — Print only the paths of files that contain a match, not the matched lines
 * `-n`, `--line-number` — Prefix each matched line with its 1-based line number within the file
+* `--binary-as-text` — Treat binary files as text, matching and printing raw bytes even if they contain null bytes
+* `--skip-binary` — Skip binary files entirely
 
 
 
@@ -1462,6 +1460,12 @@ their versions of the same files through the same tools, which will ensure
 that the fixes are not lost. This will never result in new conflicts. Files
 with existing conflicts will be updated on all sides of the conflict, which
 can potentially increase or decrease the number of conflict markers.
+
+Because formatting a single commit in isolation would cause its descendants
+to be rebased via 3-way merge (which frequently produces unnecessary
+conflicts on lines modified in descendant commits), `jj fix` always operates
+on a revision and all of its descendants (`--source`/`-s`) rather than a
+single revision (`--revision`/`-r`).
 
 ### Deduplication
 
@@ -1582,8 +1586,9 @@ Interact with Gerrit Code Review
 Upload changes to Gerrit for code review, or update existing changes
 
 Uploading a set of revisions to Gerrit creates a single "change" for each
-revision included in the revset and all their mutable ancestors. These
-changes will then be available for review on your Gerrit instance.
+revision included in the revset and all their ancestors that are not
+already on the remote. These changes will then be available for review on
+your Gerrit instance. All of the uploaded revisions must be mutable.
 
 If a change already exists for a given revision (i.e. it contains the
 same `Change-Id`), this command will update the contents of the existing
@@ -1772,7 +1777,9 @@ Create a new repo backed by a clone of a Git repo
    [logical operators]: https://docs.jj-vcs.dev/latest/revsets/#string-patterns
 * `--object-hash <OBJECT_HASH>` — Object hash algorithm for the local Git repository.
 
-   *Must* match the remote's hash algorithm, otherwise the operation will fail. Most existing repositories today still use the classic SHA-1 format, which is also the default if not configured otherwise by the [git.object-hash config].
+   If not given, the remote's hash algorithm is used. Git can't report the hash algorithm of an empty remote yet, so in that case the [git.object-hash config] is used, which defaults to SHA-1.
+
+   If given, it must match the remote's hash algorithm, or the clone fails.
 
    See also Git's [hash-function-transition] document for an in-depth explanation of the migration towards stronger hash functions.
 
@@ -1939,7 +1946,7 @@ If the setting `git.colocate` has the value `false`, then new repositories will 
 
    If the specified `--git-repo` path is the same as `DESTINATION`, then a [colocated workspace] will be created, and both `jj` and `git` commands will work on the repo. The `git.colocate` setting is ignored in this case.
 
-   If the specified `--git-repo` path is outside of the given `DESTINATION`, then the Jujutsa workspace will store a reference to the external Git repository (not a colocated workspace). This option is mutually exclusive with `--collate`.
+   If the specified `--git-repo` path is outside of the given `DESTINATION`, then the Jujutsu workspace will store a reference to the external Git repository (not a colocated workspace). This option is mutually exclusive with `--colocate`.
 
    [colocated workspace]: https://docs.jj-vcs.dev/latest/git-compatibility/#colocated-jujutsugit-workspaces
 
@@ -1955,7 +1962,7 @@ When pushing a bookmark or tag, the command pushes all commits in the range from
 
 If the local reference has changed from the last fetch, push will update the remote reference to the new position after passing safety checks. This is similar to `git push --force-with-lease` - the remote is updated only if its current state matches what Jujutsu last fetched.
 
-Unlike in Git, the remote to push to is not derived from the tracked remote bookmarks. Use `--remote` to select the remote Git repository by name. There is no option to push to multiple remotes.
+Unlike in Git, the remote to push to is not derived from the tracked remote bookmarks. Use `--remote` to select the remote Git repositories.
 
 Before the command actually moves, creates, or deletes a remote bookmark, it makes several [safety checks]. If there is a problem, you may need to run `jj git fetch --remote <remote name>` and/or resolve some [bookmark conflicts].
 
@@ -2090,7 +2097,7 @@ Rename a Git remote
 
 Set the URL of a Git remote
 
-**Usage:** `jj git remote set-url [OPTIONS] <REMOTE> [URL]`
+**Usage:** `jj git remote set-url <REMOTE> <URL|--push <PUSH>|--fetch <FETCH>>`
 
 ###### **Arguments:**
 
@@ -2155,9 +2162,9 @@ Print this message or the help of the given subcommand(s)
 
 ## `jj interdiff`
 
-Show differences between the diffs of two revisions
+Show differences between the diffs of two revsets
 
-This is like running `jj diff -r` on each change, then comparing those results. It answers: "How do the modifications introduced by revision A differ from the modifications introduced by revision B?"
+This is like running `jj diff -r` on each side, then comparing those results. It answers: "How do the modifications introduced by revision A differ from the modifications introduced by revision B?"
 
 For example, if two changes both add a feature but implement it differently, `jj interdiff --from @- --to other` shows what one implementation adds or removes that the other doesn't.
 
@@ -2169,7 +2176,9 @@ This command is different from `jj diff --from A --to B`, which compares file co
 
 Technically, this works by rebasing `--from` onto `--to`'s parents and comparing the result to `--to`.
 
-To see the changes throughout the whole evolution of a change instead of between just two revisions, use `jj evolog -p` instead.
+`--from` and `--to` may also resolve to multiple revisions; each side is then treated as if its revisions were squashed into a single revision first. For example, if revisions `A::B` were rebased and modified to `C::D`, then `jj interdiff --from A::B --to C::D` shows how the changes evolved. Multiple heads and/or roots are supported, but gaps in the revsets are not supported (e.g. `--from 'A|C'` in a linear chain `A::C`).
+
+To see the changes throughout the whole evolution of a single change instead, use `jj evolog --patch`.
 
 **Usage:** `jj interdiff [OPTIONS] <--from <REVSET>|--to <REVSET>> [FILESETS]...`
 
@@ -2179,8 +2188,8 @@ To see the changes throughout the whole evolution of a change instead of between
 
 ###### **Options:**
 
-* `-f`, `--from <REVSET>` — The first revision to compare (default: @)
-* `-t`, `--to <REVSET>` — The second revision to compare (default: @)
+* `-f`, `--from <REVSET>` — The first revision(s) to compare (default: @)
+* `-t`, `--to <REVSET>` — The second revision(s) to compare (default: @)
 * `-s`, `--summary` — For each path, show only whether it was modified, added, or deleted
 * `--stat` — Show a histogram of the changes
 * `--types` — For each path, show only its type before and after
@@ -2235,6 +2244,8 @@ The working-copy commit is indicated by a `@` symbol in the graph. [Immutable re
 * `-T`, `--template <TEMPLATE>` — Render each revision using the given template
 
    Run `jj log -T` to list the built-in templates.
+
+   For shareable bug reports, use `jj log -T builtin_log_redacted`.
 
    All 0-argument methods of the [`Commit` type][Commit] are available as keywords in the template expression. See [`jj help -k templates`][templates] for more information.
 
@@ -3068,7 +3079,9 @@ By default, `jj redo` refuses to redo an undo-operation that was performed in an
 
 Resolve conflicted files with an external merge tool
 
-Only conflicts that can be resolved with a 3-way merge are supported. See docs for merge tool configuration instructions. External merge tools will be invoked for each conflicted file one-by-one until all conflicts are resolved. To stop resolving conflicts, exit the merge tool without making any changes.
+Only conflicts that can be resolved with a 3-way merge are supported by most merge tools. See docs for merge tool configuration instructions. External merge tools will be invoked for each conflicted file one-by-one until all conflicts are resolved. To stop resolving conflicts, exit the merge tool without making any changes.
+
+The built-in `:editor` tool opens the conflicted file with conflict markers in your text editor (`ui.editor`). Conflicts with any number of sides are supported, and conflict markers left in the file are kept as a partially resolved conflict.
 
 Note that conflicts can also be resolved without using this command. You may edit the conflict markers in the conflicted file directly with a text editor.
 
@@ -3086,7 +3099,7 @@ Note that conflicts can also be resolved without using this command. You may edi
 * `-l`, `--list` — Instead of resolving conflicts, list all the conflicts
 * `--tool <NAME>` — Specify 3-way merge tool to be used
 
-   The built-in merge tools `:ours` and `:theirs` can be used to choose side #1 and side #2 of the conflict respectively.
+   The built-in merge tool `:editor` opens the conflict markers in your text editor. The built-in merge tools `:ours` and `:theirs` can be used to choose side #1 and side #2 of the conflict respectively.
 
 
 
@@ -3203,9 +3216,12 @@ $ jj run -j 4 -- pre-commit run .github/pre-commit.yaml
    This option permits running on immutable commits without passing `--ignore-immutable`.
 * `--ignore-errors` — Continue with remaining revisions when a command's exit code indicates failure
 
-   Any changes made by a failed command will not be saved, but changes from successful commands are still applied atomically at the end.
+   Any changes made by a failed command will not be saved (unless --keep-changes is specified), but changes from successful commands are still applied atomically at the end.
 
-   The exit code from any failed command will not impact the exit code of `jj run` itself.
+   If a command fails, keep its changes and continue with the remaining revisions. `jj run` exits with an error if any command failed, unless --ignore-errors is also specified.
+* `--keep-changes` — Keep any changes made by the command, even on failure
+
+   Any changes made by a failed command will be kept as if the command succeeded. However, the exit code of the failed command will still impact the exit code of `jj run`.
 * `--sparse-patterns <SPARSE_PATTERNS>` — How to handle sparse patterns when running the command. This is controlled per `jj run` invocation.
 
    If sparse patterns were inherited in a run and a subsequent run is passed `--sparse-args full`, but no `--clean`, then the command will run in fully materialized workspace together with all artifacts left from the previous run.
@@ -3460,13 +3476,13 @@ achieved with `jj new`.
 
 Move changes from a revision into another revision
 
-Without any options, moves the changes from the working-copy revision to the parent revision.
+Without any options, moves the changes from the working-copy revision to the parent revision (equivalent to `-r @`).
 
 With the `-r` option, moves the changes from the specified revision to the parent revision. Fails if there are several parent revisions (i.e., the given revision is a merge).
 
 With the `--from` and/or `--into` options, moves changes from/to the given revisions. If either is left out, it defaults to the working-copy commit. For example, `jj squash --into @--` moves changes from the working-copy commit to the grandparent.
 
-If, after moving changes out, the source revision is empty compared to its parent(s), and `--keep-emptied` is not set, it will be abandoned. Without `--interactive` or paths, the source revision will always be empty.
+If, after moving changes out, the source revision is empty compared to its parent(s), and `--keep-emptied` is not given, it will be abandoned. Without `--interactive` or paths, the source revision will always be empty.
 
 If the source was abandoned and both the source and destination had a non-empty description, you will be asked for the combined description. If either was empty, then the other one will be used.
 
@@ -3486,20 +3502,30 @@ An alternative squashing UI is available via the `-o`, `-A`, and `-B` options. U
 
 ###### **Options:**
 
-* `-r`, `--revision <REVSET>` — Revision to squash into its parent (default: @). Incompatible with the experimental `-o`/`-A`/`-B` options
-* `-f`, `--from <REVSETS>` — Revision(s) to squash from (default: @)
-* `-t`, `--into <REVSET>` [alias: `to`] — Revision to squash into (default: @)
+* `-r`, `--revision <REVSET>` — Revision to squash into its parent (default: @)
+
+   Incompatible with the experimental `-o`/`-A`/`-B` options.
+* `-f`, `--from <REVSETS>` — Revision(s) to squash from (default: @ if `-r` isn't given)
+* `-t`, `--into <REVSET>` [alias: `to`] — Revision to squash into (default: @ if `-r` isn't given)
+
+   Incompatible with the experimental `-o`/`-A`/`-B` options.
 * `-o`, `--onto <REVSETS>` [alias: `destination`] — (Experimental) The revision(s) to use as parent for the new commit (can be repeated to create a merge commit)
+
+   Incompatible with the `-r` or `--into` flags.
 * `-A`, `--insert-after <REVSETS>` [alias: `after`] — (Experimental) The revision(s) to insert the new commit after (can be repeated to create a merge commit)
+
+   Incompatible with the `-r` or `--into` flags.
 * `-B`, `--insert-before <REVSETS>` [alias: `before`] — (Experimental) The revision(s) to insert the new commit before (can be repeated to create a merge commit)
-* `-m`, `--message <MESSAGE>` — The description to use for squashed revision (don't open editor)
+
+   Incompatible with the `-r` or `--into` flags.
+* `-m`, `--message <MESSAGE>` — The description to use for the squashed revision (don't open editor)
 * `-u`, `--use-destination-message` — Use the description of the destination revision and discard the description(s) of the source revision(s)
-* `--editor` — Open an editor to edit the change description
+* `--editor` — Open an editor to edit the description of the squashed revision
 
    Forces an editor to open when using `--message` to allow the message to be edited afterwards.
 * `-i`, `--interactive` — Interactively choose which parts to squash
-* `--tool <NAME>` — Specify diff editor to be used (implies --interactive)
-* `-k`, `--keep-emptied` — The source revision will not be abandoned
+* `--tool <NAME>` — The diff editor to use (implies --interactive)
+* `-k`, `--keep-emptied` — Do not abandon source revisions that become empty
 
 
 
@@ -3769,13 +3795,13 @@ Commands relating to the backend used in the current repo
 
 ###### **Subcommands:**
 
-* `name` — Print the name of the backend used in the current repo
+* `name` — Print the name of the commit backend used in the current repo
 
 
 
 ## `jj util backend name`
 
-Print the name of the backend used in the current repo
+Print the name of the commit backend used in the current repo
 
 **Usage:** `jj util backend name`
 
@@ -4062,7 +4088,7 @@ By default, the new workspace inherits the sparse patterns of the current worksp
    To override the default, which is the basename of the destination directory.
 * `-r`, `--revision <REVSETS>` — A list of parent revisions for the working-copy commit of the newly created workspace. You may specify nothing, or any number of parents.
 
-   If no revisions are specified, the new workspace will be created, and its working-copy commit will exist on top of the parent(s) of the working-copy commit in the current workspace, i.e. they will share the same parent(s).
+   If no revisions are specified, this defaults to the `revsets.workspace-add` setting, or `heads(::@ & immutable())` if it is not set. The revset is evaluated in the current workspace, so with the default setting, the new working-copy commit will be created on top of the closest immutable ancestors of the current working-copy commit. That way, the workspaces don't share any mutable commits, which reduces the risk of making one of them stale or causing divergence when rewriting commits from the other.
 
    If any revisions are specified, the new workspace will be created, and the new working-copy commit will be created with all these revisions as parents, i.e. the working-copy commit will exist as if you had run `jj new r1 r2 r3 ...`.
 * `-m`, `--message <MESSAGE>` — The change description to use

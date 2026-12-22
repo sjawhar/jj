@@ -14,7 +14,6 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::future;
 use std::io;
 use std::io::Write as _;
 use std::iter;
@@ -48,7 +47,6 @@ use jj_lib::refs::RefPushAction;
 use jj_lib::refs::classify_ref_push_action;
 use jj_lib::repo::Repo;
 use jj_lib::revset;
-use jj_lib::revset::ResolvedRevsetExpression;
 use jj_lib::revset::RevsetContainingFn;
 use jj_lib::revset::RevsetDiagnostics;
 use jj_lib::revset::RevsetEvaluationError;
@@ -103,8 +101,7 @@ use crate::ui::Ui;
 /// current state matches what Jujutsu last fetched.
 ///
 /// Unlike in Git, the remote to push to is not derived from the tracked remote
-/// bookmarks. Use `--remote` to select the remote Git repository by name. There
-/// is no option to push to multiple remotes.
+/// bookmarks. Use `--remote` to select the remote Git repositories.
 ///
 /// Before the command actually moves, creates, or deletes a remote bookmark, it
 /// makes several [safety checks]. If there is a problem, you may need to run
@@ -325,70 +322,28 @@ pub async fn cmd_git_push(
     let mut tx = workspace_command.start_transaction();
     let mut by_remote = Vec::with_capacity(matching_remotes.len());
 
-    if args.all {
+    if args.all || args.tracked || args.deleted {
         let workspace_helper = tx.base_workspace_helper();
 
         let params = ClassifyParams {
-            allow_new: true, // implied by --all
+            allow_new: true, // implied by --all, doesn't matter for --tracked and --deleted
             allow_delete: args.deleted,
         };
 
         for remote in matching_remotes {
-            let mut commits_validator = CommitsValidator::new(ui, workspace_helper, remote, args)?;
+            let mut commits_validator =
+                CommitsValidator::new(ui, workspace_helper, remote, args).await?;
 
             let ref_updates = classify_tags_and_bookmark_updates(
                 ui,
                 workspace_helper,
                 &mut commits_validator,
                 remote,
-                |_targets| true,
-                params,
-            )
-            .await?;
-
-            by_remote.push((remote, ref_updates));
-        }
-    } else if args.tracked {
-        let workspace_helper = tx.base_workspace_helper();
-
-        let params = ClassifyParams {
-            allow_new: true, // doesn't matter
-            allow_delete: args.deleted,
-        };
-
-        for remote in matching_remotes {
-            let mut commits_validator = CommitsValidator::new(ui, workspace_helper, remote, args)?;
-
-            let ref_updates = classify_tags_and_bookmark_updates(
-                ui,
-                workspace_helper,
-                &mut commits_validator,
-                remote,
-                |targets| targets.remote_ref.is_tracked(),
-                params,
-            )
-            .await?;
-
-            by_remote.push((remote, ref_updates));
-        }
-    } else if args.deleted {
-        let workspace_helper = tx.base_workspace_helper();
-
-        // There shouldn't be new heads to push, but we run validation for consistency.
-        let params = ClassifyParams {
-            allow_new: true, // doesn't matter
-            allow_delete: true,
-        };
-
-        for remote in matching_remotes {
-            let mut commits_validator = CommitsValidator::new(ui, workspace_helper, remote, args)?;
-
-            let ref_updates = classify_tags_and_bookmark_updates(
-                ui,
-                workspace_helper,
-                &mut commits_validator,
-                remote,
-                |targets| targets.local_target.is_absent(),
+                |targets| {
+                    args.all
+                        || (args.tracked && targets.remote_ref.is_tracked())
+                        || (args.deleted && targets.local_target.is_absent())
+                },
                 params,
             )
             .await?;
@@ -504,7 +459,7 @@ pub async fn cmd_git_push(
             }
 
             let mut commits_validator =
-                CommitsValidator::new(ui, tx.base_workspace_helper(), remote, args)?;
+                CommitsValidator::new(ui, tx.base_workspace_helper(), remote, args).await?;
             // Error out if explicitly-specified targets can't be pushed.
             commits_validator
                 .validate_updates(&ref_updates)
@@ -556,36 +511,56 @@ pub async fn cmd_git_push(
         }
     }
 
-    if by_remote
-        .iter()
-        .all(|(_, ref_updates)| ref_updates.bookmarks.is_empty() && ref_updates.tags.is_empty())
-    {
-        writeln!(ui.status(), "Nothing changed.")?;
-        return Ok(());
-    }
+    // Suppress status messages for remotes with no changes.
+    by_remote.retain(|(_, ref_updates)| {
+        !ref_updates.bookmarks.is_empty() || !ref_updates.tags.is_empty()
+    });
 
-    if !args.dry_run && tx.settings().get_bool("git.sign-on-push")? {
+    if !args.dry_run {
         let to_push_exprs = by_remote
             .iter()
             .map(|(remote, ref_updates)| ready_to_push_revset_expression(&tx, remote, ref_updates))
             .collect_vec();
 
-        by_remote = sign_commits_before_push(
+        let (signed_by_remote, num_signed) = sign_commits_before_push(
             ui,
             &mut tx,
             UserRevsetExpression::union_all(&to_push_exprs),
             by_remote,
         )
         .await?;
+        by_remote = signed_by_remote;
+
+        // Signing rewrites the commits that are about to be pushed, so
+        // without a dedicated transaction a failed push (e.g. an ssh
+        // authentication failure) would discard the signatures and signing
+        // would have to be redone on the next attempt.
+        if num_signed > 0 {
+            // Bookmarks created by --change/--named belong to the push
+            // attempt, not to the signing. Move them to the push transaction
+            // so a failed push still rolls them back.
+            let created_bookmark_targets = tx
+                .repo()
+                .view()
+                .local_bookmarks()
+                .filter(|(name, _)| tx.base_repo().view().get_local_bookmark(name).is_absent())
+                .map(|(name, target)| (name.to_owned(), target.clone()))
+                .collect_vec();
+            for (name, _) in &created_bookmark_targets {
+                tx.repo_mut()
+                    .set_local_bookmark_target(name, RefTarget::absent());
+            }
+            // Commit the current transaction as a sign-only transaction,
+            // then open a new transaction for the push itself.
+            tx.finish(ui, "sign commits before push").await?;
+            tx = workspace_command.start_transaction();
+            for (name, target) in created_bookmark_targets {
+                tx.repo_mut().set_local_bookmark_target(&name, target);
+            }
+        }
     }
 
-    let git_settings = GitSettings::from_settings(tx.settings())?;
-    let options = GitPushOptions {
-        remote_push_options: args.option.clone(),
-    };
-    let mut all_ok = true;
-    let mut some_exported = false;
-
+    let mut total_ref_updates = 0;
     for (remote, ref_updates) in &by_remote {
         if let Some(mut formatter) = ui.status_formatter() {
             writeln!(
@@ -596,10 +571,36 @@ pub async fn cmd_git_push(
             print_commits_ready_to_push(formatter.as_mut(), tx.repo(), ref_updates).await?;
         }
 
-        if args.dry_run {
-            continue;
-        }
+        total_ref_updates += ref_updates.bookmarks.len();
+        total_ref_updates += ref_updates.tags.len();
+    }
 
+    if args.dry_run {
+        writeln!(ui.status(), "Dry-run requested, not pushing.")?;
+        return Ok(());
+    }
+
+    // If `git.confirm-before-push` is set to `on-multiple`, we only prompt
+    // the user when more than one bookmark or tag are pushed at the same time.
+    let needs_confirm = match tx.settings().get("git.confirm-before-push")? {
+        PushConfirmChoice::Always => true,
+        PushConfirmChoice::Never => false,
+        PushConfirmChoice::OnMultiple => total_ref_updates > 1,
+    };
+
+    if needs_confirm && !ui.prompt_yes_no("Continue?", Some(false))? {
+        writeln!(ui.status(), "Aborting; nothing was changed.")?;
+        return Ok(());
+    }
+
+    let git_settings = GitSettings::from_settings(tx.settings())?;
+    let options = GitPushOptions {
+        remote_push_options: args.option.clone(),
+    };
+    let mut all_ok = true;
+    let mut some_pushed = false;
+
+    for (remote, ref_updates) in &by_remote {
         let push_stats = git::push_refs(
             tx.repo_mut(),
             git_settings.to_subprocess_options(),
@@ -612,21 +613,15 @@ pub async fn cmd_git_push(
         print_push_stats(ui, &push_stats)?;
 
         all_ok &= push_stats.all_ok();
-        some_exported |= push_stats.some_exported();
-    }
-
-    if args.dry_run {
-        writeln!(ui.status(), "Dry-run requested, not pushing.")?;
-        return Ok(());
+        some_pushed |= !push_stats.pushed.is_empty();
     }
 
     // TODO: On partial success, locally-created --change/--named bookmarks will
     // be committed. It's probably better to remove failed local bookmarks.
-    if all_ok || some_exported {
+    if all_ok || some_pushed {
         let description = {
             let remotes = match &*by_remote {
                 [(remote, _)] => format!("git remote {remote}", remote = remote.as_symbol()),
-                // by_remote is not empty
                 _ => format!(
                     "git remotes {remotes}",
                     remotes = by_remote
@@ -660,6 +655,21 @@ pub async fn cmd_git_push(
     } else {
         Err(user_error("Failed to push some bookmarks"))
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PushConfirmChoice {
+    /// Always ask for confirmation before pushing
+    Always,
+    /// Never prompt the user before pushing
+    Never,
+    /// Only prompt if more than one bookmark/tag is about to be pushed
+    ///
+    /// If more than one bookmark or tag is moved in the same push, it is
+    /// possible that some of them were unintentional, so we should give the
+    /// user a chance to correct their mistake.
+    OnMultiple,
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -781,35 +791,34 @@ impl RejectedCommitReason {
 struct CommitsValidator<'repo> {
     repo: &'repo dyn Repo,
     known_heads: Vec<CommitId>,
-    immutable_heads: Arc<ResolvedRevsetExpression>,
     private_commits: Option<(String, Box<RevsetContainingFn<'static>>)>,
     allow_empty_description: bool,
     allow_conflicts: bool,
 }
 
 impl<'repo> CommitsValidator<'repo> {
-    fn new(
+    async fn new(
         ui: &Ui,
         workspace_helper: &'repo WorkspaceCommandHelper,
         remote: &RemoteName,
         args: &GitPushArgs,
     ) -> Result<Self, CommandError> {
         let repo = workspace_helper.repo().as_ref();
-        let known_heads = repo
-            .view()
-            .remote_bookmarks(remote)
-            .flat_map(|(_, old_head)| old_head.target.present_adds())
-            .cloned()
-            .collect();
-        let immutable_heads = workspace_helper
-            .attach_revset_evaluator(workspace_helper.env().immutable_heads_expression().clone())
-            .resolve()?;
+        let known_heads = itertools::chain(
+            repo.view().remote_bookmarks(remote),
+            repo.view().remote_tags(remote),
+        )
+        .flat_map(|(_, old_head)| old_head.target.present_adds())
+        .cloned()
+        .chain([repo.store().root_commit_id().clone()])
+        .collect();
         let private_commits = if !args.allow_private {
             let settings = workspace_helper.settings();
             let revset_str = settings.get_string("git.private-commits")?;
             let is_private = workspace_helper
                 .parse_revset(ui, &RevisionArg::from(revset_str.clone()))?
-                .evaluate()?
+                .evaluate()
+                .await?
                 .containing_fn();
             Some((revset_str, is_private))
         } else {
@@ -818,7 +827,6 @@ impl<'repo> CommitsValidator<'repo> {
         Ok(Self {
             repo,
             known_heads,
-            immutable_heads,
             private_commits,
             allow_empty_description: args.allow_empty_description,
             allow_conflicts: args.allow_conflicts,
@@ -847,7 +855,6 @@ impl<'repo> CommitsValidator<'repo> {
         new_heads: &[CommitId],
     ) -> Result<Result<(), RejectedCommitReason>, RevsetEvaluationError> {
         let new_commits = RevsetExpression::commits(self.known_heads.clone())
-            .union(&self.immutable_heads)
             .range(&RevsetExpression::commits(new_heads.to_vec()));
         let mut commit_stream = new_commits
             .evaluate(self.repo)?
@@ -915,26 +922,26 @@ fn ready_to_push_revset_expression(
 /// Warns about commits that need a signature but are immutable.
 ///
 /// Returns the updated list of bookmark names and corresponding
-/// [`BookmarkPushUpdate`]s.
+/// [`BookmarkPushUpdate`]s, and the number of signed commits.
 async fn sign_commits_before_push<'a>(
     ui: &Ui,
     tx: &mut WorkspaceCommandTransaction<'_>,
     commits_to_push: Arc<UserRevsetExpression>,
     by_remote: Vec<(&'a RemoteName, GitPushRefTargets)>,
-) -> Result<Vec<(&'a RemoteName, GitPushRefTargets)>, CommandError> {
-    let mut sign_settings = tx.settings().sign_settings();
-    sign_settings.behavior = SignBehavior::Own;
-    // TODO: make filter condition configurable by revset?
-    let needs_signing = |commit: &Commit| {
-        future::ready(!commit.is_signed() && sign_settings.should_sign(commit.store_commit()))
-    };
-
+) -> Result<(Vec<(&'a RemoteName, GitPushRefTargets)>, usize), CommandError> {
     let workspace_helper = tx.base_workspace_helper();
+    let settings = tx.settings();
+    let sign_on_push = workspace_helper.parse_revset(
+        ui,
+        &RevisionArg::from(settings.get_string("revsets.git-sign-on-push")?),
+    )?;
+    let needs_signing = commits_to_push.intersection(sign_on_push.expression());
+
     let immutable = workspace_helper.env().immutable_expression();
     let skipped: Vec<Commit> = workspace_helper
-        .attach_revset_evaluator(commits_to_push.intersection(&immutable))
-        .evaluate_to_commits()?
-        .try_filter(needs_signing)
+        .attach_revset_evaluator(needs_signing.intersection(&immutable))
+        .evaluate_to_commits()
+        .await?
         .take(11)
         .try_collect()
         .await?;
@@ -957,14 +964,14 @@ async fn sign_commits_before_push<'a>(
     }
 
     let commit_ids: IndexSet<CommitId> = workspace_helper
-        .attach_revset_evaluator(commits_to_push.minus(&immutable))
-        .evaluate_to_commits()?
-        .try_filter(needs_signing)
+        .attach_revset_evaluator(needs_signing.minus(&immutable))
+        .evaluate_to_commits()
+        .await?
         .map_ok(|commit| commit.id().clone())
         .try_collect()
         .await?;
     if commit_ids.is_empty() {
-        return Ok(by_remote);
+        return Ok((by_remote, 0));
     }
 
     let mut old_to_new_commits_map: HashMap<CommitId, CommitId> = HashMap::new();
@@ -986,13 +993,14 @@ async fn sign_commits_before_push<'a>(
                     if commit_ids.contains(&old_commit_id) {
                         let commit = rewriter
                             .reparent()
-                            .set_sign_behavior(sign_settings.behavior)
+                            .await
+                            .set_sign_behavior(SignBehavior::Force)
                             .write()
                             .await?;
                         old_to_new_commits_map.insert(old_commit_id, commit.id().clone());
                     } else {
                         num_rebased_descendants += 1;
-                        let commit = rewriter.reparent().write().await?;
+                        let commit = rewriter.reparent().await.write().await?;
                         old_to_new_commits_map.insert(old_commit_id, commit.id().clone());
                     }
                     Ok(())
@@ -1035,7 +1043,7 @@ async fn sign_commits_before_push<'a>(
         }
     }
 
-    Ok(by_remote)
+    Ok((by_remote, commit_ids.len()))
 }
 
 async fn print_commits_ready_to_push(
@@ -1445,7 +1453,8 @@ async fn find_default_target_revisions(
     );
     let commit_ids = workspace_command
         .attach_revset_evaluator(expression)
-        .evaluate_to_commit_ids()?
+        .evaluate_to_commit_ids()
+        .await?
         .peekable();
     let mut commit_ids = std::pin::pin!(commit_ids);
     if commit_ids.as_mut().peek().await.is_none() {
@@ -1470,7 +1479,7 @@ async fn find_target_revisions(
             &RevsetExpression::bookmarks(StringExpression::all())
                 .union(&RevsetExpression::tags(StringExpression::all())),
         );
-        let commit_ids = expression.evaluate_to_commit_ids()?.peekable();
+        let commit_ids = expression.evaluate_to_commit_ids().await?.peekable();
         let mut commit_ids = std::pin::pin!(commit_ids);
         if commit_ids.as_mut().as_mut().peek().await.is_none() {
             writeln!(

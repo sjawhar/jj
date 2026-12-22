@@ -20,20 +20,23 @@ use std::time::SystemTime;
 
 use futures::TryStreamExt as _;
 use itertools::Itertools as _;
-use jj_lib::backend::CommitId;
-use jj_lib::config::ConfigLayer;
-use jj_lib::config::ConfigSource;
+use jj_config::config::ConfigLayer;
+use jj_config::config::ConfigSource;
+use jj_config::settings::UserSettings;
+use jj_core::backend::CommitId;
+use jj_core::index::Index;
+use jj_core::object_id::ObjectId as _;
+use jj_core::op_store::OperationId;
+use jj_core::op_walk::walk_ancestors;
+use jj_core::op_walk::walk_ancestors_range;
+use jj_core::operation::Operation;
+use jj_core::ref_name::WorkspaceName;
 use jj_lib::evolution::walk_predecessors;
-use jj_lib::index::Index;
-use jj_lib::object_id::ObjectId as _;
-use jj_lib::op_store::OperationId;
 use jj_lib::op_walk;
 use jj_lib::op_walk::OpsetEvaluationError;
 use jj_lib::op_walk::OpsetResolutionError;
-use jj_lib::operation::Operation;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo;
-use jj_lib::settings::UserSettings;
 use pollster::FutureExt as _;
 use testutils::CommitBuilderExt as _;
 use testutils::TestRepo;
@@ -107,7 +110,7 @@ fn test_consecutive_operations() -> TestResult {
     assert_ne!(op_id1, op_id0);
     assert_eq!(list_dir(&op_heads_dir), vec![op_id1.hex()]);
 
-    let repo = repo.reload_at_head().block_on()?;
+    let repo = repo.reload_at_head(None).block_on()?;
     let mut tx2 = repo.start_transaction();
     write_random_commit(tx2.repo_mut());
     let op_id2 = tx2
@@ -122,7 +125,7 @@ fn test_consecutive_operations() -> TestResult {
 
     // Reloading the repo makes no difference (there are no conflicting operations
     // to resolve).
-    let _repo = repo.reload_at_head().block_on()?;
+    let _repo = repo.reload_at_head(None).block_on()?;
     assert_eq!(list_dir(&op_heads_dir), vec![op_id2.hex()]);
     Ok(())
 }
@@ -168,12 +171,41 @@ fn test_concurrent_operations() -> TestResult {
     assert_eq!(actual_heads_on_disk, expected_heads_on_disk);
 
     // Reloading the repo causes the operations to be merged
-    let repo = repo.reload_at_head().block_on()?;
+    let repo = repo
+        .reload_at_head(Some(WorkspaceName::DEFAULT))
+        .block_on()?;
     let merged_op_id = repo.op_id().clone();
     assert_ne!(merged_op_id, op_id0);
     assert_ne!(merged_op_id, op_id1);
     assert_ne!(merged_op_id, op_id2);
     assert_eq!(list_dir(&op_heads_dir), vec![merged_op_id.hex()]);
+    Ok(())
+}
+
+#[test]
+fn test_concurrent_operations_with_same_end_time() -> TestResult {
+    // Concurrent operations that end at the same time are merged in the order of
+    // their ids, so that the merge doesn't depend on the order the heads were
+    // found in.
+    let settings = stable_op_id_settings();
+    for _ in 0..10 {
+        let test_repo = TestRepo::init_with_settings(&settings);
+        let repo = &test_repo.repo;
+
+        let mut tx1 = repo.start_transaction();
+        write_random_commit(tx1.repo_mut());
+        let op_id1 = tx1.commit("transaction 1").block_on()?.op_id().clone();
+        let mut tx2 = repo.start_transaction();
+        write_random_commit(tx2.repo_mut());
+        let op_id2 = tx2.commit("transaction 2").block_on()?.op_id().clone();
+
+        let repo = repo
+            .reload_at_head(Some(WorkspaceName::DEFAULT))
+            .block_on()?;
+        let mut expected_parent_ids = vec![op_id1, op_id2];
+        expected_parent_ids.sort();
+        assert_eq!(repo.operation().parent_ids(), expected_parent_ids);
+    }
     Ok(())
 }
 
@@ -203,11 +235,13 @@ fn test_isolation() -> TestResult {
 
     let rewrite1 = mut_repo1
         .rewrite_commit(&initial)
+        .block_on()
         .set_description("rewrite1")
         .write_unwrap();
     mut_repo1.rebase_descendants().block_on()?;
     let rewrite2 = mut_repo2
         .rewrite_commit(&initial)
+        .block_on()
         .set_description("rewrite2")
         .write_unwrap();
     mut_repo2.rebase_descendants().block_on()?;
@@ -227,7 +261,9 @@ fn test_isolation() -> TestResult {
     tx2.commit("transaction 2").block_on()?;
     assert_heads(repo.as_ref(), vec![initial.id()]);
     // After reload, the base repo sees both rewrites.
-    let repo = repo.reload_at_head().block_on()?;
+    let repo = repo
+        .reload_at_head(Some(WorkspaceName::DEFAULT))
+        .block_on()?;
     assert_heads(repo.as_ref(), vec![rewrite1.id(), rewrite2.id()]);
     Ok(())
 }
@@ -243,6 +279,7 @@ fn test_stored_commit_predecessors() -> TestResult {
     let commit2 = tx
         .repo_mut()
         .rewrite_commit(&commit1)
+        .block_on()
         .set_description("rewritten")
         .write_unwrap();
     tx.repo_mut().rebase_descendants().block_on()?;
@@ -505,6 +542,7 @@ fn test_reparent_discarding_predecessors() -> TestResult {
     let commit_a1 = tx
         .repo_mut()
         .rewrite_commit(&commit_a0)
+        .block_on()
         .set_description("a1")
         .write_unwrap();
     tx.repo_mut().rebase_descendants().block_on()?;
@@ -523,6 +561,7 @@ fn test_reparent_discarding_predecessors() -> TestResult {
     let commit_a2 = tx
         .repo_mut()
         .rewrite_commit(&commit_a1)
+        .block_on()
         .set_description("a2")
         .write_unwrap();
     tx.repo_mut().rebase_descendants().block_on()?;
@@ -851,14 +890,11 @@ fn test_walk_ancestors() -> TestResult {
     }
 
     fn collect_ancestors(head_ops: &[Operation]) -> Vec<Operation> {
-        op_walk::walk_ancestors(head_ops)
-            .try_collect()
-            .block_on()
-            .unwrap()
+        walk_ancestors(head_ops).try_collect().block_on().unwrap()
     }
 
     fn collect_ancestors_range(head_ops: &[Operation], root_ops: &[Operation]) -> Vec<Operation> {
-        op_walk::walk_ancestors_range(head_ops, root_ops)
+        walk_ancestors_range(head_ops, root_ops)
             .try_collect()
             .block_on()
             .unwrap()

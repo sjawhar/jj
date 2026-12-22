@@ -49,16 +49,19 @@ pub(crate) async fn cmd_simplify_parents(
             .get_string("revsets.simplify-parents")?;
         workspace_command
             .parse_revset(ui, &RevisionArg::from(revs))?
-            .resolve()?
+            .resolve()
+            .await?
     } else {
         workspace_command
             .parse_union_revsets(ui, &args.source)?
-            .resolve()?
+            .resolve()
+            .await?
             .descendants()
             .union(
                 &workspace_command
                     .parse_union_revsets(ui, &args.revisions)?
-                    .resolve()?,
+                    .resolve()
+                    .await?,
             )
     };
     workspace_command.check_rewritable_expr(&revs).await?;
@@ -89,7 +92,7 @@ pub(crate) async fn cmd_simplify_parents(
             let num_new_heads = rewriter.new_parents().len();
 
             if rewriter.parents_changed() {
-                rewriter.reparent().write().await?;
+                rewriter.reparent().await.write().await?;
 
                 if num_new_heads < num_old_heads {
                     simplified_commits += 1;

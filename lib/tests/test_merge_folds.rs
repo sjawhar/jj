@@ -33,6 +33,7 @@ use std::fmt::Write as _;
 use std::panic;
 use std::sync::Arc;
 
+use futures::StreamExt as _;
 use itertools::Itertools as _;
 use jj_lib::backend::TreeValue;
 use jj_lib::commit::Commit;
@@ -160,7 +161,7 @@ fn case(repo: &TestRepo, seed: u64) -> TestResult<(Arc<ReadonlyRepo>, Vec<Commit
 fn line(tree: &MergedTree) -> TestResult<String> {
     let mut out = tree.tree_ids().iter().map(|id| id.hex()).join(",");
     write!(out, " {:?}", tree.labels()).unwrap();
-    for (path, value) in tree.conflicts() {
+    for (path, value) in tree.conflicts().collect::<Vec<_>>().block_on() {
         let value = value?;
         write!(out, " {}=[", path.as_internal_file_string()).unwrap();
         let terms = value

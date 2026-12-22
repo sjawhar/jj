@@ -52,7 +52,8 @@ pub async fn cmd_unsign(
 
     let target_expr = workspace_command
         .parse_union_revsets(ui, &args.revisions)?
-        .resolve()?;
+        .resolve()
+        .await?;
     workspace_command
         .check_rewritable_expr(&target_expr)
         .await?;
@@ -82,13 +83,14 @@ pub async fn cmd_unsign(
 
                 if to_unsign.contains(&old_commit) {
                     let new_commit = commit_builder
+                        .await
                         .set_sign_behavior(SignBehavior::Drop)
                         .write()
                         .await?;
 
                     unsigned_commits.push(new_commit);
                 } else {
-                    commit_builder.write().await?;
+                    commit_builder.await.write().await?;
                     num_reparented += 1;
                 }
                 Ok(())

@@ -15,7 +15,6 @@
 //! Template environment for `jj log`, `jj evolog` and similar.
 
 use std::any::Any;
-use std::cmp::Ordering;
 use std::cmp::max;
 use std::collections::HashMap;
 use std::fmt;
@@ -35,7 +34,6 @@ use jj_lib::backend::ChangeId;
 use jj_lib::backend::CommitId;
 use jj_lib::backend::MergedTreeValue;
 use jj_lib::backend::MergedTreeValueExt as _;
-use jj_lib::backend::Timestamp;
 use jj_lib::backend::TreeValue;
 use jj_lib::commit::Commit;
 use jj_lib::conflict_labels::ConflictLabels;
@@ -73,6 +71,8 @@ use jj_lib::revset::Revset;
 use jj_lib::revset::RevsetContainingFn;
 use jj_lib::revset::RevsetDiagnostics;
 use jj_lib::revset::RevsetParseContext;
+use jj_lib::revset::RevsetParseError;
+use jj_lib::revset::RevsetStreamExt as _;
 use jj_lib::revset::UserRevsetExpression;
 use jj_lib::rewrite::rebase_to_dest_parent;
 use jj_lib::settings::UserSettings;
@@ -81,6 +81,11 @@ use jj_lib::signing::SignError;
 use jj_lib::signing::SignResult;
 use jj_lib::signing::Verification;
 use jj_lib::store::Store;
+use jj_lib::template_parser;
+use jj_lib::template_parser::ExpressionNode;
+use jj_lib::template_parser::TemplateDiagnostics;
+use jj_lib::template_parser::TemplateParseError;
+use jj_lib::template_parser::TemplateParseResult;
 use jj_lib::trailer;
 use jj_lib::trailer::Trailer;
 use jj_lib::ui_path::RepoPathUiConverter;
@@ -94,30 +99,20 @@ use crate::diff_util::DiffStatOptions;
 use crate::diff_util::DiffStats;
 use crate::formatter::Formatter;
 use crate::operation_templater;
-use crate::operation_templater::OperationTemplateBuildFnTable;
 use crate::operation_templater::OperationTemplateEnvironment;
-use crate::operation_templater::OperationTemplatePropertyKind;
-use crate::operation_templater::OperationTemplatePropertyVar;
 use crate::revset_util;
+use crate::revset_util::UserRevsetEvaluationError;
 use crate::template_builder;
-use crate::template_builder::BuildContext;
-use crate::template_builder::CoreTemplateBuildFnTable;
-use crate::template_builder::CoreTemplatePropertyKind;
-use crate::template_builder::CoreTemplatePropertyVar;
-use crate::template_builder::TemplateBuildFunctionFnMap;
-use crate::template_builder::TemplateBuildMethodFnMap;
 use crate::template_builder::TemplateLanguage;
+use crate::template_builder::TemplatePropertyKind;
+use crate::template_builder::TemplateSymbolTable;
 use crate::template_builder::expect_stringify_expression;
-use crate::template_builder::merge_fn_map;
-use crate::template_parser;
-use crate::template_parser::ExpressionNode;
-use crate::template_parser::FunctionCallNode;
-use crate::template_parser::TemplateDiagnostics;
-use crate::template_parser::TemplateParseError;
-use crate::template_parser::TemplateParseResult;
+use crate::template_builder::register_formattable_list_methods;
+use crate::template_builder::register_unformattable_list_methods;
+use crate::template_value::OpaqueTemplateValue;
+use crate::template_value::TemplateTypeRegistry;
+use crate::template_value::TemplateValue;
 use crate::templater;
-use crate::templater::BoxedAnyProperty;
-use crate::templater::BoxedSerializeProperty;
 use crate::templater::BoxedTemplateProperty;
 use crate::templater::Literal;
 use crate::templater::NoTemplateBooleanCast;
@@ -126,11 +121,12 @@ use crate::templater::Template;
 use crate::templater::TemplateFormatter;
 use crate::templater::TemplatePropertyError;
 use crate::templater::TemplatePropertyExt as _;
-use crate::templater::list_to_boolean;
-use crate::templater::option_to_boolean;
 
 pub trait CommitTemplateLanguageExtension {
-    fn build_fn_table<'repo>(&self) -> CommitTemplateBuildFnTable<'repo>;
+    fn register_symbols<'repo>(
+        &self,
+        table: &mut TemplateSymbolTable<'repo, CommitTemplateLanguage<'repo>>,
+    );
 
     fn build_cache_extensions(&self, extensions: &mut ExtensionsMap);
 }
@@ -151,7 +147,8 @@ pub struct CommitTemplateLanguage<'repo> {
     id_prefix_context: &'repo IdPrefixContext,
     immutable_expression: Arc<UserRevsetExpression>,
     conflict_marker_style: ConflictMarkerStyle,
-    build_fn_table: CommitTemplateBuildFnTable<'repo>,
+    type_registry: Rc<TemplateTypeRegistry>,
+    symbol_table: TemplateSymbolTable<'repo, Self>,
     keyword_cache: CommitKeywordCache,
     cache_extensions: ExtensionsMap,
 }
@@ -170,14 +167,18 @@ impl<'repo> CommitTemplateLanguage<'repo> {
         conflict_marker_style: ConflictMarkerStyle,
         extensions: &[impl AsRef<dyn CommitTemplateLanguageExtension>],
     ) -> Self {
-        let mut build_fn_table = CommitTemplateBuildFnTable::builtin();
-        let mut cache_extensions = ExtensionsMap::empty();
+        let mut type_registry = template_builder::new_core_type_registry();
+        operation_templater::register_types(&mut type_registry);
+        register_types(&mut type_registry);
+        let mut symbol_table = TemplateSymbolTable::builtin();
+        operation_templater::register_symbols(&mut symbol_table);
+        register_symbols(&mut symbol_table);
 
+        let mut cache_extensions = ExtensionsMap::empty();
         for extension in extensions {
-            build_fn_table.merge(extension.as_ref().build_fn_table());
-            extension
-                .as_ref()
-                .build_cache_extensions(&mut cache_extensions);
+            let extension = extension.as_ref();
+            extension.register_symbols(&mut symbol_table);
+            extension.build_cache_extensions(&mut cache_extensions);
         }
 
         CommitTemplateLanguage {
@@ -188,7 +189,8 @@ impl<'repo> CommitTemplateLanguage<'repo> {
             id_prefix_context,
             immutable_expression,
             conflict_marker_style,
-            build_fn_table,
+            type_registry: Rc::new(type_registry),
+            symbol_table,
             keyword_cache: CommitKeywordCache::default(),
             cache_extensions,
         }
@@ -211,8 +213,6 @@ impl<'repo> CommitTemplateLanguage<'repo> {
 }
 
 impl<'repo> TemplateLanguage<'repo> for CommitTemplateLanguage<'repo> {
-    type Property = CommitTemplatePropertyKind<'repo>;
-
     fn settings(&self) -> &UserSettings {
         self.repo.base_repo().settings()
     }
@@ -222,208 +222,12 @@ impl<'repo> TemplateLanguage<'repo> for CommitTemplateLanguage<'repo> {
         cwd
     }
 
-    fn build_function(
-        &self,
-        diagnostics: &mut TemplateDiagnostics,
-        build_ctx: &BuildContext<Self::Property>,
-        function: &FunctionCallNode,
-    ) -> TemplateParseResult<Self::Property> {
-        let table = &self.build_fn_table.core;
-        table.build_function(self, diagnostics, build_ctx, function)
+    fn type_registry(&self) -> &Rc<TemplateTypeRegistry> {
+        &self.type_registry
     }
 
-    fn build_method(
-        &self,
-        diagnostics: &mut TemplateDiagnostics,
-        build_ctx: &BuildContext<Self::Property>,
-        property: Self::Property,
-        function: &FunctionCallNode,
-    ) -> TemplateParseResult<Self::Property> {
-        let type_name = property.type_name();
-        match property {
-            CommitTemplatePropertyKind::Core(property) => {
-                let table = &self.build_fn_table.core;
-                table.build_method(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::Operation(property) => {
-                let table = &self.build_fn_table.operation;
-                table.build_method(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::Commit(property) => {
-                let table = &self.build_fn_table.commit_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::CommitOpt(property) => {
-                let inner_property = property.try_unwrap(type_name).into_dyn_wrapped();
-                self.build_method(diagnostics, build_ctx, inner_property, function)
-            }
-            CommitTemplatePropertyKind::CommitList(property) => {
-                let table = &self.build_fn_table.commit_list_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::CommitEvolutionEntry(property) => {
-                let table = &self.build_fn_table.commit_evolution_entry_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::CommitRef(property) => {
-                let table = &self.build_fn_table.commit_ref_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::CommitRefOpt(property) => {
-                let inner_property = property.try_unwrap(type_name).into_dyn_wrapped();
-                self.build_method(diagnostics, build_ctx, inner_property, function)
-            }
-            CommitTemplatePropertyKind::CommitRefList(property) => {
-                let table = &self.build_fn_table.commit_ref_list_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::WorkspaceRef(property) => {
-                let table = &self.build_fn_table.workspace_ref_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::WorkspaceRefOpt(property) => {
-                let inner_property = property.try_unwrap(type_name).into_dyn_wrapped();
-                self.build_method(diagnostics, build_ctx, inner_property, function)
-            }
-            CommitTemplatePropertyKind::WorkspaceRefList(property) => {
-                let table = &self.build_fn_table.workspace_ref_list_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::RefSymbol(property) => {
-                // Forward to String methods, but the type_name is "RefSymbol"
-                let table = &self.build_fn_table.core.string_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                let inner_property = property.map(|RefSymbolBuf(s)| s).into_dyn();
-                build(self, diagnostics, build_ctx, inner_property, function)
-            }
-            CommitTemplatePropertyKind::RefSymbolOpt(property) => {
-                let inner_property = property.try_unwrap(type_name).into_dyn_wrapped();
-                self.build_method(diagnostics, build_ctx, inner_property, function)
-            }
-            CommitTemplatePropertyKind::RepoPath(property) => {
-                let table = &self.build_fn_table.repo_path_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::RepoPathOpt(property) => {
-                let inner_property = property.try_unwrap(type_name).into_dyn_wrapped();
-                self.build_method(diagnostics, build_ctx, inner_property, function)
-            }
-            CommitTemplatePropertyKind::ChangeId(property) => {
-                let table = &self.build_fn_table.change_id_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::CommitId(property) => {
-                let table = &self.build_fn_table.commit_id_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::ShortestIdPrefix(property) => {
-                let table = &self.build_fn_table.shortest_id_prefix_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::TreeDiff(property) => {
-                let table = &self.build_fn_table.tree_diff_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::TreeDiffEntry(property) => {
-                let table = &self.build_fn_table.tree_diff_entry_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::TreeDiffEntryOpt(property) => {
-                let inner_property = property.try_unwrap(type_name).into_dyn_wrapped();
-                self.build_method(diagnostics, build_ctx, inner_property, function)
-            }
-            CommitTemplatePropertyKind::TreeDiffEntryList(property) => {
-                let table = &self.build_fn_table.tree_diff_entry_list_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::TreeEntry(property) => {
-                let table = &self.build_fn_table.tree_entry_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::TreeEntryOpt(property) => {
-                let inner_property = property.try_unwrap(type_name).into_dyn_wrapped();
-                self.build_method(diagnostics, build_ctx, inner_property, function)
-            }
-            CommitTemplatePropertyKind::TreeEntryList(property) => {
-                let table = &self.build_fn_table.tree_entry_list_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::TreeValue(property) => {
-                let table = &self.build_fn_table.tree_value_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::TreeValueOpt(property) => {
-                let inner_property = property.try_unwrap(type_name).into_dyn_wrapped();
-                self.build_method(diagnostics, build_ctx, inner_property, function)
-            }
-            CommitTemplatePropertyKind::DiffStats(property) => {
-                let table = &self.build_fn_table.diff_stats_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                // Strip off formatting parameters which are needed only for the
-                // default template output.
-                let property = property.map(|formatted| formatted.stats).into_dyn();
-                build(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::DiffStatEntry(property) => {
-                let table = &self.build_fn_table.diff_stat_entry_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::DiffStatEntryOpt(property) => {
-                let inner_property = property.try_unwrap(type_name).into_dyn_wrapped();
-                self.build_method(diagnostics, build_ctx, inner_property, function)
-            }
-            CommitTemplatePropertyKind::DiffStatEntryList(property) => {
-                let table = &self.build_fn_table.diff_stat_entry_list_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::CryptographicSignature(property) => {
-                let table = &self.build_fn_table.cryptographic_signature_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::CryptographicSignatureOpt(property) => {
-                let inner_property = property.try_unwrap(type_name).into_dyn_wrapped();
-                self.build_method(diagnostics, build_ctx, inner_property, function)
-            }
-            CommitTemplatePropertyKind::AnnotationLine(property) => {
-                let table = &self.build_fn_table.annotation_line_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::Trailer(property) => {
-                let table = &self.build_fn_table.trailer_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(self, diagnostics, build_ctx, property, function)
-            }
-            CommitTemplatePropertyKind::TrailerOpt(property) => {
-                let inner_property = property.try_unwrap(type_name).into_dyn_wrapped();
-                self.build_method(diagnostics, build_ctx, inner_property, function)
-            }
-            CommitTemplatePropertyKind::TrailerList(property) => {
-                let table = &self.build_fn_table.trailer_list_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(self, diagnostics, build_ctx, property, function)
-            }
-        }
+    fn symbol_table(&self) -> &TemplateSymbolTable<'repo, Self> {
+        &self.symbol_table
     }
 }
 
@@ -458,6 +262,25 @@ impl OperationTemplateEnvironment for CommitTemplateLanguage<'_> {
     }
 }
 
+impl OpaqueTemplateValue for Commit {}
+impl OpaqueTemplateValue for CommitEvolutionEntry {}
+impl OpaqueTemplateValue for Rc<CommitRef> {}
+impl OpaqueTemplateValue for WorkspaceRef {}
+impl OpaqueTemplateValue for RefSymbolBuf {}
+impl OpaqueTemplateValue for RepoPathBuf {}
+impl OpaqueTemplateValue for ChangeId {}
+impl OpaqueTemplateValue for CommitId {}
+impl OpaqueTemplateValue for ShortestIdPrefix {}
+impl OpaqueTemplateValue for TreeDiff {}
+impl OpaqueTemplateValue for TreeDiffEntry {}
+impl OpaqueTemplateValue for TreeEntry {}
+impl OpaqueTemplateValue for TreeValue {}
+impl OpaqueTemplateValue for DiffStatsFormatted {}
+impl OpaqueTemplateValue for DiffStatEntry {}
+impl OpaqueTemplateValue for CryptographicSignature {}
+impl OpaqueTemplateValue for AnnotationLine {}
+impl OpaqueTemplateValue for Trailer {}
+
 impl NoTemplateBooleanCast for Commit {}
 impl NoTemplateBooleanCast for CommitEvolutionEntry {}
 impl NoTemplateBooleanCast for Rc<CommitRef> {}
@@ -470,622 +293,172 @@ impl NoTemplateBooleanCast for ShortestIdPrefix {}
 impl NoTemplateBooleanCast for TreeDiff {}
 impl NoTemplateBooleanCast for TreeDiffEntry {}
 impl NoTemplateBooleanCast for TreeEntry {}
-impl NoTemplateBooleanCast for DiffStatsFormatted<'_> {}
+impl NoTemplateBooleanCast for TreeValue {}
+impl NoTemplateBooleanCast for DiffStatsFormatted {}
 impl NoTemplateBooleanCast for DiffStatEntry {}
 impl NoTemplateBooleanCast for CryptographicSignature {}
 impl NoTemplateBooleanCast for AnnotationLine {}
 impl NoTemplateBooleanCast for Trailer {}
 
-pub enum CommitTemplatePropertyKind<'repo> {
-    Core(CoreTemplatePropertyKind<'repo>),
-    Operation(OperationTemplatePropertyKind<'repo>),
-    Commit(BoxedTemplateProperty<'repo, Commit>),
-    CommitOpt(BoxedTemplateProperty<'repo, Option<Commit>>),
-    CommitList(BoxedTemplateProperty<'repo, Vec<Commit>>),
-    CommitEvolutionEntry(BoxedTemplateProperty<'repo, CommitEvolutionEntry>),
-    CommitRef(BoxedTemplateProperty<'repo, Rc<CommitRef>>),
-    CommitRefOpt(BoxedTemplateProperty<'repo, Option<Rc<CommitRef>>>),
-    CommitRefList(BoxedTemplateProperty<'repo, Vec<Rc<CommitRef>>>),
-    WorkspaceRef(BoxedTemplateProperty<'repo, WorkspaceRef>),
-    WorkspaceRefOpt(BoxedTemplateProperty<'repo, Option<WorkspaceRef>>),
-    WorkspaceRefList(BoxedTemplateProperty<'repo, Vec<WorkspaceRef>>),
-    RefSymbol(BoxedTemplateProperty<'repo, RefSymbolBuf>),
-    RefSymbolOpt(BoxedTemplateProperty<'repo, Option<RefSymbolBuf>>),
-    RepoPath(BoxedTemplateProperty<'repo, RepoPathBuf>),
-    RepoPathOpt(BoxedTemplateProperty<'repo, Option<RepoPathBuf>>),
-    ChangeId(BoxedTemplateProperty<'repo, ChangeId>),
-    CommitId(BoxedTemplateProperty<'repo, CommitId>),
-    ShortestIdPrefix(BoxedTemplateProperty<'repo, ShortestIdPrefix>),
-    TreeDiff(BoxedTemplateProperty<'repo, TreeDiff>),
-    TreeDiffEntry(BoxedTemplateProperty<'repo, TreeDiffEntry>),
-    TreeDiffEntryOpt(BoxedTemplateProperty<'repo, Option<TreeDiffEntry>>),
-    TreeDiffEntryList(BoxedTemplateProperty<'repo, Vec<TreeDiffEntry>>),
-    TreeEntry(BoxedTemplateProperty<'repo, TreeEntry>),
-    TreeEntryOpt(BoxedTemplateProperty<'repo, Option<TreeEntry>>),
-    TreeEntryList(BoxedTemplateProperty<'repo, Vec<TreeEntry>>),
-    TreeValue(BoxedTemplateProperty<'repo, TreeValue>),
-    TreeValueOpt(BoxedTemplateProperty<'repo, Option<TreeValue>>),
-    DiffStats(BoxedTemplateProperty<'repo, DiffStatsFormatted<'repo>>),
-    DiffStatEntry(BoxedTemplateProperty<'repo, DiffStatEntry>),
-    DiffStatEntryOpt(BoxedTemplateProperty<'repo, Option<DiffStatEntry>>),
-    DiffStatEntryList(BoxedTemplateProperty<'repo, Vec<DiffStatEntry>>),
-    CryptographicSignature(BoxedTemplateProperty<'repo, CryptographicSignature>),
-    CryptographicSignatureOpt(BoxedTemplateProperty<'repo, Option<CryptographicSignature>>),
-    AnnotationLine(BoxedTemplateProperty<'repo, AnnotationLine>),
-    Trailer(BoxedTemplateProperty<'repo, Trailer>),
-    TrailerOpt(BoxedTemplateProperty<'repo, Option<Trailer>>),
-    TrailerList(BoxedTemplateProperty<'repo, Vec<Trailer>>),
+fn register_types(registry: &mut TemplateTypeRegistry) {
+    registry.register::<Commit>("Commit").serializable();
+    registry
+        .register::<Option<Commit>>("Option<Commit>")
+        .conditionable()
+        .serializable();
+    registry
+        .register::<Vec<Commit>>("List<Commit>")
+        .conditionable()
+        .serializable();
+    registry
+        .register::<Vec<Option<Commit>>>("List<Option<Commit>>")
+        .conditionable()
+        .serializable();
+    registry
+        .register::<CommitEvolutionEntry>("CommitEvolutionEntry")
+        .serializable();
+    registry
+        .register::<Rc<CommitRef>>("CommitRef")
+        .formattable()
+        .serializable();
+    registry
+        .register::<Option<Rc<CommitRef>>>("Option<CommitRef>")
+        .conditionable()
+        .formattable()
+        .serializable();
+    registry
+        .register::<Vec<Rc<CommitRef>>>("List<CommitRef>")
+        .conditionable()
+        .formattable()
+        .serializable();
+    registry
+        .register::<WorkspaceRef>("WorkspaceRef")
+        .formattable()
+        .serializable();
+    registry
+        .register::<Option<WorkspaceRef>>("Option<WorkspaceRef>")
+        .conditionable()
+        .formattable()
+        .serializable();
+    registry
+        .register::<Vec<WorkspaceRef>>("List<WorkspaceRef>")
+        .conditionable()
+        .formattable()
+        .serializable();
+    registry
+        .register::<RefSymbolBuf>("RefSymbol")
+        .newtype_of::<String>()
+        .formattable()
+        .serializable()
+        .equatable()
+        .equatable_with::<String>();
+    registry
+        .register::<Option<RefSymbolBuf>>("Option<RefSymbol>")
+        .conditionable()
+        .formattable()
+        .serializable()
+        .equatable();
+    registry
+        .register::<RepoPathBuf>("RepoPath")
+        .formattable()
+        .serializable();
+    registry
+        .register::<Option<RepoPathBuf>>("Option<RepoPath>")
+        .conditionable()
+        .formattable()
+        .serializable();
+    registry
+        .register::<ChangeId>("ChangeId")
+        .formattable()
+        .serializable();
+    registry
+        .register::<CommitId>("CommitId")
+        .formattable()
+        .serializable();
+    registry
+        .register::<ShortestIdPrefix>("ShortestIdPrefix")
+        .formattable()
+        .serializable();
+    registry.register::<TreeDiff>("TreeDiff");
+    registry.register::<TreeDiffEntry>("TreeDiffEntry");
+    registry
+        .register::<Option<TreeDiffEntry>>("Option<TreeDiffEntry>")
+        .conditionable();
+    registry
+        .register::<Vec<TreeDiffEntry>>("List<TreeDiffEntry>")
+        .conditionable();
+    registry.register::<TreeEntry>("TreeEntry");
+    registry
+        .register::<Option<TreeEntry>>("Option<TreeEntry>")
+        .conditionable();
+    registry
+        .register::<Vec<TreeEntry>>("List<TreeEntry>")
+        .conditionable();
+    registry.register::<TreeValue>("TreeValue").formattable();
+    registry
+        .register::<Option<TreeValue>>("Option<TreeValue>")
+        .conditionable()
+        .formattable();
+    registry
+        .register::<Vec<Option<TreeValue>>>("List<Option<TreeValue>>")
+        .conditionable();
+    registry
+        .register::<DiffStatsFormatted>("DiffStats")
+        .formattable();
+    registry.register::<DiffStatEntry>("DiffStatEntry");
+    registry
+        .register::<Option<DiffStatEntry>>("Option<DiffStatEntry>")
+        .conditionable();
+    registry
+        .register::<Vec<DiffStatEntry>>("List<DiffStatEntry>")
+        .conditionable();
+    registry.register::<CryptographicSignature>("CryptographicSignature");
+    registry
+        .register::<Option<CryptographicSignature>>("Option<CryptographicSignature>")
+        .conditionable();
+    registry.register::<AnnotationLine>("AnnotationLine");
+    registry.register::<Trailer>("Trailer").formattable();
+    registry
+        .register::<Option<Trailer>>("Option<Trailer>")
+        .conditionable()
+        .formattable();
+    registry
+        .register::<Vec<Trailer>>("List<Trailer>")
+        .conditionable()
+        .formattable();
 }
 
-template_builder::impl_core_property_wrappers!(<'repo> CommitTemplatePropertyKind<'repo> => Core);
-operation_templater::impl_operation_property_wrappers!(<'repo> CommitTemplatePropertyKind<'repo> => Operation);
-template_builder::impl_property_wrappers!(<'repo> CommitTemplatePropertyKind<'repo> {
-    Commit(Commit),
-    CommitOpt(Option<Commit>),
-    CommitList(Vec<Commit>),
-    CommitEvolutionEntry(CommitEvolutionEntry),
-    CommitRef(Rc<CommitRef>),
-    CommitRefOpt(Option<Rc<CommitRef>>),
-    CommitRefList(Vec<Rc<CommitRef>>),
-    WorkspaceRef(WorkspaceRef),
-    WorkspaceRefOpt(Option<WorkspaceRef>),
-    WorkspaceRefList(Vec<WorkspaceRef>),
-    RefSymbol(RefSymbolBuf),
-    RefSymbolOpt(Option<RefSymbolBuf>),
-    RepoPath(RepoPathBuf),
-    RepoPathOpt(Option<RepoPathBuf>),
-    ChangeId(ChangeId),
-    CommitId(CommitId),
-    ShortestIdPrefix(ShortestIdPrefix),
-    TreeDiff(TreeDiff),
-    TreeDiffEntry(TreeDiffEntry),
-    TreeDiffEntryOpt(Option<TreeDiffEntry>),
-    TreeDiffEntryList(Vec<TreeDiffEntry>),
-    TreeEntry(TreeEntry),
-    TreeEntryOpt(Option<TreeEntry>),
-    TreeEntryList(Vec<TreeEntry>),
-    TreeValue(TreeValue),
-    TreeValueOpt(Option<TreeValue>),
-    DiffStats(DiffStatsFormatted<'repo>),
-    DiffStatEntry(DiffStatEntry),
-    DiffStatEntryOpt(Option<DiffStatEntry>),
-    DiffStatEntryList(Vec<DiffStatEntry>),
-    CryptographicSignature(CryptographicSignature),
-    CryptographicSignatureOpt(Option<CryptographicSignature>),
-    AnnotationLine(AnnotationLine),
-    Trailer(Trailer),
-    TrailerOpt(Option<Trailer>),
-    TrailerList(Vec<Trailer>),
-});
-
-impl<'repo> CoreTemplatePropertyVar<'repo> for CommitTemplatePropertyKind<'repo> {
-    fn wrap_template(template: Box<dyn Template + 'repo>) -> Self {
-        Self::Core(CoreTemplatePropertyKind::wrap_template(template))
-    }
-
-    fn wrap_any(property: BoxedAnyProperty<'repo>) -> Self {
-        Self::Core(CoreTemplatePropertyKind::wrap_any(property))
-    }
-
-    fn wrap_any_list(property: BoxedAnyProperty<'repo>) -> Self {
-        Self::Core(CoreTemplatePropertyKind::wrap_any_list(property))
-    }
-
-    fn type_name(&self) -> &'static str {
-        match self {
-            Self::Core(property) => property.type_name(),
-            Self::Operation(property) => property.type_name(),
-            Self::Commit(_) => "Commit",
-            Self::CommitOpt(_) => "Option<Commit>",
-            Self::CommitList(_) => "List<Commit>",
-            Self::CommitEvolutionEntry(_) => "CommitEvolutionEntry",
-            Self::CommitRef(_) => "CommitRef",
-            Self::CommitRefOpt(_) => "Option<CommitRef>",
-            Self::CommitRefList(_) => "List<CommitRef>",
-            Self::WorkspaceRef(_) => "WorkspaceRef",
-            Self::WorkspaceRefOpt(_) => "Option<WorkspaceRef>",
-            Self::WorkspaceRefList(_) => "List<WorkspaceRef>",
-            Self::RefSymbol(_) => "RefSymbol",
-            Self::RefSymbolOpt(_) => "Option<RefSymbol>",
-            Self::RepoPath(_) => "RepoPath",
-            Self::RepoPathOpt(_) => "Option<RepoPath>",
-            Self::ChangeId(_) => "ChangeId",
-            Self::CommitId(_) => "CommitId",
-            Self::ShortestIdPrefix(_) => "ShortestIdPrefix",
-            Self::TreeDiff(_) => "TreeDiff",
-            Self::TreeDiffEntry(_) => "TreeDiffEntry",
-            Self::TreeDiffEntryOpt(_) => "Option<TreeDiffEntry>",
-            Self::TreeDiffEntryList(_) => "List<TreeDiffEntry>",
-            Self::TreeEntry(_) => "TreeEntry",
-            Self::TreeEntryOpt(_) => "Option<TreeEntry>",
-            Self::TreeEntryList(_) => "List<TreeEntry>",
-            Self::TreeValue(_) => "TreeValue",
-            Self::TreeValueOpt(_) => "Option<TreeValue>",
-            Self::DiffStats(_) => "DiffStats",
-            Self::DiffStatEntry(_) => "DiffStatEntry",
-            Self::DiffStatEntryOpt(_) => "Option<DiffStatEntry>",
-            Self::DiffStatEntryList(_) => "List<DiffStatEntry>",
-            Self::CryptographicSignature(_) => "CryptographicSignature",
-            Self::CryptographicSignatureOpt(_) => "Option<CryptographicSignature>",
-            Self::AnnotationLine(_) => "AnnotationLine",
-            Self::Trailer(_) => "Trailer",
-            Self::TrailerOpt(_) => "Option<Trailer>",
-            Self::TrailerList(_) => "List<Trailer>",
-        }
-    }
-
-    fn try_into_byte_string(self) -> Result<BoxedTemplateProperty<'repo, BString>, Self> {
-        match self {
-            Self::Core(property) => property.try_into_byte_string().map_err(Self::Core),
-            Self::Operation(property) => property.try_into_byte_string().map_err(Self::Operation),
-            _ => Err(self),
-        }
-    }
-
-    fn try_into_string(self) -> Result<BoxedTemplateProperty<'repo, String>, Self> {
-        match self {
-            Self::Core(property) => property.try_into_string().map_err(Self::Core),
-            Self::Operation(property) => property.try_into_string().map_err(Self::Operation),
-            Self::RefSymbol(property) => Ok(property.map(|RefSymbolBuf(s)| s).into_dyn()),
-            Self::RefSymbolOpt(property) => Ok(property
-                .map(|opt| opt.map_or_else(String::new, |RefSymbolBuf(s)| s))
-                .into_dyn()),
-            _ => Err(self),
-        }
-    }
-
-    fn try_into_boolean(self) -> Result<BoxedTemplateProperty<'repo, bool>, Self> {
-        match self {
-            Self::Core(property) => property.try_into_boolean().map_err(Self::Core),
-            Self::Operation(property) => property.try_into_boolean().map_err(Self::Operation),
-            Self::Commit(_) => Err(self),
-            Self::CommitOpt(property) => Ok(option_to_boolean(property)),
-            Self::CommitList(property) => Ok(list_to_boolean(property)),
-            Self::CommitEvolutionEntry(_) => Err(self),
-            Self::CommitRef(_) => Err(self),
-            Self::CommitRefOpt(property) => Ok(option_to_boolean(property)),
-            Self::CommitRefList(property) => Ok(list_to_boolean(property)),
-            Self::WorkspaceRef(_) => Err(self),
-            Self::WorkspaceRefOpt(property) => Ok(option_to_boolean(property)),
-            Self::WorkspaceRefList(property) => Ok(list_to_boolean(property)),
-            Self::RefSymbol(_) => Err(self),
-            Self::RefSymbolOpt(property) => Ok(option_to_boolean(property)),
-            Self::RepoPath(_) => Err(self),
-            Self::RepoPathOpt(property) => Ok(option_to_boolean(property)),
-            Self::ChangeId(_) => Err(self),
-            Self::CommitId(_) => Err(self),
-            Self::ShortestIdPrefix(_) => Err(self),
-            // TODO: boolean cast could be implemented, but explicit
-            // diff.empty() method might be better.
-            Self::TreeDiff(_) => Err(self),
-            Self::TreeDiffEntry(_) => Err(self),
-            Self::TreeDiffEntryOpt(property) => Ok(option_to_boolean(property)),
-            Self::TreeDiffEntryList(property) => Ok(list_to_boolean(property)),
-            Self::TreeEntry(_) => Err(self),
-            Self::TreeEntryOpt(property) => Ok(option_to_boolean(property)),
-            Self::TreeEntryList(property) => Ok(list_to_boolean(property)),
-            Self::TreeValue(_) => Err(self),
-            Self::TreeValueOpt(property) => Ok(option_to_boolean(property)),
-            Self::DiffStats(_) => Err(self),
-            Self::DiffStatEntry(_) => Err(self),
-            Self::DiffStatEntryOpt(property) => Ok(option_to_boolean(property)),
-            Self::DiffStatEntryList(property) => Ok(list_to_boolean(property)),
-            Self::CryptographicSignature(_) => Err(self),
-            Self::CryptographicSignatureOpt(property) => Ok(option_to_boolean(property)),
-            Self::AnnotationLine(_) => Err(self),
-            Self::Trailer(_) => Err(self),
-            Self::TrailerOpt(property) => Ok(option_to_boolean(property)),
-            Self::TrailerList(property) => Ok(list_to_boolean(property)),
-        }
-    }
-
-    fn try_into_integer(self) -> Result<BoxedTemplateProperty<'repo, i64>, Self> {
-        match self {
-            Self::Core(property) => property.try_into_integer().map_err(Self::Core),
-            Self::Operation(property) => property.try_into_integer().map_err(Self::Operation),
-            _ => Err(self),
-        }
-    }
-
-    fn try_into_timestamp(self) -> Result<BoxedTemplateProperty<'repo, Timestamp>, Self> {
-        match self {
-            Self::Core(property) => property.try_into_timestamp().map_err(Self::Core),
-            Self::Operation(property) => property.try_into_timestamp().map_err(Self::Operation),
-            _ => Err(self),
-        }
-    }
-
-    fn try_into_serialize(self) -> Option<BoxedSerializeProperty<'repo>> {
-        match self {
-            Self::Core(property) => property.try_into_serialize(),
-            Self::Operation(property) => property.try_into_serialize(),
-            Self::Commit(property) => Some(property.into_serialize()),
-            Self::CommitOpt(property) => Some(property.into_serialize()),
-            Self::CommitList(property) => Some(property.into_serialize()),
-            Self::CommitEvolutionEntry(property) => Some(property.into_serialize()),
-            Self::CommitRef(property) => Some(property.into_serialize()),
-            Self::CommitRefOpt(property) => Some(property.into_serialize()),
-            Self::CommitRefList(property) => Some(property.into_serialize()),
-            Self::WorkspaceRef(property) => Some(property.into_serialize()),
-            Self::WorkspaceRefOpt(property) => Some(property.into_serialize()),
-            Self::WorkspaceRefList(property) => Some(property.into_serialize()),
-            Self::RefSymbol(property) => Some(property.into_serialize()),
-            Self::RefSymbolOpt(property) => Some(property.into_serialize()),
-            Self::RepoPath(property) => Some(property.into_serialize()),
-            Self::RepoPathOpt(property) => Some(property.into_serialize()),
-            Self::ChangeId(property) => Some(property.into_serialize()),
-            Self::CommitId(property) => Some(property.into_serialize()),
-            Self::ShortestIdPrefix(property) => Some(property.into_serialize()),
-            Self::TreeDiff(_) => None,
-            Self::TreeDiffEntry(_) => None,
-            Self::TreeDiffEntryOpt(_) => None,
-            Self::TreeDiffEntryList(_) => None,
-            Self::TreeEntry(_) => None,
-            Self::TreeEntryOpt(_) => None,
-            Self::TreeEntryList(_) => None,
-            Self::TreeValue(_) => None,
-            Self::TreeValueOpt(_) => None,
-            Self::DiffStats(_) => None,
-            Self::DiffStatEntry(_) => None,
-            Self::DiffStatEntryOpt(_) => None,
-            Self::DiffStatEntryList(_) => None,
-            Self::CryptographicSignature(_) => None,
-            Self::CryptographicSignatureOpt(_) => None,
-            Self::AnnotationLine(_) => None,
-            Self::Trailer(_) => None,
-            Self::TrailerOpt(_) => None,
-            Self::TrailerList(_) => None,
-        }
-    }
-
-    fn try_into_template(self) -> Option<Box<dyn Template + 'repo>> {
-        match self {
-            Self::Core(property) => property.try_into_template(),
-            Self::Operation(property) => property.try_into_template(),
-            Self::Commit(_) => None,
-            Self::CommitOpt(_) => None,
-            Self::CommitList(_) => None,
-            Self::CommitEvolutionEntry(_) => None,
-            Self::CommitRef(property) => Some(property.into_template()),
-            Self::CommitRefOpt(property) => Some(property.into_template()),
-            Self::CommitRefList(property) => Some(property.into_template()),
-            Self::WorkspaceRef(property) => Some(property.into_template()),
-            Self::WorkspaceRefOpt(property) => Some(property.into_template()),
-            Self::WorkspaceRefList(property) => Some(property.into_template()),
-            Self::RefSymbol(property) => Some(property.into_template()),
-            Self::RefSymbolOpt(property) => Some(property.into_template()),
-            Self::RepoPath(property) => Some(property.into_template()),
-            Self::RepoPathOpt(property) => Some(property.into_template()),
-            Self::ChangeId(property) => Some(property.into_template()),
-            Self::CommitId(property) => Some(property.into_template()),
-            Self::ShortestIdPrefix(property) => Some(property.into_template()),
-            Self::TreeDiff(_) => None,
-            Self::TreeDiffEntry(_) => None,
-            Self::TreeDiffEntryOpt(_) => None,
-            Self::TreeDiffEntryList(_) => None,
-            Self::TreeEntry(_) => None,
-            Self::TreeEntryOpt(_) => None,
-            Self::TreeEntryList(_) => None,
-            Self::TreeValue(property) => Some(property.into_template()),
-            Self::TreeValueOpt(property) => Some(property.into_template()),
-            Self::DiffStats(property) => Some(property.into_template()),
-            Self::DiffStatEntry(_) => None,
-            Self::DiffStatEntryOpt(_) => None,
-            Self::DiffStatEntryList(_) => None,
-            Self::CryptographicSignature(_) => None,
-            Self::CryptographicSignatureOpt(_) => None,
-            Self::AnnotationLine(_) => None,
-            Self::Trailer(property) => Some(property.into_template()),
-            Self::TrailerOpt(property) => Some(property.into_template()),
-            Self::TrailerList(property) => Some(property.into_template()),
-        }
-    }
-
-    fn try_into_eq(self, other: Self) -> Option<BoxedTemplateProperty<'repo, bool>> {
-        type Core<'repo> = CoreTemplatePropertyKind<'repo>;
-        match (self, other) {
-            (Self::Core(lhs), Self::Core(rhs)) => lhs.try_into_eq(rhs),
-            (Self::Core(lhs), Self::Operation(rhs)) => rhs.try_into_eq_core(lhs),
-            (Self::Core(Core::String(lhs)), Self::RefSymbol(rhs)) => {
-                Some((lhs, rhs).map(|(l, r)| RefSymbolBuf(l) == r).into_dyn())
-            }
-            (Self::Core(Core::String(lhs)), Self::RefSymbolOpt(rhs)) => Some(
-                (lhs, rhs)
-                    .map(|(l, r)| Some(RefSymbolBuf(l)) == r)
-                    .into_dyn(),
-            ),
-            (Self::Operation(lhs), Self::Core(rhs)) => lhs.try_into_eq_core(rhs),
-            (Self::Operation(lhs), Self::Operation(rhs)) => lhs.try_into_eq(rhs),
-            (Self::RefSymbol(lhs), Self::Core(Core::String(rhs))) => {
-                Some((lhs, rhs).map(|(l, r)| l == RefSymbolBuf(r)).into_dyn())
-            }
-            (Self::RefSymbol(lhs), Self::RefSymbol(rhs)) => {
-                Some((lhs, rhs).map(|(l, r)| l == r).into_dyn())
-            }
-            (Self::RefSymbol(lhs), Self::RefSymbolOpt(rhs)) => {
-                Some((lhs, rhs).map(|(l, r)| Some(l) == r).into_dyn())
-            }
-            (Self::RefSymbolOpt(lhs), Self::Core(Core::String(rhs))) => Some(
-                (lhs, rhs)
-                    .map(|(l, r)| l == Some(RefSymbolBuf(r)))
-                    .into_dyn(),
-            ),
-            (Self::RefSymbolOpt(lhs), Self::RefSymbol(rhs)) => {
-                Some((lhs, rhs).map(|(l, r)| l == Some(r)).into_dyn())
-            }
-            (Self::RefSymbolOpt(lhs), Self::RefSymbolOpt(rhs)) => {
-                Some((lhs, rhs).map(|(l, r)| l == r).into_dyn())
-            }
-            (Self::Core(_), _) => None,
-            (Self::Operation(_), _) => None,
-            (Self::Commit(_), _) => None,
-            (Self::CommitOpt(_), _) => None,
-            (Self::CommitList(_), _) => None,
-            (Self::CommitEvolutionEntry(_), _) => None,
-            (Self::CommitRef(_), _) => None,
-            (Self::CommitRefOpt(_), _) => None,
-            (Self::CommitRefList(_), _) => None,
-            (Self::WorkspaceRef(_), _) => None,
-            (Self::WorkspaceRefOpt(_), _) => None,
-            (Self::WorkspaceRefList(_), _) => None,
-            (Self::RefSymbol(_), _) => None,
-            (Self::RefSymbolOpt(_), _) => None,
-            (Self::RepoPath(_), _) => None,
-            (Self::RepoPathOpt(_), _) => None,
-            (Self::ChangeId(_), _) => None,
-            (Self::CommitId(_), _) => None,
-            (Self::ShortestIdPrefix(_), _) => None,
-            (Self::TreeDiff(_), _) => None,
-            (Self::TreeDiffEntry(_), _) => None,
-            (Self::TreeDiffEntryOpt(_), _) => None,
-            (Self::TreeDiffEntryList(_), _) => None,
-            (Self::TreeEntry(_), _) => None,
-            (Self::TreeEntryOpt(_), _) => None,
-            (Self::TreeEntryList(_), _) => None,
-            (Self::TreeValue(_), _) => None,
-            (Self::TreeValueOpt(_), _) => None,
-            (Self::DiffStats(_), _) => None,
-            (Self::DiffStatEntry(_), _) => None,
-            (Self::DiffStatEntryOpt(_), _) => None,
-            (Self::DiffStatEntryList(_), _) => None,
-            (Self::CryptographicSignature(_), _) => None,
-            (Self::CryptographicSignatureOpt(_), _) => None,
-            (Self::AnnotationLine(_), _) => None,
-            (Self::Trailer(_), _) => None,
-            (Self::TrailerOpt(_), _) => None,
-            (Self::TrailerList(_), _) => None,
-        }
-    }
-
-    fn try_into_cmp(self, other: Self) -> Option<BoxedTemplateProperty<'repo, Ordering>> {
-        match (self, other) {
-            (Self::Core(lhs), Self::Core(rhs)) => lhs.try_into_cmp(rhs),
-            (Self::Core(lhs), Self::Operation(rhs)) => rhs
-                .try_into_cmp_core(lhs)
-                .map(|property| property.map(Ordering::reverse).into_dyn()),
-            (Self::Operation(lhs), Self::Core(rhs)) => lhs.try_into_cmp_core(rhs),
-            (Self::Operation(lhs), Self::Operation(rhs)) => lhs.try_into_cmp(rhs),
-            (Self::Core(_), _) => None,
-            (Self::Operation(_), _) => None,
-            (Self::Commit(_), _) => None,
-            (Self::CommitOpt(_), _) => None,
-            (Self::CommitList(_), _) => None,
-            (Self::CommitEvolutionEntry(_), _) => None,
-            (Self::CommitRef(_), _) => None,
-            (Self::CommitRefOpt(_), _) => None,
-            (Self::CommitRefList(_), _) => None,
-            (Self::WorkspaceRef(_), _) => None,
-            (Self::WorkspaceRefOpt(_), _) => None,
-            (Self::WorkspaceRefList(_), _) => None,
-            (Self::RefSymbol(_), _) => None,
-            (Self::RefSymbolOpt(_), _) => None,
-            (Self::RepoPath(_), _) => None,
-            (Self::RepoPathOpt(_), _) => None,
-            (Self::ChangeId(_), _) => None,
-            (Self::CommitId(_), _) => None,
-            (Self::ShortestIdPrefix(_), _) => None,
-            (Self::TreeDiff(_), _) => None,
-            (Self::TreeDiffEntry(_), _) => None,
-            (Self::TreeDiffEntryOpt(_), _) => None,
-            (Self::TreeDiffEntryList(_), _) => None,
-            (Self::TreeEntry(_), _) => None,
-            (Self::TreeEntryOpt(_), _) => None,
-            (Self::TreeEntryList(_), _) => None,
-            (Self::TreeValue(_), _) => None,
-            (Self::TreeValueOpt(_), _) => None,
-            (Self::DiffStats(_), _) => None,
-            (Self::DiffStatEntry(_), _) => None,
-            (Self::DiffStatEntryOpt(_), _) => None,
-            (Self::DiffStatEntryList(_), _) => None,
-            (Self::CryptographicSignature(_), _) => None,
-            (Self::CryptographicSignatureOpt(_), _) => None,
-            (Self::AnnotationLine(_), _) => None,
-            (Self::Trailer(_), _) => None,
-            (Self::TrailerOpt(_), _) => None,
-            (Self::TrailerList(_), _) => None,
-        }
-    }
+fn register_symbols(table: &mut CommitTemplateSymbolTable<'_>) {
+    register_functions(table);
+    register_commit_methods(table);
+    register_unformattable_list_methods::<_, Commit>(table);
+    register_unformattable_list_methods::<_, Option<Commit>>(table);
+    register_commit_evolution_entry_methods(table);
+    register_commit_ref_methods(table);
+    register_formattable_list_methods::<_, Rc<CommitRef>>(table);
+    register_workspace_ref_methods(table);
+    register_formattable_list_methods::<_, WorkspaceRef>(table);
+    register_repo_path_methods(table);
+    register_change_id_methods(table);
+    register_commit_id_methods(table);
+    register_shortest_id_prefix_methods(table);
+    register_tree_diff_methods(table);
+    register_tree_diff_entry_methods(table);
+    register_unformattable_list_methods::<_, TreeDiffEntry>(table);
+    register_tree_entry_methods(table);
+    register_unformattable_list_methods::<_, TreeEntry>(table);
+    register_tree_value_methods(table);
+    register_formattable_list_methods::<_, Option<TreeValue>>(table);
+    register_diff_stats_methods(table);
+    register_diff_stat_entry_methods(table);
+    register_unformattable_list_methods::<_, DiffStatEntry>(table);
+    register_cryptographic_signature_methods(table);
+    register_annotation_line_methods(table);
+    register_trailer_methods(table);
+    register_trailer_list_methods(table);
 }
 
-impl<'repo> OperationTemplatePropertyVar<'repo> for CommitTemplatePropertyKind<'repo> {}
-
-/// Table of functions that translate method call node of self type `T`.
-pub type CommitTemplateBuildMethodFnMap<'repo, T> =
-    TemplateBuildMethodFnMap<'repo, CommitTemplateLanguage<'repo>, T>;
-
-/// Symbol table of methods available in the commit template.
-pub struct CommitTemplateBuildFnTable<'repo> {
-    pub core: CoreTemplateBuildFnTable<'repo, CommitTemplateLanguage<'repo>>,
-    pub operation: OperationTemplateBuildFnTable<'repo, CommitTemplateLanguage<'repo>>,
-    pub commit_methods: CommitTemplateBuildMethodFnMap<'repo, Commit>,
-    pub commit_list_methods: CommitTemplateBuildMethodFnMap<'repo, Vec<Commit>>,
-    pub commit_evolution_entry_methods: CommitTemplateBuildMethodFnMap<'repo, CommitEvolutionEntry>,
-    pub commit_ref_methods: CommitTemplateBuildMethodFnMap<'repo, Rc<CommitRef>>,
-    pub commit_ref_list_methods: CommitTemplateBuildMethodFnMap<'repo, Vec<Rc<CommitRef>>>,
-    pub workspace_ref_methods: CommitTemplateBuildMethodFnMap<'repo, WorkspaceRef>,
-    pub workspace_ref_list_methods: CommitTemplateBuildMethodFnMap<'repo, Vec<WorkspaceRef>>,
-    pub repo_path_methods: CommitTemplateBuildMethodFnMap<'repo, RepoPathBuf>,
-    pub change_id_methods: CommitTemplateBuildMethodFnMap<'repo, ChangeId>,
-    pub commit_id_methods: CommitTemplateBuildMethodFnMap<'repo, CommitId>,
-    pub shortest_id_prefix_methods: CommitTemplateBuildMethodFnMap<'repo, ShortestIdPrefix>,
-    pub tree_diff_methods: CommitTemplateBuildMethodFnMap<'repo, TreeDiff>,
-    pub tree_diff_entry_methods: CommitTemplateBuildMethodFnMap<'repo, TreeDiffEntry>,
-    pub tree_diff_entry_list_methods: CommitTemplateBuildMethodFnMap<'repo, Vec<TreeDiffEntry>>,
-    pub tree_entry_methods: CommitTemplateBuildMethodFnMap<'repo, TreeEntry>,
-    pub tree_entry_list_methods: CommitTemplateBuildMethodFnMap<'repo, Vec<TreeEntry>>,
-    pub tree_value_methods: CommitTemplateBuildMethodFnMap<'repo, TreeValue>,
-    pub diff_stats_methods: CommitTemplateBuildMethodFnMap<'repo, DiffStats>,
-    pub diff_stat_entry_methods: CommitTemplateBuildMethodFnMap<'repo, DiffStatEntry>,
-    pub diff_stat_entry_list_methods: CommitTemplateBuildMethodFnMap<'repo, Vec<DiffStatEntry>>,
-    pub cryptographic_signature_methods:
-        CommitTemplateBuildMethodFnMap<'repo, CryptographicSignature>,
-    pub annotation_line_methods: CommitTemplateBuildMethodFnMap<'repo, AnnotationLine>,
-    pub trailer_methods: CommitTemplateBuildMethodFnMap<'repo, Trailer>,
-    pub trailer_list_methods: CommitTemplateBuildMethodFnMap<'repo, Vec<Trailer>>,
-}
-
-impl CommitTemplateBuildFnTable<'_> {
-    pub fn empty() -> Self {
-        Self {
-            core: CoreTemplateBuildFnTable::empty(),
-            operation: OperationTemplateBuildFnTable::empty(),
-            commit_methods: HashMap::new(),
-            commit_list_methods: HashMap::new(),
-            commit_evolution_entry_methods: HashMap::new(),
-            commit_ref_methods: HashMap::new(),
-            commit_ref_list_methods: HashMap::new(),
-            workspace_ref_methods: HashMap::new(),
-            workspace_ref_list_methods: HashMap::new(),
-            repo_path_methods: HashMap::new(),
-            change_id_methods: HashMap::new(),
-            commit_id_methods: HashMap::new(),
-            shortest_id_prefix_methods: HashMap::new(),
-            tree_diff_methods: HashMap::new(),
-            tree_diff_entry_methods: HashMap::new(),
-            tree_diff_entry_list_methods: HashMap::new(),
-            tree_entry_methods: HashMap::new(),
-            tree_entry_list_methods: HashMap::new(),
-            tree_value_methods: HashMap::new(),
-            diff_stats_methods: HashMap::new(),
-            diff_stat_entry_methods: HashMap::new(),
-            diff_stat_entry_list_methods: HashMap::new(),
-            cryptographic_signature_methods: HashMap::new(),
-            annotation_line_methods: HashMap::new(),
-            trailer_methods: HashMap::new(),
-            trailer_list_methods: HashMap::new(),
-        }
-    }
-
-    fn merge(&mut self, other: Self) {
-        let Self {
-            core,
-            operation,
-            commit_methods,
-            commit_list_methods,
-            commit_evolution_entry_methods,
-            commit_ref_methods,
-            commit_ref_list_methods,
-            workspace_ref_methods,
-            workspace_ref_list_methods,
-            repo_path_methods,
-            change_id_methods,
-            commit_id_methods,
-            shortest_id_prefix_methods,
-            tree_diff_methods,
-            tree_diff_entry_methods,
-            tree_diff_entry_list_methods,
-            tree_entry_methods,
-            tree_entry_list_methods,
-            tree_value_methods,
-            diff_stats_methods,
-            diff_stat_entry_methods,
-            diff_stat_entry_list_methods,
-            cryptographic_signature_methods,
-            annotation_line_methods,
-            trailer_methods,
-            trailer_list_methods,
-        } = other;
-
-        self.core.merge(core);
-        self.operation.merge(operation);
-        merge_fn_map(&mut self.commit_methods, commit_methods);
-        merge_fn_map(&mut self.commit_list_methods, commit_list_methods);
-        merge_fn_map(
-            &mut self.commit_evolution_entry_methods,
-            commit_evolution_entry_methods,
-        );
-        merge_fn_map(&mut self.commit_ref_methods, commit_ref_methods);
-        merge_fn_map(&mut self.commit_ref_list_methods, commit_ref_list_methods);
-        merge_fn_map(&mut self.workspace_ref_methods, workspace_ref_methods);
-        merge_fn_map(
-            &mut self.workspace_ref_list_methods,
-            workspace_ref_list_methods,
-        );
-        merge_fn_map(&mut self.repo_path_methods, repo_path_methods);
-        merge_fn_map(&mut self.change_id_methods, change_id_methods);
-        merge_fn_map(&mut self.commit_id_methods, commit_id_methods);
-        merge_fn_map(
-            &mut self.shortest_id_prefix_methods,
-            shortest_id_prefix_methods,
-        );
-        merge_fn_map(&mut self.tree_diff_methods, tree_diff_methods);
-        merge_fn_map(&mut self.tree_diff_entry_methods, tree_diff_entry_methods);
-        merge_fn_map(
-            &mut self.tree_diff_entry_list_methods,
-            tree_diff_entry_list_methods,
-        );
-        merge_fn_map(&mut self.tree_entry_methods, tree_entry_methods);
-        merge_fn_map(&mut self.tree_entry_list_methods, tree_entry_list_methods);
-        merge_fn_map(&mut self.tree_value_methods, tree_value_methods);
-        merge_fn_map(&mut self.diff_stats_methods, diff_stats_methods);
-        merge_fn_map(&mut self.diff_stat_entry_methods, diff_stat_entry_methods);
-        merge_fn_map(
-            &mut self.diff_stat_entry_list_methods,
-            diff_stat_entry_list_methods,
-        );
-        merge_fn_map(
-            &mut self.cryptographic_signature_methods,
-            cryptographic_signature_methods,
-        );
-        merge_fn_map(&mut self.annotation_line_methods, annotation_line_methods);
-        merge_fn_map(&mut self.trailer_methods, trailer_methods);
-        merge_fn_map(&mut self.trailer_list_methods, trailer_list_methods);
-    }
-
-    /// Creates new symbol table containing the builtin methods.
-    fn builtin() -> Self {
-        let mut core = CoreTemplateBuildFnTable::builtin();
-        merge_fn_map(&mut core.functions, builtin_commit_template_functions());
-        Self {
-            core,
-            operation: OperationTemplateBuildFnTable::builtin(),
-            commit_methods: builtin_commit_methods(),
-            commit_list_methods: template_builder::builtin_unformattable_list_methods(),
-            commit_evolution_entry_methods: builtin_commit_evolution_entry_methods(),
-            commit_ref_methods: builtin_commit_ref_methods(),
-            commit_ref_list_methods: template_builder::builtin_formattable_list_methods(),
-            workspace_ref_methods: builtin_workspace_ref_methods(),
-            workspace_ref_list_methods: template_builder::builtin_formattable_list_methods(),
-            repo_path_methods: builtin_repo_path_methods(),
-            change_id_methods: builtin_change_id_methods(),
-            commit_id_methods: builtin_commit_id_methods(),
-            shortest_id_prefix_methods: builtin_shortest_id_prefix_methods(),
-            tree_diff_methods: builtin_tree_diff_methods(),
-            tree_diff_entry_methods: builtin_tree_diff_entry_methods(),
-            tree_diff_entry_list_methods: template_builder::builtin_unformattable_list_methods(),
-            tree_entry_methods: builtin_tree_entry_methods(),
-            tree_entry_list_methods: template_builder::builtin_unformattable_list_methods(),
-            tree_value_methods: HashMap::new(),
-            diff_stats_methods: builtin_diff_stats_methods(),
-            diff_stat_entry_methods: builtin_diff_stat_entry_methods(),
-            diff_stat_entry_list_methods: template_builder::builtin_unformattable_list_methods(),
-            cryptographic_signature_methods: builtin_cryptographic_signature_methods(),
-            annotation_line_methods: builtin_annotation_line_methods(),
-            trailer_methods: builtin_trailer_methods(),
-            trailer_list_methods: builtin_trailer_list_methods(),
-        }
-    }
-}
+type CommitTemplateSymbolTable<'repo> = TemplateSymbolTable<'repo, CommitTemplateLanguage<'repo>>;
 
 #[derive(Default)]
 pub struct CommitKeywordCache {
@@ -1122,17 +495,66 @@ impl CommitKeywordCache {
         // optimize "::<recent_heads>" query to use bitset-based implementation.
         self.is_immutable_fn.get_or_try_init(|| {
             let expression = &language.immutable_expression;
-            let revset = evaluate_revset_expression(language, span, expression)?;
+            let revset = evaluate_revset_expression(
+                language.repo,
+                &language.revset_parse_context,
+                language.id_prefix_context,
+                expression,
+            )
+            .map_err(|err| {
+                TemplateParseError::expression("Failed to evaluate revset", span).with_source(err)
+            })?;
             Ok(revset.containing_fn().into())
         })
     }
 }
 
 /// Builtin functions for the commit template language.
-fn builtin_commit_template_functions<'repo>()
--> TemplateBuildFunctionFnMap<'repo, CommitTemplateLanguage<'repo>> {
-    let mut map = TemplateBuildFunctionFnMap::<CommitTemplateLanguage>::new();
-    map.insert(
+fn register_functions(table: &mut CommitTemplateSymbolTable<'_>) {
+    let mut functions = table.register_functions();
+    functions.insert("revset", |language, diagnostics, build_ctx, function| {
+        let [revset_node] = function.expect_exact_arguments()?;
+        let revset_property =
+            expect_stringify_expression(language, diagnostics, build_ctx, revset_node)?;
+        if let Ok(query) = revset_property.extract() {
+            let commits: Vec<Commit> =
+                template_parser::catch_aliases(diagnostics, revset_node, |diagnostics, node| {
+                    let revset =
+                        parse_evaluate_static_revset(language, diagnostics, &query, node.span)?;
+                    revset
+                        .stream()
+                        .commits(language.repo.store())
+                        .try_collect()
+                        .block_on()
+                        .map_err(|err| {
+                            TemplateParseError::expression("Failed to evaluate revset", node.span)
+                                .with_source(err)
+                        })
+                })?;
+            Ok(Literal(commits).into_dyn_wrapped())
+        } else {
+            let repo = language.repo;
+            let revset_parse_context = language.revset_parse_context.clone();
+            let id_prefix_context = language.id_prefix_context;
+            let out_property = revset_property.and_then(move |query| {
+                let (expression, _) = parse_revset_expression(&revset_parse_context, &query)?;
+                let revset = evaluate_revset_expression(
+                    repo,
+                    &revset_parse_context,
+                    id_prefix_context,
+                    &expression,
+                )?;
+                let commits: Vec<Commit> = revset
+                    .stream()
+                    .commits(repo.store())
+                    .try_collect()
+                    .block_on()?;
+                Ok(commits)
+            });
+            Ok(out_property.into_dyn_wrapped())
+        }
+    });
+    functions.insert(
         "git_web_url",
         |language, diagnostics, build_ctx, function| {
             let ([], [remote_node]) = function.expect_named_arguments(&["remote"])?;
@@ -1156,14 +578,11 @@ fn builtin_commit_template_functions<'repo>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
 }
 
-fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Commit> {
-    // Not using maplit::hashmap!{} or custom declarative macro here because
-    // code completion inside macro is quite restricted.
-    let mut map = CommitTemplateBuildMethodFnMap::<Commit>::new();
-    map.insert(
+fn register_commit_methods(table: &mut CommitTemplateSymbolTable<'_>) {
+    let mut methods = table.register_methods::<Commit>();
+    methods.insert(
         "description",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1171,7 +590,7 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "trailers",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1180,7 +599,7 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "change_id",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1188,7 +607,7 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "commit_id",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1196,7 +615,7 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "parents",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1207,7 +626,7 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "author",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1215,7 +634,7 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "committer",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1223,7 +642,7 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "mine",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1232,7 +651,7 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "signature",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1240,7 +659,7 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "working_copies",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1249,7 +668,7 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "current_working_copy",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1260,7 +679,7 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "bookmarks",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1273,7 +692,7 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "local_bookmarks",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1286,7 +705,7 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "remote_bookmarks",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1299,7 +718,7 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "tags",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1309,7 +728,7 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "local_tags",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1319,7 +738,7 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "remote_tags",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1329,7 +748,7 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "divergent",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1343,17 +762,20 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "hidden",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
             let repo = language.repo;
-            let out_property =
-                self_property.and_then(|commit| Ok(commit.is_hidden(repo).block_on()?));
+            let out_property = self_property.and_then(|commit| {
+                //  A commit is hidden if its commit id is not in the change id index.
+                let maybe_targets = repo.resolve_change_id(commit.change_id()).block_on()?;
+                Ok(maybe_targets.is_none_or(|targets| !targets.has_visible(commit.id())))
+            });
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "change_offset",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1370,7 +792,7 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "immutable",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1383,24 +805,45 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "contained_in",
-        |language, diagnostics, _build_ctx, self_property, function| {
+        |language, diagnostics, build_ctx, self_property, function| {
             let [revset_node] = function.expect_exact_arguments()?;
-
-            let is_contained =
-                template_parser::catch_aliases(diagnostics, revset_node, |diagnostics, node| {
-                    let text = template_parser::expect_string_literal(node)?;
-                    let revset = evaluate_user_revset(language, diagnostics, node.span, text)?;
-                    Ok(revset.containing_fn())
-                })?;
-
-            let out_property =
-                self_property.and_then(move |commit| Ok(is_contained(commit.id()).block_on()?));
-            Ok(out_property.into_dyn_wrapped())
+            let revset_property =
+                expect_stringify_expression(language, diagnostics, build_ctx, revset_node)?;
+            if let Ok(query) = revset_property.extract() {
+                let revset = template_parser::catch_aliases(
+                    diagnostics,
+                    revset_node,
+                    |diagnostics, node| {
+                        parse_evaluate_static_revset(language, diagnostics, &query, node.span)
+                    },
+                )?;
+                let is_contained = revset.containing_fn();
+                let out_property =
+                    self_property.and_then(move |commit| Ok(is_contained(commit.id()).block_on()?));
+                Ok(out_property.into_dyn_wrapped())
+            } else {
+                let repo = language.repo;
+                let revset_parse_context = language.revset_parse_context.clone();
+                let id_prefix_context = language.id_prefix_context;
+                let out_property =
+                    (self_property, revset_property).and_then(move |(commit, query)| {
+                        let (expression, _) =
+                            parse_revset_expression(&revset_parse_context, &query)?;
+                        let revset = evaluate_revset_expression(
+                            repo,
+                            &revset_parse_context,
+                            id_prefix_context,
+                            &expression,
+                        )?;
+                        Ok(revset.containing_fn()(commit.id()).block_on()?)
+                    });
+                Ok(out_property.into_dyn_wrapped())
+            }
         },
     );
-    map.insert(
+    methods.insert(
         "conflict",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1408,17 +851,17 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "empty",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
             let repo = language.repo;
             let out_property =
-                self_property.and_then(|commit| Ok(commit.is_empty(repo).block_on()?));
+                self_property.and_then(|commit| Ok(commit.is_empty(repo.index()).block_on()?));
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "diff",
         |language, diagnostics, _build_ctx, self_property, function| {
             let ([], [files_node]) = function.expect_arguments()?;
@@ -1437,7 +880,7 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "files",
         |language, diagnostics, _build_ctx, self_property, function| {
             let ([], [files_node]) = function.expect_arguments()?;
@@ -1454,13 +897,14 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
                 let entries: Vec<_> = tree
                     .entries_matching(&*matcher)
                     .map(|(path, value)| value.map(|value| TreeEntry { path, value }))
-                    .try_collect()?;
+                    .try_collect()
+                    .block_on()?;
                 Ok(entries)
             });
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "conflicted_files",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1469,13 +913,14 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
                 let entries: Vec<_> = tree
                     .conflicts()
                     .map(|(path, value)| value.map(|value| TreeEntry { path, value }))
-                    .try_collect()?;
+                    .try_collect()
+                    .block_on()?;
                 Ok(entries)
             });
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "root",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1485,7 +930,6 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
 }
 
 fn extract_working_copies(repo: &dyn Repo, commit: &Commit) -> Vec<WorkspaceRef> {
@@ -1520,51 +964,62 @@ fn expect_fileset_literal(
     })
 }
 
+fn parse_revset_expression(
+    revset_parse_context: &RevsetParseContext,
+    revset_str: &str,
+) -> Result<(Arc<UserRevsetExpression>, RevsetDiagnostics), RevsetParseError> {
+    let mut diagnostics = RevsetDiagnostics::new();
+    let expression = revset::parse(&mut diagnostics, revset_str, revset_parse_context)?;
+    Ok((expression, diagnostics))
+}
+
 fn evaluate_revset_expression(
-    language: &CommitTemplateLanguage,
-    span: pest::Span<'_>,
-    expression: &UserRevsetExpression,
-) -> Result<Box<dyn Revset>, TemplateParseError> {
-    let make_error = || TemplateParseError::expression("Failed to evaluate revset", span);
-    let repo = language.repo;
+    repo: &dyn Repo,
+    revset_parse_context: &RevsetParseContext,
+    id_prefix_context: &IdPrefixContext,
+    expression: &Arc<UserRevsetExpression>,
+) -> Result<Box<dyn Revset>, UserRevsetEvaluationError> {
     let symbol_resolver = revset_util::default_symbol_resolver(
         repo,
-        language.revset_parse_context.extensions.symbol_resolvers(),
-        language.id_prefix_context,
+        revset_parse_context.extensions.symbol_resolvers(),
+        id_prefix_context,
     );
     let revset = expression
         .resolve_user_expression(repo, &symbol_resolver)
-        .map_err(|err| make_error().with_source(err))?
+        .block_on()
+        .map_err(UserRevsetEvaluationError::Resolution)?
         .evaluate()
-        .map_err(|err| make_error().with_source(err))?;
+        .map_err(UserRevsetEvaluationError::Evaluation)?;
     Ok(revset)
 }
 
-fn evaluate_user_revset(
+fn parse_evaluate_static_revset(
     language: &CommitTemplateLanguage,
     diagnostics: &mut TemplateDiagnostics,
+    query: &str,
     span: pest::Span<'_>,
-    revset: &str,
 ) -> Result<Box<dyn Revset>, TemplateParseError> {
-    let mut inner_diagnostics = RevsetDiagnostics::new();
-    let expression = revset::parse(
-        &mut inner_diagnostics,
-        revset,
-        &language.revset_parse_context,
-    )
-    .map_err(|err| TemplateParseError::expression("In revset expression", span).with_source(err))?;
+    let (expression, inner_diagnostics) =
+        parse_revset_expression(&language.revset_parse_context, query).map_err(|err| {
+            TemplateParseError::expression("In revset expression", span).with_source(err)
+        })?;
     diagnostics.extend_with(inner_diagnostics, |diag| {
         TemplateParseError::expression("In revset expression", span).with_source(diag)
     });
-    evaluate_revset_expression(language, span, &expression)
+    evaluate_revset_expression(
+        language.repo,
+        &language.revset_parse_context,
+        language.id_prefix_context,
+        &expression,
+    )
+    .map_err(|err| {
+        TemplateParseError::expression("Failed to evaluate revset", span).with_source(err)
+    })
 }
 
-fn builtin_commit_evolution_entry_methods<'repo>()
--> CommitTemplateBuildMethodFnMap<'repo, CommitEvolutionEntry> {
-    // Not using maplit::hashmap!{} or custom declarative macro here because
-    // code completion inside macro is quite restricted.
-    let mut map = CommitTemplateBuildMethodFnMap::<CommitEvolutionEntry>::new();
-    map.insert(
+fn register_commit_evolution_entry_methods(table: &mut CommitTemplateSymbolTable<'_>) {
+    let mut methods = table.register_methods::<CommitEvolutionEntry>();
+    methods.insert(
         "commit",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1572,7 +1027,7 @@ fn builtin_commit_evolution_entry_methods<'repo>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "operation",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1580,7 +1035,7 @@ fn builtin_commit_evolution_entry_methods<'repo>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "predecessors",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1591,7 +1046,7 @@ fn builtin_commit_evolution_entry_methods<'repo>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "inter_diff",
         |language, diagnostics, _build_ctx, self_property, function| {
             let ([], [files_node]) = function.expect_arguments()?;
@@ -1605,19 +1060,18 @@ fn builtin_commit_evolution_entry_methods<'repo>()
             let out_property = self_property.and_then(move |entry| {
                 let predecessors = entry.predecessors().block_on()?;
                 let from_tree =
-                    rebase_to_dest_parent(repo, &predecessors, &entry.commit).block_on()?;
+                    rebase_to_dest_parent(repo.index(), &predecessors, &entry.commit).block_on()?;
                 let to_tree = entry.commit.tree();
                 Ok(TreeDiff {
                     from_tree,
                     to_tree,
                     matcher: matcher.clone(),
-                    copy_records: CopyRecords::default(), // TODO: copy tracking
+                    copy_records: Rc::new(CopyRecords::default()), // TODO: copy tracking
                 })
             });
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
 }
 
 /// Bookmark or tag name with metadata.
@@ -1790,7 +1244,9 @@ impl CommitRef {
             .get_or_try_init(|| {
                 let self_ids = self.target.present_adds().cloned().collect_vec();
                 let other_ids = tracking.target.present_adds().cloned().collect_vec();
-                Ok(revset::walk_revs(repo, &self_ids, &other_ids)?.count_estimate()?)
+                Ok(revset::walk_revs(repo, &self_ids, &other_ids)?
+                    .count_estimate()
+                    .block_on()?)
             })
             .copied()
     }
@@ -1805,7 +1261,9 @@ impl CommitRef {
             .get_or_try_init(|| {
                 let self_ids = self.target.present_adds().cloned().collect_vec();
                 let other_ids = tracking.target.present_adds().cloned().collect_vec();
-                Ok(revset::walk_revs(repo, &other_ids, &self_ids)?.count_estimate()?)
+                Ok(revset::walk_revs(repo, &other_ids, &self_ids)?
+                    .count_estimate()
+                    .block_on()?)
             })
             .copied()
     }
@@ -1874,9 +1332,9 @@ impl Template for Vec<WorkspaceRef> {
     }
 }
 
-fn builtin_workspace_ref_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, WorkspaceRef> {
-    let mut map = CommitTemplateBuildMethodFnMap::<WorkspaceRef>::new();
-    map.insert(
+fn register_workspace_ref_methods(table: &mut CommitTemplateSymbolTable<'_>) {
+    let mut methods = table.register_methods::<WorkspaceRef>();
+    methods.insert(
         "name",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1884,7 +1342,17 @@ fn builtin_workspace_ref_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'rep
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
+        "current_workspace",
+        |language, _diagnostics, _build_ctx, self_property, function| {
+            function.expect_no_arguments()?;
+            let current_workspace_name = language.workspace_name.clone();
+            let out_property =
+                self_property.map(move |ws_ref| ws_ref.name == current_workspace_name);
+            Ok(out_property.into_dyn_wrapped())
+        },
+    );
+    methods.insert(
         "target",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1892,7 +1360,7 @@ fn builtin_workspace_ref_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'rep
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "root",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1905,7 +1373,6 @@ fn builtin_workspace_ref_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'rep
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
 }
 
 #[expect(clippy::ref_option)]
@@ -1920,11 +1387,9 @@ where
     target.serialize(serializer)
 }
 
-fn builtin_commit_ref_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Rc<CommitRef>> {
-    // Not using maplit::hashmap!{} or custom declarative macro here because
-    // code completion inside macro is quite restricted.
-    let mut map = CommitTemplateBuildMethodFnMap::<Rc<CommitRef>>::new();
-    map.insert(
+fn register_commit_ref_methods(table: &mut CommitTemplateSymbolTable<'_>) {
+    let mut methods = table.register_methods::<Rc<CommitRef>>();
+    methods.insert(
         "name",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1932,7 +1397,7 @@ fn builtin_commit_ref_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, 
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "remote",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1940,7 +1405,7 @@ fn builtin_commit_ref_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, 
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "present",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1948,7 +1413,7 @@ fn builtin_commit_ref_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, 
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "conflict",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1956,7 +1421,7 @@ fn builtin_commit_ref_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, 
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "normal_target",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -1968,33 +1433,37 @@ fn builtin_commit_ref_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, 
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "removed_targets",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
             let repo = language.repo;
             let out_property = self_property.and_then(|commit_ref| {
-                let ids = commit_ref.target.present_removes();
-                let commits: Vec<_> = ids.map(|id| repo.store().get_commit(id)).try_collect()?;
+                let ids = commit_ref.target.removes().map(Option::as_ref);
+                let commits: Vec<_> = ids
+                    .map(|id| id.map(|id| repo.store().get_commit(id)).transpose())
+                    .try_collect()?;
                 Ok(commits)
             });
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "added_targets",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
             let repo = language.repo;
             let out_property = self_property.and_then(|commit_ref| {
-                let ids = commit_ref.target.present_adds();
-                let commits: Vec<_> = ids.map(|id| repo.store().get_commit(id)).try_collect()?;
+                let ids = commit_ref.target.adds().map(Option::as_ref);
+                let commits: Vec<_> = ids
+                    .map(|id| id.map(|id| repo.store().get_commit(id)).transpose())
+                    .try_collect()?;
                 Ok(commits)
             });
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "tracked",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2002,7 +1471,7 @@ fn builtin_commit_ref_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, 
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "tracking_present",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2010,7 +1479,7 @@ fn builtin_commit_ref_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, 
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "tracking_ahead_count",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2020,7 +1489,7 @@ fn builtin_commit_ref_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, 
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "tracking_behind_count",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2030,7 +1499,7 @@ fn builtin_commit_ref_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, 
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "synced",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2038,7 +1507,6 @@ fn builtin_commit_ref_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, 
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
 }
 
 /// Cache for reverse lookup refs.
@@ -2129,6 +1597,24 @@ impl AsRef<str> for RefSymbolBuf {
     }
 }
 
+impl From<RefSymbolBuf> for String {
+    fn from(value: RefSymbolBuf) -> Self {
+        value.0
+    }
+}
+
+impl PartialEq<String> for RefSymbolBuf {
+    fn eq(&self, other: &String) -> bool {
+        &self.0 == other
+    }
+}
+
+impl PartialEq<RefSymbolBuf> for String {
+    fn eq(&self, other: &RefSymbolBuf) -> bool {
+        self == &other.0
+    }
+}
+
 impl Display for RefSymbolBuf {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.pad(&revset::format_symbol(&self.0))
@@ -2147,11 +1633,9 @@ impl Template for RepoPathBuf {
     }
 }
 
-fn builtin_repo_path_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, RepoPathBuf> {
-    // Not using maplit::hashmap!{} or custom declarative macro here because
-    // code completion inside macro is quite restricted.
-    let mut map = CommitTemplateBuildMethodFnMap::<RepoPathBuf>::new();
-    map.insert(
+fn register_repo_path_methods(table: &mut CommitTemplateSymbolTable<'_>) {
+    let mut methods = table.register_methods::<RepoPathBuf>();
+    methods.insert(
         "absolute",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2165,7 +1649,7 @@ fn builtin_repo_path_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, R
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "display",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2174,7 +1658,7 @@ fn builtin_repo_path_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, R
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "parent",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2182,7 +1666,6 @@ fn builtin_repo_path_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, R
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
 }
 
 trait ShortestIdPrefixLen {
@@ -2201,9 +1684,10 @@ impl Template for ChangeId {
     }
 }
 
-fn builtin_change_id_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, ChangeId> {
-    let mut map = builtin_commit_or_change_id_methods::<ChangeId>();
-    map.insert(
+fn register_change_id_methods(table: &mut CommitTemplateSymbolTable<'_>) {
+    register_commit_or_change_id_methods::<ChangeId>(table);
+    let mut methods = table.register_methods::<ChangeId>();
+    methods.insert(
         "normal_hex",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2214,12 +1698,11 @@ fn builtin_change_id_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, C
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
 }
 
 impl ShortestIdPrefixLen for CommitId {
     fn shortest_prefix_len(&self, repo: &dyn Repo, index: &IdPrefixIndex) -> IndexResult<usize> {
-        index.shortest_commit_prefix_len(repo, self)
+        index.shortest_commit_prefix_len(repo, self).block_on()
     }
 }
 
@@ -2229,18 +1712,16 @@ impl Template for CommitId {
     }
 }
 
-fn builtin_commit_id_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, CommitId> {
-    builtin_commit_or_change_id_methods::<CommitId>()
+fn register_commit_id_methods(table: &mut CommitTemplateSymbolTable<'_>) {
+    register_commit_or_change_id_methods::<CommitId>(table);
 }
 
-fn builtin_commit_or_change_id_methods<'repo, O>() -> CommitTemplateBuildMethodFnMap<'repo, O>
+fn register_commit_or_change_id_methods<'repo, O>(table: &mut CommitTemplateSymbolTable<'repo>)
 where
-    O: Display + ShortestIdPrefixLen + 'repo,
+    O: Display + ShortestIdPrefixLen + TemplateValue + 'repo,
 {
-    // Not using maplit::hashmap!{} or custom declarative macro here because
-    // code completion inside macro is quite restricted.
-    let mut map = CommitTemplateBuildMethodFnMap::<O>::new();
-    map.insert(
+    let mut methods = table.register_methods::<O>();
+    methods.insert(
         "short",
         |language, diagnostics, build_ctx, self_property, function| {
             let ([], [len_node]) = function.expect_arguments()?;
@@ -2262,7 +1743,7 @@ where
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "shortest",
         |language, diagnostics, build_ctx, self_property, function| {
             let ([], [len_node]) = function.expect_arguments()?;
@@ -2277,7 +1758,7 @@ where
                 })
                 .transpose()?;
             let repo = language.repo;
-            let index = match language.id_prefix_context.populate(repo) {
+            let index = match language.id_prefix_context.populate(repo).block_on() {
                 Ok(index) => index,
                 Err(err) => {
                     // Not an error because we can still produce somewhat
@@ -2304,7 +1785,6 @@ where
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -2336,12 +1816,9 @@ impl ShortestIdPrefix {
     }
 }
 
-fn builtin_shortest_id_prefix_methods<'repo>()
--> CommitTemplateBuildMethodFnMap<'repo, ShortestIdPrefix> {
-    // Not using maplit::hashmap!{} or custom declarative macro here because
-    // code completion inside macro is quite restricted.
-    let mut map = CommitTemplateBuildMethodFnMap::<ShortestIdPrefix>::new();
-    map.insert(
+fn register_shortest_id_prefix_methods(table: &mut CommitTemplateSymbolTable<'_>) {
+    let mut methods = table.register_methods::<ShortestIdPrefix>();
+    methods.insert(
         "prefix",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2349,7 +1826,7 @@ fn builtin_shortest_id_prefix_methods<'repo>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "rest",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2357,7 +1834,7 @@ fn builtin_shortest_id_prefix_methods<'repo>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "upper",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2365,7 +1842,7 @@ fn builtin_shortest_id_prefix_methods<'repo>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "lower",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2373,16 +1850,15 @@ fn builtin_shortest_id_prefix_methods<'repo>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
 }
 
 /// Pair of trees to be diffed.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct TreeDiff {
     from_tree: MergedTree,
     to_tree: MergedTree,
     matcher: Rc<dyn Matcher>,
-    copy_records: CopyRecords,
+    copy_records: Rc<CopyRecords>,
 }
 
 impl TreeDiff {
@@ -2398,16 +1874,16 @@ impl TreeDiff {
             copy_records.add_records(records);
         }
         Ok(Self {
-            from_tree: commit.parent_tree(repo).await?,
+            from_tree: commit.parent_tree(repo.index()).await?,
             to_tree: commit.tree(),
             matcher,
-            copy_records,
+            copy_records: Rc::new(copy_records),
         })
     }
 
     fn diff_stream(&self) -> BoxStream<'_, CopiesTreeDiffEntry> {
         self.from_tree
-            .diff_stream_with_copies(&self.to_tree, &*self.matcher, &self.copy_records)
+            .diff_with_copies(&self.to_tree, &*self.matcher, &self.copy_records)
     }
 
     async fn collect_entries(&self) -> BackendResult<Vec<TreeDiffEntry>> {
@@ -2457,12 +1933,10 @@ where
     }
 }
 
-fn builtin_tree_diff_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, TreeDiff> {
-    type P<'repo> = CommitTemplatePropertyKind<'repo>;
-    // Not using maplit::hashmap!{} or custom declarative macro here because
-    // code completion inside macro is quite restricted.
-    let mut map = CommitTemplateBuildMethodFnMap::<TreeDiff>::new();
-    map.insert(
+fn register_tree_diff_methods(table: &mut CommitTemplateSymbolTable<'_>) {
+    let mut methods = table.register_methods::<TreeDiff>();
+    type P<'repo> = TemplatePropertyKind<'repo>;
+    methods.insert(
         "files",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2472,7 +1946,7 @@ fn builtin_tree_diff_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, T
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "color_words",
         |language, diagnostics, build_ctx, self_property, function| {
             let ([], [context_node]) = function.expect_arguments()?;
@@ -2517,7 +1991,7 @@ fn builtin_tree_diff_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, T
             Ok(P::wrap_template(template))
         },
     );
-    map.insert(
+    methods.insert(
         "git",
         |language, diagnostics, build_ctx, self_property, function| {
             let ([], [context_node]) = function.expect_arguments()?;
@@ -2560,7 +2034,7 @@ fn builtin_tree_diff_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, T
             Ok(P::wrap_template(template))
         },
     );
-    map.insert(
+    methods.insert(
         "stat",
         |language, diagnostics, build_ctx, self_property, function| {
             let ([], [width_node, max_bar_width_node]) =
@@ -2606,7 +2080,7 @@ fn builtin_tree_diff_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, T
                             .block_on()?;
                     Ok(DiffStatsFormatted {
                         stats,
-                        path_converter,
+                        path_converter: path_converter.clone(),
                         // TODO: fall back to current available width
                         width: width.unwrap_or(80),
                         options,
@@ -2616,7 +2090,7 @@ fn builtin_tree_diff_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, T
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "summary",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2633,7 +2107,6 @@ fn builtin_tree_diff_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, T
         },
     );
     // TODO: add support for external tools
-    map
 }
 
 /// [`MergedTree`] diff entry.
@@ -2680,12 +2153,9 @@ fn format_diff_path(
     }
 }
 
-fn builtin_tree_diff_entry_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, TreeDiffEntry>
-{
-    // Not using maplit::hashmap!{} or custom declarative macro here because
-    // code completion inside macro is quite restricted.
-    let mut map = CommitTemplateBuildMethodFnMap::<TreeDiffEntry>::new();
-    map.insert(
+fn register_tree_diff_entry_methods(table: &mut CommitTemplateSymbolTable<'_>) {
+    let mut methods = table.register_methods::<TreeDiffEntry>();
+    methods.insert(
         "path",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2693,7 +2163,7 @@ fn builtin_tree_diff_entry_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'r
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "display_diff_path",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2703,7 +2173,7 @@ fn builtin_tree_diff_entry_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'r
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "status",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2711,7 +2181,7 @@ fn builtin_tree_diff_entry_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'r
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "status_char",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2719,7 +2189,7 @@ fn builtin_tree_diff_entry_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'r
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "source",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2727,7 +2197,7 @@ fn builtin_tree_diff_entry_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'r
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "target",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2735,7 +2205,6 @@ fn builtin_tree_diff_entry_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'r
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
 }
 
 /// [`MergedTree`] entry.
@@ -2745,11 +2214,9 @@ pub struct TreeEntry {
     pub value: MergedTreeValue,
 }
 
-fn builtin_tree_entry_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, TreeEntry> {
-    // Not using maplit::hashmap!{} or custom declarative macro here because
-    // code completion inside macro is quite restricted.
-    let mut map = CommitTemplateBuildMethodFnMap::<TreeEntry>::new();
-    map.insert(
+fn register_tree_entry_methods(table: &mut CommitTemplateSymbolTable<'_>) {
+    let mut methods = table.register_methods::<TreeEntry>();
+    methods.insert(
         "path",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2757,7 +2224,7 @@ fn builtin_tree_entry_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, 
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "normal_value",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2765,7 +2232,25 @@ fn builtin_tree_entry_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, 
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
+        "removed_values",
+        |_language, _diagnostics, _build_ctx, self_property, function| {
+            function.expect_no_arguments()?;
+            let out_property =
+                self_property.map(|entry| entry.value.simplify().removes().cloned().collect_vec());
+            Ok(out_property.into_dyn_wrapped())
+        },
+    );
+    methods.insert(
+        "added_values",
+        |_language, _diagnostics, _build_ctx, self_property, function| {
+            function.expect_no_arguments()?;
+            let out_property =
+                self_property.map(|entry| entry.value.simplify().adds().cloned().collect_vec());
+            Ok(out_property.into_dyn_wrapped())
+        },
+    );
+    methods.insert(
         "conflict",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2773,7 +2258,7 @@ fn builtin_tree_entry_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, 
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "conflict_side_count",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2782,7 +2267,7 @@ fn builtin_tree_entry_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, 
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "file_type",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2791,7 +2276,7 @@ fn builtin_tree_entry_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, 
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "executable",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2800,26 +2285,71 @@ fn builtin_tree_entry_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, 
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
+}
+
+fn register_tree_value_methods(table: &mut CommitTemplateSymbolTable<'_>) {
+    let mut methods = table.register_methods::<TreeValue>();
+    methods.insert(
+        "object_id",
+        |_language, _diagnostics, _build_ctx, self_property, function| {
+            function.expect_no_arguments()?;
+            let out_property = self_property.map(|tree_value| tree_value_object_id(&tree_value));
+            Ok(out_property.into_dyn_wrapped())
+        },
+    );
+    methods.insert(
+        "file_type",
+        |_language, _diagnostics, _build_ctx, self_property, function| {
+            function.expect_no_arguments()?;
+            let out_property =
+                self_property.map(|tree_value| tree_value_file_type(&tree_value).to_owned());
+            Ok(out_property.into_dyn_wrapped())
+        },
+    );
+    methods.insert(
+        "executable",
+        |_language, _diagnostics, _build_ctx, self_property, function| {
+            function.expect_no_arguments()?;
+            let out_property = self_property.map(|tree_value| tree_value_executable(&tree_value));
+            Ok(out_property.into_dyn_wrapped())
+        },
+    );
 }
 
 impl Template for TreeValue {
     fn format(&self, formatter: &mut TemplateFormatter) -> io::Result<()> {
-        match self {
-            Self::File { id, .. } => write!(formatter, "{id}"),
-            Self::Symlink(id) => write!(formatter, "{id}"),
-            Self::Tree(id) => write!(formatter, "{id}"),
-            Self::GitSubmodule(id) => write!(formatter, "{id}"),
-        }
+        write!(formatter, "{}", tree_value_object_id(self))
+    }
+}
+
+fn tree_value_object_id(value: &TreeValue) -> String {
+    match value {
+        TreeValue::File { id, .. } => id.to_string(),
+        TreeValue::Symlink(id) => id.to_string(),
+        TreeValue::Tree(id) => id.to_string(),
+        TreeValue::GitSubmodule(id) => id.to_string(),
+    }
+}
+
+fn tree_value_file_type(value: &TreeValue) -> &'static str {
+    match value {
+        TreeValue::File { .. } => "file",
+        TreeValue::Symlink(_) => "symlink",
+        TreeValue::Tree(_) => "tree",
+        TreeValue::GitSubmodule(_) => "git-submodule",
+    }
+}
+
+fn tree_value_executable(value: &TreeValue) -> bool {
+    match value {
+        TreeValue::File { executable, .. } => *executable,
+        TreeValue::Symlink(_) | TreeValue::Tree(_) | TreeValue::GitSubmodule(_) => false,
     }
 }
 
 fn describe_file_type(value: &MergedTreeValue) -> &'static str {
     match value.as_resolved() {
-        Some(Some(TreeValue::File { .. })) => "file",
-        Some(Some(TreeValue::Symlink(_))) => "symlink",
-        Some(Some(TreeValue::Tree(_))) => "tree",
-        Some(Some(TreeValue::GitSubmodule(_))) => "git-submodule",
+        Some(Some(tree_value)) => tree_value_file_type(tree_value),
         Some(None) => "", // absent
         None => "conflict",
     }
@@ -2832,64 +2362,58 @@ fn is_executable_file(value: &MergedTreeValue) -> Option<bool> {
 
 /// [`DiffStats`] with rendering parameters.
 #[derive(Clone, Debug)]
-pub struct DiffStatsFormatted<'a> {
+pub struct DiffStatsFormatted {
     stats: DiffStats,
-    path_converter: &'a RepoPathUiConverter,
+    path_converter: RepoPathUiConverter,
     width: usize,
     options: DiffStatOptions,
 }
 
-impl Template for DiffStatsFormatted<'_> {
+impl Template for DiffStatsFormatted {
     fn format(&self, formatter: &mut TemplateFormatter) -> io::Result<()> {
         diff_util::show_diff_stats(
             formatter.as_mut(),
             &self.stats,
-            self.path_converter,
+            &self.path_converter,
             self.width,
             &self.options,
         )
     }
 }
 
-fn builtin_diff_stats_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, DiffStats> {
-    // Not using maplit::hashmap!{} or custom declarative macro here because
-    // code completion inside macro is quite restricted.
-    let mut map = CommitTemplateBuildMethodFnMap::<DiffStats>::new();
-    map.insert(
+fn register_diff_stats_methods(table: &mut CommitTemplateSymbolTable<'_>) {
+    let mut methods = table.register_methods::<DiffStatsFormatted>();
+    methods.insert(
         "files",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
-            let out_property = self_property.and_then(|diff| Ok(diff.entries().to_vec()));
+            let out_property = self_property.and_then(|fm| Ok(fm.stats.entries().to_vec()));
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "total_added",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
             let out_property =
-                self_property.and_then(|stats| Ok(i64::try_from(stats.count_total_added())?));
+                self_property.and_then(|fm| Ok(i64::try_from(fm.stats.count_total_added())?));
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "total_removed",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
             let out_property =
-                self_property.and_then(|stats| Ok(i64::try_from(stats.count_total_removed())?));
+                self_property.and_then(|fm| Ok(i64::try_from(fm.stats.count_total_removed())?));
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
 }
 
-fn builtin_diff_stat_entry_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, DiffStatEntry>
-{
-    // Not using maplit::hashmap!{} or custom declarative macro here because
-    // code completion inside macro is quite restricted.
-    let mut map = CommitTemplateBuildMethodFnMap::<DiffStatEntry>::new();
-    map.insert(
+fn register_diff_stat_entry_methods(table: &mut CommitTemplateSymbolTable<'_>) {
+    let mut methods = table.register_methods::<DiffStatEntry>();
+    methods.insert(
         "path",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2897,7 +2421,7 @@ fn builtin_diff_stat_entry_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'r
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "display_diff_path",
         |language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2907,7 +2431,7 @@ fn builtin_diff_stat_entry_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'r
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "status",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2915,7 +2439,7 @@ fn builtin_diff_stat_entry_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'r
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "status_char",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2923,7 +2447,7 @@ fn builtin_diff_stat_entry_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'r
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "lines_added",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2935,7 +2459,7 @@ fn builtin_diff_stat_entry_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'r
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "lines_removed",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2947,7 +2471,7 @@ fn builtin_diff_stat_entry_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'r
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "bytes_delta",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -2956,10 +2480,9 @@ fn builtin_diff_stat_entry_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'r
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CryptographicSignature {
     commit: Commit,
 }
@@ -2993,12 +2516,9 @@ impl CryptographicSignature {
     }
 }
 
-fn builtin_cryptographic_signature_methods<'repo>()
--> CommitTemplateBuildMethodFnMap<'repo, CryptographicSignature> {
-    // Not using maplit::hashmap!{} or custom declarative macro here because
-    // code completion inside macro is quite restricted.
-    let mut map = CommitTemplateBuildMethodFnMap::<CryptographicSignature>::new();
-    map.insert(
+fn register_cryptographic_signature_methods(table: &mut CommitTemplateSymbolTable<'_>) {
+    let mut methods = table.register_methods::<CryptographicSignature>();
+    methods.insert(
         "status",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -3010,7 +2530,7 @@ fn builtin_cryptographic_signature_methods<'repo>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "key",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -3018,7 +2538,7 @@ fn builtin_cryptographic_signature_methods<'repo>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "display",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -3026,7 +2546,6 @@ fn builtin_cryptographic_signature_methods<'repo>()
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
 }
 
 #[derive(Debug, Clone)]
@@ -3036,12 +2555,12 @@ pub struct AnnotationLine {
     pub line_number: usize,
     pub original_line_number: usize,
     pub first_line_in_hunk: bool,
+    pub hunk_index: usize,
 }
 
-fn builtin_annotation_line_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, AnnotationLine>
-{
-    let mut map = CommitTemplateBuildMethodFnMap::<AnnotationLine>::new();
-    map.insert(
+fn register_annotation_line_methods(table: &mut CommitTemplateSymbolTable<'_>) {
+    let mut methods = table.register_methods::<AnnotationLine>();
+    methods.insert(
         "commit",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -3049,7 +2568,7 @@ fn builtin_annotation_line_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'r
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "content",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -3057,7 +2576,7 @@ fn builtin_annotation_line_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'r
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "line_number",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -3065,7 +2584,7 @@ fn builtin_annotation_line_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'r
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "original_line_number",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -3074,7 +2593,7 @@ fn builtin_annotation_line_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'r
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "first_line_in_hunk",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -3082,7 +2601,14 @@ fn builtin_annotation_line_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'r
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
+    methods.insert(
+        "hunk_index",
+        |_language, _diagnostics, _build_ctx, self_property, function| {
+            function.expect_no_arguments()?;
+            let out_property = self_property.and_then(|line| Ok(i64::try_from(line.hunk_index)?));
+            Ok(out_property.into_dyn_wrapped())
+        },
+    );
 }
 
 impl Template for Trailer {
@@ -3097,9 +2623,9 @@ impl Template for Vec<Trailer> {
     }
 }
 
-fn builtin_trailer_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Trailer> {
-    let mut map = CommitTemplateBuildMethodFnMap::<Trailer>::new();
-    map.insert(
+fn register_trailer_methods(table: &mut CommitTemplateSymbolTable<'_>) {
+    let mut methods = table.register_methods::<Trailer>();
+    methods.insert(
         "key",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -3107,7 +2633,7 @@ fn builtin_trailer_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Tra
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map.insert(
+    methods.insert(
         "value",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
@@ -3115,13 +2641,12 @@ fn builtin_trailer_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Tra
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
 }
 
-fn builtin_trailer_list_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Vec<Trailer>> {
-    let mut map: CommitTemplateBuildMethodFnMap<Vec<Trailer>> =
-        template_builder::builtin_formattable_list_methods();
-    map.insert(
+fn register_trailer_list_methods(table: &mut CommitTemplateSymbolTable<'_>) {
+    register_formattable_list_methods::<_, Trailer>(table);
+    let mut methods = table.register_methods::<Vec<Trailer>>();
+    methods.insert(
         "contains_key",
         |language, diagnostics, build_ctx, self_property, function| {
             let [key_node] = function.expect_exact_arguments()?;
@@ -3132,7 +2657,6 @@ fn builtin_trailer_list_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo
             Ok(out_property.into_dyn_wrapped())
         },
     );
-    map
 }
 
 #[cfg(test)]
@@ -3140,9 +2664,11 @@ mod tests {
     use std::path::Component;
     use std::path::PathBuf;
 
+    use jiff::tz::TimeZone;
     use jj_lib::backend::CopyId;
     use jj_lib::backend::FileId;
     use jj_lib::backend::SymlinkId;
+    use jj_lib::backend::TreeId;
     use jj_lib::config::ConfigLayer;
     use jj_lib::config::ConfigSource;
     use jj_lib::fileset::FilesetAliasesMap;
@@ -3150,22 +2676,25 @@ mod tests {
     use jj_lib::revset::RevsetExpression;
     use jj_lib::revset::RevsetExtensions;
     use jj_lib::revset::RevsetWorkspaceContext;
+    use jj_lib::template_parser::FunctionCallNode;
+    use jj_lib::template_parser::TemplateAliasesMap;
     use testutils::TestRepoBackend;
     use testutils::TestWorkspace;
+    use testutils::prefetch_recording::Prefetch;
+    use testutils::prefetch_recording::PrefetchRecordingRepo;
     use testutils::repo_path_buf;
 
     use super::*;
-    use crate::template_parser::TemplateAliasesMap;
+    use crate::template_builder::BuildContext;
     use crate::templater::TemplateRenderer;
-    use crate::templater::WrapTemplateProperty;
 
     // TemplateBuildFunctionFn defined for<'a>
     type BuildFunctionFn = for<'a> fn(
         &CommitTemplateLanguage<'a>,
         &mut TemplateDiagnostics,
-        &BuildContext<CommitTemplatePropertyKind<'a>>,
+        &BuildContext<'a, '_>,
         &FunctionCallNode,
-    ) -> TemplateParseResult<CommitTemplatePropertyKind<'a>>;
+    ) -> TemplateParseResult<TemplatePropertyKind<'a>>;
 
     struct CommitTemplateTestEnv {
         test_workspace: TestWorkspace,
@@ -3216,11 +2745,15 @@ mod tests {
         }
 
         fn new_language(&self) -> CommitTemplateLanguage<'_> {
+            self.new_language_with_repo(self.test_workspace.repo.as_ref())
+        }
+
+        fn new_language_with_repo<'a>(&'a self, repo: &'a dyn Repo) -> CommitTemplateLanguage<'a> {
             let revset_parse_context = RevsetParseContext {
                 aliases_map: &self.revset_aliases_map,
                 local_variables: HashMap::new(),
                 user_email: "test.user@example.com",
-                date_pattern_context: chrono::DateTime::UNIX_EPOCH.fixed_offset().into(),
+                current_time: jiff::Timestamp::UNIX_EPOCH.to_zoned_datetime(TimeZone::UTC),
                 default_ignored_remote: None,
                 fileset_aliases_map: &self.fileset_aliases_map,
                 extensions: &self.revset_extensions,
@@ -3230,7 +2763,7 @@ mod tests {
                 }),
             };
             let mut language = CommitTemplateLanguage::new(
-                self.test_workspace.repo.as_ref(),
+                repo,
                 &self.path_converter,
                 self.test_workspace.workspace.workspace_name(),
                 revset_parse_context,
@@ -3239,17 +2772,16 @@ mod tests {
                 ConflictMarkerStyle::Diff,
                 &[] as &[Box<dyn CommitTemplateLanguageExtension>],
             );
-            // Not using .extend() to infer lifetime of f
+            let mut functions = language.symbol_table.register_functions();
             for (&name, &f) in &self.extra_functions {
-                language.build_fn_table.core.functions.insert(name, f);
+                functions.insert(name, f);
             }
             language
         }
 
         fn parse<'a, C>(&'a self, text: &str) -> TemplateParseResult<TemplateRenderer<'a, C>>
         where
-            C: Clone + 'a,
-            CommitTemplatePropertyKind<'a>: WrapTemplateProperty<'a, C>,
+            C: Clone + TemplateValue,
         {
             let language = self.new_language();
             let mut diagnostics = TemplateDiagnostics::new();
@@ -3261,10 +2793,10 @@ mod tests {
             )
         }
 
-        fn render_ok<'a, C>(&'a self, text: &str, context: &C) -> BString
+        #[track_caller]
+        fn render_ok<C>(&self, text: &str, context: &C) -> BString
         where
-            C: Clone + 'a,
-            CommitTemplatePropertyKind<'a>: WrapTemplateProperty<'a, C>,
+            C: Clone + TemplateValue,
         {
             let template = self.parse(text).unwrap();
             template.format_plain_text(context).into()
@@ -3321,6 +2853,59 @@ mod tests {
     }
 
     #[test]
+    fn test_tree_entry_removed_added_values() {
+        let env = CommitTemplateTestEnv::init();
+        let file = TreeValue::File {
+            id: FileId::from_hex("0123456789abcdef"),
+            executable: false,
+            copy_id: CopyId::from_hex("00"),
+        };
+        let entry = TreeEntry {
+            path: repo_path_buf("entry"),
+            value: MergedTreeValue::from_removes_adds(
+                [None],
+                [
+                    Some(file),
+                    Some(TreeValue::Symlink(SymlinkId::from_hex("abcdef"))),
+                ],
+            ),
+        };
+        let format_values = |method: &str| {
+            let template = format!(
+                r#"self.{method}().map(|tv| if(tv, tv.file_type() ++ ":" ++ tv.object_id(), "<absent>")).join(", ")"#
+            );
+            env.render_ok(&template, &entry)
+        };
+        insta::assert_snapshot!(format_values("removed_values"), @"<absent>");
+        insta::assert_snapshot!(
+            format_values("added_values"),
+            @"file:0123456789abcdef, symlink:abcdef"
+        );
+    }
+
+    #[test]
+    fn test_tree_value_tree() {
+        let tree_hex = "0000000000000000000000000000000000000000";
+        let tree_id = TreeId::from_hex(tree_hex);
+        let tree_val = TreeValue::Tree(tree_id);
+
+        assert_eq!(tree_value_file_type(&tree_val), "tree");
+        assert_eq!(tree_value_object_id(&tree_val), tree_hex);
+        assert!(!tree_value_executable(&tree_val));
+    }
+
+    #[test]
+    fn test_tree_value_git_submodule() {
+        let commit_hex = "1111111111111111111111111111111111111111";
+        let commit_id = CommitId::from_hex(commit_hex);
+        let sub_val = TreeValue::GitSubmodule(commit_id);
+
+        assert_eq!(tree_value_file_type(&sub_val), "git-submodule");
+        assert_eq!(tree_value_object_id(&sub_val), commit_hex);
+        assert!(!tree_value_executable(&sub_val));
+    }
+
+    #[test]
     fn test_ref_symbol_type() {
         let mut env = CommitTemplateTestEnv::init();
         env.add_function("sym", |language, diagnostics, build_ctx, function| {
@@ -3362,6 +2947,26 @@ mod tests {
 
         // JSON
         insta::assert_snapshot!(env.render_ok("json(self)", &sym("foo bar")), @r#""foo bar""#);
+
+        // coerce to integer
+        insta::assert_snapshot!(env.parse::<RefSymbolBuf>("fill(self, '')").err().unwrap(), @"
+         --> 1:6
+          |
+        1 | fill(self, '')
+          |      ^--^
+          |
+          = Expected expression of type `Integer`, but actual type is `RefSymbol`
+        ");
+
+        // unknown method
+        insta::assert_snapshot!(env.parse::<RefSymbolBuf>("self.foo()").err().unwrap(), @"
+         --> 1:6
+          |
+        1 | self.foo()
+          |      ^-^
+          |
+          = Method `foo` doesn't exist for type `RefSymbol`
+        ");
     }
 
     #[test]
@@ -3412,6 +3017,42 @@ mod tests {
             env.render_ok("json(self)", &repo_path_buf("dir/file")), @r#""dir/file""#);
         insta::assert_snapshot!(
             env.render_ok("json(self)", &None::<RepoPathBuf>), @"null");
+    }
+
+    #[test]
+    fn test_commit_contained_in_prefetches_prefixes() {
+        let env = CommitTemplateTestEnv::init();
+        let repo = env.test_workspace.repo.as_ref();
+        let workspace_name = env.test_workspace.workspace.workspace_name();
+        let wc_commit_id = repo.view().get_wc_commit_id(workspace_name).unwrap();
+        let wc_commit = repo.store().get_commit(wc_commit_id).unwrap();
+        let recording_repo = PrefetchRecordingRepo::new(repo);
+
+        let commit_prefix = wc_commit.id().hex()[..12].to_owned();
+        let change_prefix = wc_commit.change_id().reverse_hex()[..12].to_owned();
+        let root_prefix = repo.store().root_commit_id().hex()[..12].to_owned();
+        let text = format!(
+            r#"self.contained_in("{commit_prefix} | {change_prefix} | commit_id({root_prefix})")"#
+        );
+        let language = env.new_language_with_repo(&recording_repo);
+        let template: TemplateRenderer<'_, Commit> = template_builder::parse(
+            &language,
+            &mut TemplateDiagnostics::new(),
+            &text,
+            &env.template_aliases_map,
+        )
+        .unwrap();
+
+        // A literal revset is resolved when the template is built.
+        assert_eq!(
+            recording_repo.take_prefetches(),
+            vec![Prefetch {
+                commit_prefixes: [commit_prefix, root_prefix].into_iter().sorted().collect(),
+                change_prefixes: vec![change_prefix],
+            }]
+        );
+        insta::assert_snapshot!(
+            BString::from(template.format_plain_text(&wc_commit)), @"true");
     }
 
     #[test]

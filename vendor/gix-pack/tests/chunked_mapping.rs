@@ -189,7 +189,7 @@ fn write_pack(dir: &Path, blobs: Vec<Blob>) -> TestPack {
         move || Ok((resolve_in_whole, whole)),
         &mut entries,
         None,
-        &mut gix_features::progress::Discard,
+        &mut gix_utils::progress::Discard,
         &mut File::create(&index_path).unwrap(),
         &AtomicBool::new(false),
         SHA1,
@@ -212,7 +212,7 @@ fn write_pack_through_bundle_writer(dir: &Path, blobs: Vec<Blob>) -> TestPack {
     let outcome = gix_pack::Bundle::write_to_directory(
         &mut pack.as_slice(),
         Some(dir),
-        &mut gix_features::progress::Discard,
+        &mut gix_utils::progress::Discard,
         &AtomicBool::new(false),
         None::<gix_object::find::Never>,
         SHA1,
@@ -255,7 +255,7 @@ fn write_multi_index(dir: &Path, indexes: &[&Path]) -> PathBuf {
     gix_pack::multi_index::write_from_index_paths(
         indexes.iter().map(|path| path.to_path_buf()).collect(),
         &mut file,
-        &mut gix_features::progress::Discard,
+        &mut gix_utils::progress::Discard,
         &AtomicBool::new(false),
         gix_pack::multi_index::write::Options { object_hash: SHA1 },
     )
@@ -406,7 +406,7 @@ fn decode_at<T: FileData>(pack: &gix_pack::data::File<T>, offset: u64) -> Vec<u8
             entry,
             &mut out,
             &mut gix_zlib::Inflate::default(),
-            &|_, _| None,
+            &|_, _| Ok(None),
             &mut gix_pack::cache::Never,
         )
         .unwrap();
@@ -630,8 +630,9 @@ fn maps_one_vma_per_chunk() {
     let index = gix_pack::index::File::at(&pack.index_path, SHA1).unwrap();
     let multi_index = gix_pack::multi_index::File::at(&multi_index_path, None).unwrap();
     for (id, content) in pack.blobs.iter().step_by(97) {
-        let (_, offset) =
-            multi_index.pack_id_and_pack_offset_at_index(multi_index.lookup(id).unwrap());
+        let (_, offset) = multi_index
+            .pack_id_and_pack_offset_at_index(multi_index.lookup(id).unwrap())
+            .unwrap();
         assert_eq!(
             offset,
             index.pack_offset_at_index(index.lookup(id).unwrap())
@@ -762,8 +763,9 @@ fn one_budget_for_several_packs_and_a_midx() {
         .collect();
     for (pack, index) in packs.iter().zip(&indexes) {
         for (id, content) in &pack.blobs {
-            let (pack_id, offset) =
-                multi_index.pack_id_and_pack_offset_at_index(multi_index.lookup(id).unwrap());
+            let (pack_id, offset) = multi_index
+                .pack_id_and_pack_offset_at_index(multi_index.lookup(id).unwrap())
+                .unwrap();
             assert!(decode_at(&data[pack_id as usize], offset) == *content);
             assert_eq!(
                 index.pack_offset_at_index(index.lookup(id).unwrap()),
@@ -782,8 +784,9 @@ fn one_budget_for_several_packs_and_a_midx() {
         assert_eq!(maps_of(&pack.data_path).len(), 1);
         assert_eq!(maps_of(&pack.index_path).len(), 1);
         let id = &pack.blobs[0].0;
-        let (pack_id, _) =
-            multi_index.pack_id_and_pack_offset_at_index(multi_index.lookup(id).unwrap());
+        let (pack_id, _) = multi_index
+            .pack_id_and_pack_offset_at_index(multi_index.lookup(id).unwrap())
+            .unwrap();
         testing::clear_marks();
         decode_at(
             &data[pack_id as usize],
@@ -1106,7 +1109,14 @@ fn rows(table: &Table) -> Vec<Row> {
     let middle_index = table.index.lookup(middle_id).unwrap() as usize;
     let midx_index = table.multi_index.lookup(middle_id).unwrap() as usize;
     let large_midx_index = (0..table.multi_index.num_objects())
-        .find(|&entry| table.multi_index.pack_id_and_pack_offset_at_index(entry).1 == LARGE_OFFSET)
+        .find(|&entry| {
+            table
+                .multi_index
+                .pack_id_and_pack_offset_at_index(entry)
+                .unwrap()
+                .1
+                == LARGE_OFFSET
+        })
         .unwrap() as usize;
     let large_loff = midx.chunk(b"LOFF");
     let midx_fan = midx.chunk(b"OIDF").start;
@@ -1163,7 +1173,7 @@ fn rows(table: &Table) -> Vec<Row> {
                     let entry = table.data.entry(table.ranges[tip].start as u64).unwrap();
                     let outcome = table
                         .data
-                        .decode_header(entry, &mut gix_zlib::Inflate::default(), &|_| None)
+                        .decode_header(entry, &mut gix_zlib::Inflate::default(), &|_| Ok(None))
                         .unwrap();
                     kept(outcome)
                 },
@@ -1227,7 +1237,7 @@ fn rows(table: &Table) -> Vec<Row> {
                         table
                             .data
                             .verify_checksum(
-                                &mut gix_features::progress::Discard,
+                                &mut gix_utils::progress::Discard,
                                 &AtomicBool::new(false),
                             )
                             .unwrap(),
@@ -1324,7 +1334,7 @@ fn rows(table: &Table) -> Vec<Row> {
                         table
                             .index
                             .verify_checksum(
-                                &mut gix_features::progress::Discard,
+                                &mut gix_utils::progress::Discard,
                                 &AtomicBool::new(false),
                             )
                             .unwrap(),
@@ -1372,7 +1382,8 @@ fn rows(table: &Table) -> Vec<Row> {
                 kept(
                     table
                         .multi_index
-                        .pack_id_and_pack_offset_at_index(midx_index as u32),
+                        .pack_id_and_pack_offset_at_index(midx_index as u32)
+                        .unwrap(),
                 )
             },
             vec![(midx_path.clone(), midx.offsets(midx_index))],
@@ -1383,7 +1394,8 @@ fn rows(table: &Table) -> Vec<Row> {
                 kept(
                     table
                         .multi_index
-                        .pack_id_and_pack_offset_at_index(large_midx_index as u32),
+                        .pack_id_and_pack_offset_at_index(large_midx_index as u32)
+                        .unwrap(),
                 )
             },
             vec![
@@ -1404,7 +1416,7 @@ fn rows(table: &Table) -> Vec<Row> {
                         table
                             .multi_index
                             .verify_checksum(
-                                &mut gix_features::progress::Discard,
+                                &mut gix_utils::progress::Discard,
                                 &AtomicBool::new(false),
                             )
                             .unwrap(),

@@ -16,7 +16,6 @@ use clap_complete::ArgValueCandidates;
 use clap_complete::ArgValueCompleter;
 use futures::TryStreamExt as _;
 use futures::future::try_join_all;
-use indexmap::IndexSet;
 use itertools::Itertools as _;
 use jj_lib::copies::CopyRecords;
 use jj_lib::merge::Diff;
@@ -27,11 +26,10 @@ use tracing::instrument;
 use crate::cli_util::CommandHelper;
 use crate::cli_util::RevisionArg;
 use crate::cli_util::print_unmatched_explicit_paths;
-use crate::cli_util::short_commit_hash;
 use crate::command_error::CommandError;
-use crate::command_error::user_error;
 use crate::complete;
 use crate::diff_util::DiffFormatArgs;
+use crate::diff_util::check_diff_revset_has_no_gaps;
 use crate::diff_util::get_copy_records;
 use crate::diff_util::show_templated;
 use crate::ui::Ui;
@@ -146,40 +144,27 @@ pub(crate) async fn cmd_diff(
             .unwrap_or(std::slice::from_ref(&RevisionArg::AT));
         let revisions_evaluator = workspace_command.parse_union_revsets(ui, revision_args)?;
         let target_expression = revisions_evaluator.expression();
-        let mut gaps_revset = workspace_command
-            .attach_revset_evaluator(
-                target_expression
-                    .roots()
-                    .range(&target_expression.heads())
-                    .minus(target_expression),
-            )
-            .evaluate_to_commit_ids()?;
-        if let Some(commit_id) = gaps_revset.try_next().await? {
-            return Err(
-                user_error("Cannot diff revsets with gaps in.").hinted(format!(
-                    "Revision {} would need to be in the set.",
-                    short_commit_hash(&commit_id)
-                )),
-            );
-        }
+        check_diff_revset_has_no_gaps(&workspace_command, target_expression).await?;
         let heads: Vec<_> = workspace_command
             .attach_revset_evaluator(target_expression.heads())
-            .evaluate_to_commits()?
+            .evaluate_to_commits()
+            .await?
             .try_collect()
             .await?;
         let roots: Vec<_> = workspace_command
             .attach_revset_evaluator(target_expression.roots())
-            .evaluate_to_commits()?
+            .evaluate_to_commits()
+            .await?
             .try_collect()
             .await?;
 
         // Collect parents outside of revset to preserve parent order
-        let parents: IndexSet<_> = try_join_all(roots.iter().map(|c| c.parents()))
+        let parents = try_join_all(roots.iter().map(|c| c.parents()))
             .await?
             .into_iter()
             .flatten()
-            .collect();
-        let parents = parents.into_iter().collect_vec();
+            .unique()
+            .collect_vec();
         from_tree = merge_commit_trees(repo.as_ref(), &parents).await?;
         to_tree = merge_commit_trees(repo.as_ref(), &heads).await?;
 
@@ -210,7 +195,7 @@ pub(crate) async fn cmd_diff(
 
     ui.request_pager();
     if let Some(template) = &maybe_template {
-        let tree_diff = from_tree.diff_stream_with_copies(&to_tree, &matcher, &copy_records);
+        let tree_diff = from_tree.diff_with_copies(&to_tree, &matcher, &copy_records);
         show_templated(ui.stdout_formatter().as_mut(), tree_diff, template).await?;
     }
     diff_renderer

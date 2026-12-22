@@ -16,19 +16,20 @@ use std::assert_matches;
 
 use futures::StreamExt as _;
 use indoc::indoc;
-use jj_lib::backend::BackendError;
-use jj_lib::backend::ChangeId;
-use jj_lib::backend::MillisSinceEpoch;
-use jj_lib::backend::Signature;
-use jj_lib::backend::Timestamp;
-use jj_lib::config::ConfigLayer;
-use jj_lib::config::ConfigSource;
-use jj_lib::config::StackedConfig;
-use jj_lib::matchers::EverythingMatcher;
-use jj_lib::merged_tree::MergedTree;
+use jj_config::config::ConfigLayer;
+use jj_config::config::ConfigSource;
+use jj_config::config::StackedConfig;
+use jj_core::backend::BackendError;
+use jj_core::backend::ChangeId;
+use jj_core::backend::MillisSinceEpoch;
+use jj_core::backend::Signature;
+use jj_core::backend::Timestamp;
+use jj_core::matchers::EverythingMatcher;
+use jj_core::merged_tree::MergedTree;
+use jj_core::repo_path::RepoPath;
+use jj_core::repo_path::RepoPathBuf;
+use jj_core::time_util;
 use jj_lib::repo::Repo as _;
-use jj_lib::repo_path::RepoPath;
-use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::rewrite::RebaseOptions;
 use pollster::FutureExt as _;
 use test_case::test_case;
@@ -56,7 +57,7 @@ fn config_with_commit_timestamp(timestamp: &str) -> StackedConfig {
 
 fn diff_paths(from_tree: &MergedTree, to_tree: &MergedTree) -> Vec<RepoPathBuf> {
     from_tree
-        .diff_stream(to_tree, &EverythingMatcher)
+        .diff(to_tree, &EverythingMatcher)
         .map(|diff| {
             diff.values.unwrap();
             diff.path
@@ -121,13 +122,13 @@ fn test_initial(backend: TestRepoBackend) -> TestResult {
     let repo = tx.commit("test").block_on()?;
 
     let parents = commit.parents().block_on()?;
-    assert_eq!(parents, vec![store.root_commit()]);
+    assert_eq!(parents, vec![store.root_commit().block_on()]);
     assert!(commit.store_commit().predecessors.is_empty());
     assert_eq!(commit.description(), "description");
     assert_eq!(commit.author(), &author_signature);
     assert_eq!(commit.committer(), &committer_signature);
     assert_eq!(
-        diff_paths(&store.root_commit().tree(), &commit.tree()),
+        diff_paths(&store.root_commit().block_on().tree(), &commit.tree()),
         to_owned_path_vec(&[dir_file_path, root_file_path]),
     );
     assert_matches!(
@@ -191,12 +192,13 @@ fn test_rewrite(backend: TestRepoBackend) -> TestResult {
     let rewritten_commit = tx
         .repo_mut()
         .rewrite_commit(&initial_commit)
+        .block_on()
         .set_tree(rewritten_tree)
         .write_unwrap();
     tx.repo_mut().rebase_descendants().block_on()?;
     let repo = tx.commit("test").block_on()?;
     let parents = rewritten_commit.parents().block_on()?;
-    assert_eq!(parents, vec![store.root_commit()]);
+    assert_eq!(parents, vec![store.root_commit().block_on()]);
     assert_eq!(
         rewritten_commit.store_commit().predecessors,
         [initial_commit.id().clone()]
@@ -212,7 +214,10 @@ fn test_rewrite(backend: TestRepoBackend) -> TestResult {
         rewrite_settings.user_email()
     );
     assert_eq!(
-        diff_paths(&store.root_commit().tree(), &rewritten_commit.tree()),
+        diff_paths(
+            &store.root_commit().block_on().tree(),
+            &rewritten_commit.tree()
+        ),
         to_owned_path_vec(&[dir_file_path, root_file_path]),
     );
     assert_eq!(
@@ -267,7 +272,11 @@ fn test_rewrite_update_missing_user(backend: TestRepoBackend) -> TestResult {
     let repo = test_env.load_repo_at_head(&settings, test_repo.repo_path());
     let initial_commit = repo.store().get_commit(initial_commit.id())?;
     let mut tx = repo.start_transaction();
-    let rewritten_commit = tx.repo_mut().rewrite_commit(&initial_commit).write_unwrap();
+    let rewritten_commit = tx
+        .repo_mut()
+        .rewrite_commit(&initial_commit)
+        .block_on()
+        .write_unwrap();
 
     assert_eq!(rewritten_commit.author().name, "Configured User");
     assert_eq!(
@@ -303,8 +312,7 @@ fn test_rewrite_resets_author_timestamp(backend: TestRepoBackend) -> TestResult 
         .write_unwrap();
     tx.commit("test").block_on()?;
 
-    let initial_timestamp =
-        Timestamp::from_datetime(chrono::DateTime::parse_from_rfc3339(initial_timestamp)?);
+    let initial_timestamp = time_util::parse_datetime(initial_timestamp)?;
     assert_eq!(initial_commit.author().timestamp, initial_timestamp);
     assert_eq!(initial_commit.committer().timestamp, initial_timestamp);
 
@@ -318,13 +326,13 @@ fn test_rewrite_resets_author_timestamp(backend: TestRepoBackend) -> TestResult 
     let rewritten_commit_1 = tx
         .repo_mut()
         .rewrite_commit(&initial_commit)
+        .block_on()
         .set_description("No longer discardable")
         .write_unwrap();
     tx.repo_mut().rebase_descendants().block_on()?;
     tx.commit("test").block_on()?;
 
-    let new_timestamp_1 =
-        Timestamp::from_datetime(chrono::DateTime::parse_from_rfc3339(new_timestamp_1)?);
+    let new_timestamp_1 = time_util::parse_datetime(new_timestamp_1)?;
     assert_ne!(new_timestamp_1, initial_timestamp);
 
     assert_eq!(rewritten_commit_1.author().timestamp, new_timestamp_1);
@@ -341,13 +349,13 @@ fn test_rewrite_resets_author_timestamp(backend: TestRepoBackend) -> TestResult 
     let rewritten_commit_2 = tx
         .repo_mut()
         .rewrite_commit(&rewritten_commit_1)
+        .block_on()
         .set_description("New description")
         .write_unwrap();
     tx.repo_mut().rebase_descendants().block_on()?;
     tx.commit("test").block_on()?;
 
-    let new_timestamp_2 =
-        Timestamp::from_datetime(chrono::DateTime::parse_from_rfc3339(new_timestamp_2)?);
+    let new_timestamp_2 = time_util::parse_datetime(new_timestamp_2)?;
     assert_ne!(new_timestamp_2, new_timestamp_1);
 
     assert_eq!(rewritten_commit_2.author().timestamp, new_timestamp_1);
@@ -376,7 +384,7 @@ fn test_rewrite_to_identical_commit(backend: TestRepoBackend) -> TestResult {
 
     // Create commit identical to the original
     let mut tx = repo.start_transaction();
-    let mut builder = tx.repo_mut().rewrite_commit(&commit1).detach();
+    let mut builder = tx.repo_mut().rewrite_commit(&commit1).block_on().detach();
     builder.set_predecessors(vec![]);
     // Writing to the store should work
     let commit2 = builder.write_hidden().block_on()?;
@@ -392,11 +400,13 @@ fn test_rewrite_to_identical_commit(backend: TestRepoBackend) -> TestResult {
     let mut tx = repo.start_transaction();
     tx.repo_mut()
         .rewrite_commit(&commit1)
+        .block_on()
         .set_description("rewritten")
         .write_unwrap();
     let result = tx
         .repo_mut()
         .rewrite_commit(&commit1)
+        .block_on()
         .set_description("rewritten")
         .write()
         .block_on();
@@ -426,7 +436,7 @@ fn test_rewrite_to_identical_commit_with_custom_index(exact: bool) -> TestResult
     let repo = tx.commit("test").block_on()?;
 
     let mut tx = repo.start_transaction();
-    let mut builder = tx.repo_mut().rewrite_commit(&commit1).detach();
+    let mut builder = tx.repo_mut().rewrite_commit(&commit1).block_on().detach();
     builder.set_predecessors(vec![]);
     let result = builder.write(tx.repo_mut()).block_on();
     if exact {
@@ -470,7 +480,11 @@ fn test_commit_builder_descendants(backend: TestRepoBackend) -> TestResult {
 
     // Test with for_rewrite_from()
     let mut tx = repo.start_transaction();
-    let commit4 = tx.repo_mut().rewrite_commit(&commit2).write_unwrap();
+    let commit4 = tx
+        .repo_mut()
+        .rewrite_commit(&commit2)
+        .block_on()
+        .write_unwrap();
     let rebase_map =
         rebase_descendants_with_options_return_map(tx.repo_mut(), &RebaseOptions::default());
     assert_rebased_onto(tx.repo_mut(), &rebase_map, &commit3, &[commit4.id()]);
@@ -480,11 +494,94 @@ fn test_commit_builder_descendants(backend: TestRepoBackend) -> TestResult {
     let mut tx = repo.start_transaction();
     tx.repo_mut()
         .rewrite_commit(&commit2)
+        .block_on()
         .clear_rewrite_source()
         .generate_new_change_id()
         .write_unwrap();
     let rebase_map =
         rebase_descendants_with_options_return_map(tx.repo_mut(), &RebaseOptions::default());
     assert!(rebase_map.is_empty());
+    Ok(())
+}
+
+#[test]
+fn test_write_notes_fresh_change_id() -> TestResult {
+    // The test settings seed the random source (`debug.randomness-seed`); jj
+    // notes a drawn change id all the same, and the index decides what a
+    // seeded draw is worth.
+    let (test_repo, noted) = TestRepo::init_recording_fresh_change_ids(&testutils::user_settings());
+    let repo = &test_repo.repo;
+    let root_commit_id = repo.store().root_commit_id().clone();
+    let take_noted = || std::mem::take(&mut *noted.lock().unwrap());
+
+    // A new commit's change id is drawn for it.
+    let mut tx = repo.start_transaction();
+    let commit1 = tx
+        .repo_mut()
+        .new_commit(
+            vec![root_commit_id.clone()],
+            repo.store().empty_merged_tree(),
+        )
+        .write_unwrap();
+    assert_eq!(take_noted(), vec![commit1.change_id().clone()]);
+
+    // A rewrite keeps the change id it was given.
+    let commit2 = tx
+        .repo_mut()
+        .rewrite_commit(&commit1)
+        .block_on()
+        .set_description("rewritten")
+        .write_unwrap();
+    assert_eq!(commit2.change_id(), commit1.change_id());
+    assert_eq!(take_noted(), vec![]);
+
+    // A rewrite that draws a new change id, attached and detached.
+    let commit3 = tx
+        .repo_mut()
+        .rewrite_commit(&commit2)
+        .block_on()
+        .clear_rewrite_source()
+        .generate_new_change_id()
+        .write_unwrap();
+    assert_ne!(commit3.change_id(), commit2.change_id());
+    assert_eq!(take_noted(), vec![commit3.change_id().clone()]);
+    let mut detached = tx.repo_mut().rewrite_commit(&commit3).block_on().detach();
+    detached.clear_rewrite_source();
+    detached.generate_new_change_id();
+    let commit4 = detached.write(tx.repo_mut()).block_on()?;
+    assert_ne!(commit4.change_id(), commit3.change_id());
+    assert_eq!(take_noted(), vec![commit4.change_id().clone()]);
+
+    // A change id set by the caller was not drawn, nor is a drawn one the
+    // caller replaced, but one drawn after it is.
+    let given = ChangeId::new(vec![7; 16]);
+    let commit5 = tx
+        .repo_mut()
+        .new_commit(
+            vec![root_commit_id.clone()],
+            repo.store().empty_merged_tree(),
+        )
+        .set_change_id(given.clone())
+        .write_unwrap();
+    assert_eq!(commit5.change_id(), &given);
+    assert_eq!(take_noted(), vec![]);
+    let commit6 = tx
+        .repo_mut()
+        .new_commit(vec![root_commit_id], repo.store().empty_merged_tree())
+        .set_change_id(given.clone())
+        .generate_new_change_id()
+        .write_unwrap();
+    assert_ne!(commit6.change_id(), &given);
+    assert_eq!(take_noted(), vec![commit6.change_id().clone()]);
+
+    // A commit written without being made visible is not noted.
+    tx.repo_mut()
+        .new_commit(vec![commit6.id().clone()], repo.store().empty_merged_tree())
+        .detach()
+        .write_hidden()
+        .block_on()?;
+    assert_eq!(take_noted(), vec![]);
+    tx.repo_mut().rebase_descendants().block_on()?;
+    tx.commit("test").block_on()?;
     Ok(())
 }

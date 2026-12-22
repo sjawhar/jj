@@ -12,17 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![expect(missing_docs)]
+//! Functions for rewriting commits, e.g. rebasing, duplicating, and squashing.
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::iter;
-use std::mem;
 use std::slice;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 
 use futures::StreamExt as _;
 use futures::TryStreamExt as _;
@@ -32,52 +27,41 @@ use futures::try_join;
 use indexmap::IndexMap;
 use indexmap::IndexSet;
 use itertools::Itertools as _;
-use tracing::instrument;
+use jj_core::backend::BackendError;
+use jj_core::backend::BackendResult;
+use jj_core::backend::CommitId;
+use jj_core::backend::MergedTreeValue;
+use jj_core::backend::MergedTreeValueExt as _;
+use jj_core::commit::Commit;
+use jj_core::commit::CommitIteratorExt as _;
+use jj_core::commit::conflict_label_for_commits;
+pub use jj_core::commit::steps_writing_trees;
+use jj_core::conflict_labels::ConflictLabels;
+use jj_core::index::Index;
+use jj_core::index::IndexResult;
+use jj_core::index::ResolvedChangeTargets;
+use jj_core::iter_util::fallible_any;
+use jj_core::matchers::Matcher;
+use jj_core::matchers::Visit;
+use jj_core::merge::Diff;
+use jj_core::merge::Merge;
+use jj_core::merge_contributions::MemberToken;
+use jj_core::merge_contributions::MergeContributions;
+use jj_core::merged_tree::MergedTree;
+use jj_core::merged_tree_builder::MergedTreeBuilder;
+use jj_core::repo_path::RepoPath;
+use jj_core::repo_path::RepoPathBuf;
+use jj_core::revset_backend::RevsetStreamExt as _;
+use jj_core::virtual_base;
 
-use crate::backend::BackendError;
-use crate::backend::BackendResult;
-use crate::backend::CommitId;
-use crate::backend::MergedTreeValue;
-use crate::backend::MergedTreeValueExt as _;
-use crate::commit::Commit;
-use crate::commit::CommitIteratorExt as _;
-use crate::commit::conflict_label_for_commits;
 use crate::commit_builder::CommitBuilder;
-use crate::conflict_labels::ConflictLabels;
-use crate::index::Index;
-use crate::index::IndexResult;
-use crate::index::ResolvedChangeTargets;
-use crate::iter_util::fallible_any;
-use crate::matchers::FilesMatcher;
-use crate::matchers::Matcher;
-use crate::matchers::Visit;
-use crate::merge::Diff;
-use crate::merge::Merge;
-use crate::merge_contributions;
-use crate::merge_contributions::MemberToken;
-use crate::merge_contributions::MergeContributions;
-use crate::merge_contributions::PathOrigins;
-use crate::merge_fold::FoldedMerge;
-use crate::merge_rule;
-use crate::merged_tree::MergedTree;
-use crate::merged_tree_builder::MergedTreeBuilder;
 use crate::repo::MutableRepo;
 use crate::repo::Repo;
-use crate::repo_path::RepoPath;
-use crate::repo_path::RepoPathBuf;
 use crate::revset::RevsetExpression;
-use crate::revset::RevsetStreamExt as _;
-use crate::store::Store;
-use crate::virtual_base;
 
 /// Merges `commits` and tries to resolve any conflicts recursively.
-#[instrument(skip(repo))]
 pub async fn merge_commit_trees(repo: &dyn Repo, commits: &[Commit]) -> BackendResult<MergedTree> {
-    if let [commit] = commits {
-        Ok(commit.tree())
-    } else {
-        merge_trees_of_commits(repo.store(), repo.index(), commits, true).await
-    }
+    jj_core::commit::merge_commit_trees(repo.store(), repo.index(), commits).await
 }
 
 /// Merges `commits`, each with the token of the member it belongs to, as
@@ -93,10 +77,10 @@ pub async fn merge_commit_trees(repo: &dyn Repo, commits: &[Commit]) -> BackendR
 /// this returns is the one [`merge_commit_trees`] gives. A text conflict is
 /// read once with each of its distinct bases first, the other terms in a
 /// canonical order ([`crate::merge_contributions::Split`]), so that the same
-/// terms are read the same way whatever order the fold left them in, and
-/// every hunk any order of them shows is in some split. A split's regions
-/// can differ from the hunks jj materializes for the merge, which follow
-/// jj's own order of the terms. Where the reading of the merge
+/// terms are read the same way whatever order the fold left them in. The
+/// split ignores serialized virtual-base annotations as alignment anchors.
+/// The hunks jj materializes use the stored terms in jj's own order.
+/// Where the reading of the merge
 /// does not rebuild what jj merged, this fails with a
 /// [`crate::merge_contributions::ContributionError`] rather than give a
 /// partial answer.
@@ -107,35 +91,15 @@ pub async fn merge_commit_trees_with_contributions(
     bases: &[Commit],
     paths: &[RepoPathBuf],
 ) -> BackendResult<MergeContributions> {
-    let store = repo.store();
-    let entering =
-        merge_contributions::entering_origins(repo, commits, reference, bases, paths).await?;
-    let named_ids = commits
-        .iter()
-        .map(|(commit, _)| commit.id().clone())
-        .collect_vec();
-    let call = merge_contributions::Call::new(&named_ids);
-    // The commits are merged in the order `merge_trees_of_commits` merges them.
-    let mut commit_ids = named_ids.clone();
-    if commit_ids.len() > 2 {
-        commit_ids.sort_unstable();
-    }
-    let fold = ContributionFold {
-        order: &commit_ids,
-        paths,
-        entering: &entering,
-        started: AtomicBool::new(false),
-        call: &call,
-    };
-    let merged = Box::pin(fold_commits(
-        store,
+    jj_core::commit::merge_commit_trees_with_contributions(
+        repo.store(),
         repo.index(),
-        &fold,
-        commit_ids.clone(),
-        true,
-    ))
-    .await?;
-    merge_contributions::contributions(store, merged.tree, merged.held, paths, &call).await
+        commits,
+        reference,
+        bases,
+        paths,
+    )
+    .await
 }
 
 /// Merges `commits` without attempting to resolve file conflicts in the
@@ -149,25 +113,7 @@ pub async fn merge_commit_trees_no_resolve(
     repo: &dyn Repo,
     commits: &[Commit],
 ) -> BackendResult<MergedTree> {
-    if let [commit] = commits {
-        Ok(commit.tree())
-    } else {
-        merge_commit_trees_no_resolve_without_repo(repo.store(), repo.index(), commits).await
-    }
-}
-
-/// Merges `commits` without attempting to resolve file conflicts in the
-/// result.
-///
-/// Like [`merge_commit_trees_no_resolve`], this still merges, resolves and
-/// writes the merge bases of `commits`, and can write a virtual merge base.
-#[instrument(skip(index))]
-pub async fn merge_commit_trees_no_resolve_without_repo(
-    store: &Arc<Store>,
-    index: &dyn Index,
-    commits: &[Commit],
-) -> BackendResult<MergedTree> {
-    merge_trees_of_commits(store, index, commits, false).await
+    jj_core::commit::merge_commit_trees_no_resolve(repo.store(), repo.index(), commits).await
 }
 
 /// The merge of the trees of `parents`, as [`merge_commit_trees`] gives it,
@@ -402,9 +348,10 @@ async fn with_virtual_bases(
     let mut bases = vec![];
     if tree.store().supports_object_recovery() {
         let mut inputs = vec![];
-        for (path, value) in tree.conflicts() {
+        let mut conflicts = tree.conflicts();
+        while let Some((path, value)) = conflicts.next().await {
             let value = value?;
-            if value.to_file_merge().is_none() {
+            if value.to_file_id_merge().is_none() {
                 continue;
             }
             let (value1, value2) = try_join!(side1.path_value(&path), side2.path_value(&path))?;
@@ -430,9 +377,10 @@ async fn with_virtual_bases(
             bases.push((path, base));
         }
     } else {
-        for (path, value) in tree.conflicts() {
+        let mut conflicts = tree.conflicts();
+        while let Some((path, value)) = conflicts.next().await {
             let value = value?;
-            if value.to_file_merge().is_none() {
+            if value.to_file_id_merge().is_none() {
                 continue;
             }
             let (value1, value2) = try_join!(side1.path_value(&path), side2.path_value(&path))?;
@@ -454,9 +402,9 @@ async fn with_virtual_bases(
     let paths = bases.iter().map(|(path, _)| path.clone()).collect();
     let mut builder = MergedTreeBuilder::new(tree);
     for (path, base) in bases {
-        builder.set_or_remove(path, Merge::normal(base));
+        builder.set_or_remove(path, Some(base));
     }
-    Ok((builder.write_tree().await?, paths))
+    Ok((builder.write_tree_resolved().await?, paths))
 }
 
 /// `tree` with the values that `merged` holds at `paths` written over its own,
@@ -479,9 +427,9 @@ async fn with_values_at(
     if values.iter().all(|(_, value)| value.is_resolved()) {
         let mut builder = MergedTreeBuilder::new(tree);
         for (path, value) in values {
-            builder.set_or_remove(path, value);
+            builder.set_or_remove(path, value.into_resolved().expect("all resolved"));
         }
-        return builder.write_tree().await;
+        return builder.write_tree_resolved().await;
     }
     let store = tree.store().clone();
     let own_sides = tree.tree_ids().num_sides();
@@ -509,564 +457,11 @@ async fn with_values_at(
                 Merge::from_vec(terms.collect_vec())
             }
         };
-        builder.set_or_remove(path, value);
+        builder
+            .set_or_remove_terms(path, value)
+            .map_err(|err| BackendError::Other(err.into()))?;
     }
-    builder.write_tree().await
-}
-
-/// The merge of the trees of `commits`, resolved if `resolve` is set.
-async fn merge_trees_of_commits(
-    store: &Arc<Store>,
-    index: &dyn Index,
-    commits: &[Commit],
-    resolve: bool,
-) -> BackendResult<MergedTree> {
-    let mut commit_ids = commits
-        .iter()
-        .map(|commit| commit.id().clone())
-        .collect_vec();
-    // The commits of a merge of three or more are merged in the order of their
-    // commit ids, so the merge does not depend on the order they are named in.
-    if commit_ids.len() > 2 {
-        commit_ids.sort_unstable();
-    }
-    // The merge's future is boxed so that its nested type does not reach the
-    // callers: unboxed, rustc overflows its recursion limit when it lays out
-    // the futures of jj-cli.
-    Box::pin(fold_commits(store, index, &TreeFold, commit_ids, resolve)).await
-}
-
-/// What [`fold_commits`] builds from a list of commits: their merge, one
-/// commit at a time.
-trait CommitFold {
-    /// The merge of some commits.
-    type Merged: Clone;
-
-    /// The merge of some commits, as the fold carries it from one commit of a
-    /// list to the next.
-    type Folding;
-
-    /// Whether V merges the merge bases in the order of their commit ids,
-    /// rather than in the order the index returns them.
-    const SORTS_BASES: bool;
-
-    /// The merge of the one commit `id`.
-    async fn commit(&self, store: &Arc<Store>, id: &CommitId) -> BackendResult<Self::Merged>;
-
-    /// `merged`, the merge that a list of commits starts from.
-    fn start(&self, merged: Self::Merged) -> BackendResult<Self::Folding>;
-
-    /// Merges the commit `next_id` into `merged`, the merge of the commits
-    /// `merged_ids`, against `base`, V, with the merge bases V merged, in the
-    /// order the index returns them, and resolves the result if `resolve` is
-    /// set.
-    async fn merge_next(
-        &self,
-        store: &Arc<Store>,
-        merged: Self::Folding,
-        merged_ids: &[CommitId],
-        next_id: &CommitId,
-        base: (Self::Merged, &[CommitId]),
-        resolve: bool,
-    ) -> BackendResult<Self::Folding>;
-
-    /// `merged`, the merge of a whole list of commits.
-    async fn finish(&self, merged: Self::Folding) -> BackendResult<Self::Merged>;
-}
-
-/// Merges `commit_ids` one at a time, in the given order, as `fold` merges
-/// them: each commit is merged into the merge of the commits before it,
-/// against V, the merge of their merge bases. With no merge base, V is the
-/// root commit, and with one, that commit. Two or more merge bases are merged
-/// the same way, in the order [`CommitFold::SORTS_BASES`] gives, before the
-/// merge that needs them goes on. V of merge bases is merged once for each
-/// list of them in that order: where the same list comes up again, at a later
-/// step or at another level, the fold takes the V it merged before.
-///
-/// Each merge is resolved but the last one, and the last one too if `resolve`
-/// is set. The merges that wait for their V are kept in a `Vec`, so merge
-/// bases nested to any depth take no more of the call stack than one merge.
-async fn fold_commits<F: CommitFold>(
-    store: &Arc<Store>,
-    index: &dyn Index,
-    fold: &F,
-    commit_ids: Vec<CommitId>,
-    resolve: bool,
-) -> BackendResult<F::Merged> {
-    /// The commits being merged, the position of the next one, and the merge
-    /// of the commits before it.
-    struct WorkItem<M> {
-        commit_ids: Vec<CommitId>,
-        pos: usize,
-        merged: M,
-    }
-
-    /// A work item whose next commit waits for V, with the merge bases V
-    /// merges, in the order the index returns them.
-    struct Waiting<M> {
-        item: WorkItem<M>,
-        base_ids: Vec<CommitId>,
-    }
-
-    let Some(first_id) = commit_ids.first() else {
-        return fold.commit(store, store.root_commit_id()).await;
-    };
-    let merged = fold.start(fold.commit(store, first_id).await?)?;
-    let mut item = WorkItem {
-        commit_ids,
-        pos: 1,
-        merged,
-    };
-    // The work items below `item`, the last of which waits for the merge that
-    // `item` builds.
-    let mut waiting: Vec<Waiting<F::Folding>> = vec![];
-    // V of each set of two or more merge bases merged so far, by their ids in
-    // the order the fold merges them in.
-    let mut merged_bases: HashMap<Vec<CommitId>, F::Merged> = HashMap::new();
-    loop {
-        let (base, base_ids) = if let Some(next_id) = item.commit_ids.get(item.pos) {
-            let base_ids = index
-                .common_ancestors(&item.commit_ids[..item.pos], slice::from_ref(next_id))
-                .await
-                // TODO: indexing error shouldn't be a "BackendError"
-                .map_err(|err| BackendError::Other(err.into()))?;
-            if base_ids.len() < 2 {
-                let base_id = base_ids.first().unwrap_or(store.root_commit_id());
-                let base = fold.commit(store, base_id).await?;
-                (base, base_ids)
-            } else {
-                let mut fold_ids = base_ids.clone();
-                if F::SORTS_BASES {
-                    fold_ids.sort_unstable();
-                }
-                if let Some(base) = merged_bases.get(&fold_ids) {
-                    (base.clone(), base_ids)
-                } else {
-                    let merged = fold.start(fold.commit(store, &fold_ids[0]).await?)?;
-                    let bases = WorkItem {
-                        commit_ids: fold_ids,
-                        pos: 1,
-                        merged,
-                    };
-                    waiting.push(Waiting {
-                        item: mem::replace(&mut item, bases),
-                        base_ids,
-                    });
-                    continue;
-                }
-            }
-        } else if let Some(below) = waiting.pop() {
-            let bases = mem::replace(&mut item, below.item);
-            let merged = fold.finish(bases.merged).await?;
-            merged_bases.insert(bases.commit_ids, merged.clone());
-            (merged, below.base_ids)
-        } else {
-            return fold.finish(item.merged).await;
-        };
-        let resolve = resolve || item.pos + 1 < item.commit_ids.len() || !waiting.is_empty();
-        let (merged_ids, next_ids) = item.commit_ids.split_at(item.pos);
-        item.merged = fold
-            .merge_next(
-                store,
-                item.merged,
-                merged_ids,
-                &next_ids[0],
-                (base, &base_ids),
-                resolve,
-            )
-            .await?;
-        item.pos += 1;
-    }
-}
-
-/// The merge of the trees of commits, two at a time by the rule of
-/// [`merge_rule`]: where V does not resolve, [`merge_rule::merge_parent_values`]
-/// gives the value at that path, so that V's terms cannot cancel content that
-/// the merged trees hold (<https://github.com/jj-vcs/jj/issues/6369>).
-///
-/// A merge that resolves is carried to the next commit as a [`FoldedMerge`],
-/// whose trees are not written, where the step is one it carries; its trees
-/// are written when the list's merge is done, or when a step it does not carry
-/// needs them.
-struct TreeFold;
-
-/// The number of steps of merges of many commits that wrote the trees of the
-/// merge they start from, because that merge could not be carried to the next
-/// commit unwritten, on this thread since it started. A merge runs on the
-/// thread that asks for it, so a test reads here what its own merges did,
-/// whatever the tests beside it do; nothing else reads it.
-pub fn steps_writing_trees() -> usize {
-    STEPS_WRITING_TREES.get()
-}
-
-thread_local! {
-    static STEPS_WRITING_TREES: Cell<usize> = const { Cell::new(0) };
-}
-
-/// The merge of the commits so far, as [`TreeFold`] carries it.
-enum TreeFolding {
-    /// A merge whose trees are written. `merged` says that it is what
-    /// [`MergedTree::resolve`] gave, its terms not simplified after the merge
-    /// of its trees (see [`FoldedMerge::from_tree`]).
-    Tree { tree: MergedTree, merged: bool },
-    /// A merge whose trees are not written.
-    Folded(FoldedMerge),
-}
-
-impl CommitFold for TreeFold {
-    type Merged = MergedTree;
-    type Folding = TreeFolding;
-
-    /// V merges the merge bases in the order of their commit ids, so that V
-    /// does not depend on the order they were made in.
-    const SORTS_BASES: bool = true;
-
-    async fn commit(&self, store: &Arc<Store>, id: &CommitId) -> BackendResult<MergedTree> {
-        Ok(store.get_commit_async(id).await?.tree())
-    }
-
-    fn start(&self, tree: MergedTree) -> BackendResult<TreeFolding> {
-        Ok(TreeFolding::Tree {
-            tree,
-            merged: false,
-        })
-    }
-
-    /// V's label lists the merge bases in the order the index returns them.
-    async fn merge_next(
-        &self,
-        store: &Arc<Store>,
-        merged: TreeFolding,
-        merged_ids: &[CommitId],
-        next_id: &CommitId,
-        (base, base_ids): (MergedTree, &[CommitId]),
-        resolve: bool,
-    ) -> BackendResult<TreeFolding> {
-        let StepLabels {
-            label,
-            base_label,
-            next_tree,
-            next_label,
-        } = step_labels(store, merged_ids, base_ids, next_id).await?;
-        if resolve {
-            let seeded;
-            let folded = match &merged {
-                TreeFolding::Folded(folded) => Some(folded),
-                TreeFolding::Tree { tree, merged } => {
-                    seeded = FoldedMerge::from_tree(tree, *merged).await?;
-                    seeded.as_ref()
-                }
-            };
-            if let Some(folded) = folded {
-                let step = folded.merge_next(
-                    &label,
-                    (&base, base_label.as_str()),
-                    (&next_tree, next_label.as_str()),
-                );
-                if let Some(folded) = Box::pin(step).await? {
-                    return Ok(TreeFolding::Folded(folded));
-                }
-            }
-        }
-        STEPS_WRITING_TREES.set(STEPS_WRITING_TREES.get() + 1);
-        let tree = match merged {
-            TreeFolding::Tree { tree, .. } => tree,
-            TreeFolding::Folded(folded) => folded.into_tree().await?,
-        };
-        let num_terms: usize = [&tree, &base, &next_tree]
-            .iter()
-            .map(|tree| tree.tree_ids().as_slice().len())
-            .sum();
-        let step = written_step(
-            store,
-            (tree, label),
-            (base, base_label),
-            (next_tree, next_label),
-        )
-        .await?;
-        let tree = resolve_step(step.unresolved, resolve).await?;
-        // The merge resolved its terms as they were, unless it simplified them
-        // or replaced a virtual merge base, either of which changes the number
-        // of terms or replaces some.
-        let merged =
-            resolve && step.replaced.is_empty() && tree.tree_ids().as_slice().len() == num_terms;
-        Ok(TreeFolding::Tree { tree, merged })
-    }
-
-    async fn finish(&self, merged: TreeFolding) -> BackendResult<MergedTree> {
-        match merged {
-            TreeFolding::Tree { tree, .. } => Ok(tree),
-            TreeFolding::Folded(folded) => folded.into_tree().await,
-        }
-    }
-}
-
-/// The labels of a step of the merge of many commits, and the tree of the
-/// commit it merges in: the label of the commits merged so far, V's label,
-/// which lists the merge bases in the order the index returns them, and the
-/// commit's tree and label.
-struct StepLabels {
-    label: String,
-    base_label: String,
-    next_tree: MergedTree,
-    next_label: String,
-}
-
-/// The [`StepLabels`] of the step that merges the commit `next_id` into the
-/// merge of `merged_ids` against V, the merge of `base_ids`.
-async fn step_labels(
-    store: &Arc<Store>,
-    merged_ids: &[CommitId],
-    base_ids: &[CommitId],
-    next_id: &CommitId,
-) -> BackendResult<StepLabels> {
-    let merged_commits = try_join_all(merged_ids.iter().map(|id| store.get_commit_async(id)));
-    let base_commits = try_join_all(base_ids.iter().map(|id| store.get_commit_async(id)));
-    let next = store.get_commit_async(next_id);
-    let (merged_commits, base_commits, next) = try_join!(merged_commits, base_commits, next)?;
-    Ok(StepLabels {
-        label: conflict_label_for_commits(&merged_commits),
-        base_label: conflict_label_for_commits(&base_commits),
-        next_tree: next.tree(),
-        next_label: next.conflict_label(),
-    })
-}
-
-/// A step of the merge of many commits that writes the trees it merges: jj's
-/// merge of `merged` and `next` against `base`, V, each with its label, left
-/// unresolved as [`merge_rule::merge_parent_trees`] gives it, and the paths
-/// where it replaced a virtual merge base.
-struct WrittenStep {
-    unresolved: MergedTree,
-    replaced: Vec<RepoPathBuf>,
-}
-
-/// The [`WrittenStep`] that [`TreeFold`] takes where [`FoldedMerge`] does not
-/// carry the step, and [`ContributionFold`] at every step; [`resolve_step`]
-/// resolves it.
-async fn written_step(
-    store: &Arc<Store>,
-    merged: (MergedTree, String),
-    base: (MergedTree, String),
-    next: (MergedTree, String),
-) -> BackendResult<WrittenStep> {
-    let (unresolved, replaced) =
-        merge_rule::merge_parent_trees(store, merged, base, next, false).await?;
-    Ok(WrittenStep {
-        unresolved,
-        replaced,
-    })
-}
-
-/// `unresolved`, a [`WrittenStep`]'s merge, resolved if `resolve` is set,
-/// exactly as `merge_rule::merge_parent_trees(.., resolve)` resolves it.
-async fn resolve_step(unresolved: MergedTree, resolve: bool) -> BackendResult<MergedTree> {
-    if resolve {
-        unresolved.resolve_unchecked().await
-    } else {
-        Ok(unresolved)
-    }
-}
-
-/// The merge of the trees of commits as [`TreeFold`] merges them, with what
-/// the members contribute at some paths (see
-/// [`crate::merge_contributions`]). It takes the written step at every step,
-/// never [`FoldedMerge`]'s, as it reads jj's own terms of each step; the
-/// merge it gives is the one [`TreeFold`] gives.
-struct ContributionFold<'a> {
-    /// The commits merged, in the order the fold merges them.
-    order: &'a [CommitId],
-    paths: &'a [RepoPathBuf],
-    /// The origins each commit merged enters with, at each path.
-    entering: &'a HashMap<CommitId, Vec<PathOrigins>>,
-    /// Whether the fold started the list of commits merged. [`fold_commits`]
-    /// starts that list before any list of merge bases, whose merges are V
-    /// and carry no contributions.
-    started: AtomicBool,
-    call: &'a merge_contributions::Call<'a>,
-}
-
-/// The merge of some commits, as [`ContributionFold`] gives it: the merge, and,
-/// for the list of commits merged, what the fold holds at each path.
-#[derive(Clone)]
-struct ContributionMerged {
-    tree: MergedTree,
-    held: Option<Vec<PathOrigins>>,
-}
-
-/// The merge of some commits, as [`ContributionFold`] carries it.
-enum ContributionFolding {
-    /// The merge of the commits merged so far, with what the fold holds at
-    /// each path.
-    Commits {
-        tree: MergedTree,
-        held: Vec<PathOrigins>,
-    },
-    /// The merge of some merge bases, for V.
-    Bases(MergedTree),
-}
-
-impl ContributionFold<'_> {
-    /// The origins the first commit merged enters with; the call enters every
-    /// commit it merges, so none missing is an error, never empty origins.
-    fn first_origins(&self) -> BackendResult<Vec<PathOrigins>> {
-        self.order
-            .first()
-            .and_then(|id| self.entering.get(id))
-            .cloned()
-            .ok_or_else(|| self.call.out_of_order())
-    }
-}
-
-impl CommitFold for ContributionFold<'_> {
-    type Merged = ContributionMerged;
-    type Folding = ContributionFolding;
-
-    /// As [`TreeFold`]'s, so that V is the same.
-    const SORTS_BASES: bool = true;
-
-    async fn commit(&self, store: &Arc<Store>, id: &CommitId) -> BackendResult<ContributionMerged> {
-        Ok(ContributionMerged {
-            tree: store.get_commit_async(id).await?.tree(),
-            held: None,
-        })
-    }
-
-    fn start(&self, merged: ContributionMerged) -> BackendResult<ContributionFolding> {
-        if self.started.swap(true, Ordering::Relaxed) {
-            return Ok(ContributionFolding::Bases(merged.tree));
-        }
-        Ok(ContributionFolding::Commits {
-            tree: merged.tree,
-            held: self.first_origins()?,
-        })
-    }
-
-    async fn merge_next(
-        &self,
-        store: &Arc<Store>,
-        merged: ContributionFolding,
-        merged_ids: &[CommitId],
-        next_id: &CommitId,
-        (base, base_ids): (ContributionMerged, &[CommitId]),
-        resolve: bool,
-    ) -> BackendResult<ContributionFolding> {
-        let StepLabels {
-            label,
-            base_label,
-            next_tree,
-            next_label,
-        } = step_labels(store, merged_ids, base_ids, next_id).await?;
-        let (tree, held) = match merged {
-            ContributionFolding::Bases(tree) => {
-                let step = written_step(
-                    store,
-                    (tree, label),
-                    (base.tree, base_label),
-                    (next_tree, next_label),
-                )
-                .await?;
-                let tree = resolve_step(step.unresolved, resolve).await?;
-                return Ok(ContributionFolding::Bases(tree));
-            }
-            ContributionFolding::Commits { tree, held } => (tree, held),
-        };
-        let position = merged_ids.len();
-        if self.order.get(..position) != Some(merged_ids)
-            || self.order.get(position) != Some(next_id)
-        {
-            return Err(self.call.out_of_order());
-        }
-        let entering = self
-            .entering
-            .get(next_id)
-            .ok_or_else(|| self.call.out_of_order())?;
-        let step = written_step(
-            store,
-            (tree.clone(), label),
-            (base.tree.clone(), base_label),
-            (next_tree.clone(), next_label),
-        )
-        .await?;
-        // The contribution fold reads the step both unresolved and resolved.
-        let resolved = resolve_step(step.unresolved.clone(), resolve).await?;
-        let trees = merge_contributions::StepTrees {
-            merged: &tree,
-            base: &base.tree,
-            next: &next_tree,
-            unresolved: &step.unresolved,
-            resolved: &resolved,
-        };
-        let held = merge_contributions::step(store, &trees, self.paths, &held, entering, self.call)
-            .await?;
-        Ok(ContributionFolding::Commits {
-            tree: resolved,
-            held,
-        })
-    }
-
-    async fn finish(&self, merged: ContributionFolding) -> BackendResult<ContributionMerged> {
-        Ok(match merged {
-            ContributionFolding::Commits { tree, held } => ContributionMerged {
-                tree,
-                held: Some(held),
-            },
-            ContributionFolding::Bases(tree) => ContributionMerged { tree, held: None },
-        })
-    }
-}
-
-/// Finds the commits to use as input to the recursive merge algorithm, as a
-/// merge of commit ids: each commit of `commit_ids` after the first is merged
-/// into the merge of the commits before it, against the merge of their merge
-/// bases, which are merged the same way in the order the index returns them,
-/// and each merge is flattened.
-///
-/// The merge of commits' trees no longer flattens this merge: it merges the
-/// merge bases in the order of their commit ids and resolves each step, so
-/// that V, the merge of the merge bases, cannot cancel content that the merged
-/// trees hold. This function is kept for the callers of the library.
-pub async fn find_recursive_merge_commits(
-    store: &Arc<Store>,
-    index: &dyn Index,
-    commit_ids: Vec<CommitId>,
-) -> BackendResult<Merge<CommitId>> {
-    fold_commits(store, index, &CommitIdFold, commit_ids, false).await
-}
-
-/// The merge of commit ids, where each merge is flattened.
-struct CommitIdFold;
-
-impl CommitFold for CommitIdFold {
-    type Merged = Merge<CommitId>;
-    type Folding = Merge<CommitId>;
-
-    const SORTS_BASES: bool = false;
-
-    async fn commit(&self, _store: &Arc<Store>, id: &CommitId) -> BackendResult<Merge<CommitId>> {
-        Ok(Merge::resolved(id.clone()))
-    }
-
-    fn start(&self, merged: Merge<CommitId>) -> BackendResult<Merge<CommitId>> {
-        Ok(merged)
-    }
-
-    async fn merge_next(
-        &self,
-        _store: &Arc<Store>,
-        merged: Merge<CommitId>,
-        _merged_ids: &[CommitId],
-        next_id: &CommitId,
-        (base, _base_ids): (Merge<CommitId>, &[CommitId]),
-        _resolve: bool,
-    ) -> BackendResult<Merge<CommitId>> {
-        let next = Merge::resolved(next_id.clone());
-        Ok(Merge::from_vec(vec![merged, base, next]).flatten())
-    }
-
-    async fn finish(&self, merged: Merge<CommitId>) -> BackendResult<Merge<CommitId>> {
-        Ok(merged)
-    }
+    builder.write_tree_resolved().await
 }
 
 /// Restore matching paths from the source into the destination.
@@ -1081,30 +476,6 @@ pub async fn restore_tree(
         // Optimization for a common case
         return Ok(source.clone());
     }
-    let mut diff_stream = source.diff_stream(destination, matcher);
-    let mut paths = Vec::new();
-    while let Some(entry) = diff_stream.next().await {
-        // TODO: We should be able to not traverse deeper in the diff if the matcher
-        // matches an entire subtree.
-        paths.push(entry.path);
-    }
-    let matcher = FilesMatcher::new(paths);
-
-    let select_matching =
-        async |tree: &MergedTree, labels: ConflictLabels| -> BackendResult<MergedTree> {
-            let empty_tree_ids = Merge::repeated(
-                tree.store().empty_tree_id().clone(),
-                tree.tree_ids().num_sides(),
-            );
-            let labeled_empty_tree = MergedTree::new(tree.store().clone(), empty_tree_ids, labels);
-            let mut builder = MergedTreeBuilder::new(labeled_empty_tree);
-            for (path, value) in tree.entries_matching(&matcher) {
-                // TODO: if https://github.com/jj-vcs/jj/issues/4152 is implemented, we will need
-                // to expand resolved conflicts into `Merge::repeated(value, num_sides)`.
-                builder.set_or_remove(path, value?);
-            }
-            builder.write_tree().await
-        };
 
     const RESTORE_BASE_LABEL: &str = "base files for restore";
 
@@ -1117,6 +488,11 @@ pub async fn restore_tree(
             format!("{RESTORE_BASE_LABEL} (from {label})")
         }
     }));
+    let base_tree = MergedTree::new(
+        destination.store().clone(),
+        destination.tree_ids().clone(),
+        base_labels,
+    );
 
     // Merging the trees this way ensures that when restoring a conflicted file into
     // a conflicted commit, we preserve the labels of both commits even if the
@@ -1135,17 +511,18 @@ pub async fn restore_tree(
             format!("{destination_label} (restore destination)"),
         ),
         (
-            select_matching(destination, base_labels).await?,
+            base_tree.filtered(matcher).await?,
             format!("{RESTORE_BASE_LABEL} (from {destination_label})"),
         ),
         (
-            select_matching(source, source.labels().clone()).await?,
+            source.filtered(matcher).await?,
             format!("restored files (from {source_label})"),
         ),
     ]))
     .await
 }
 
+/// Rebases `old_commit` onto `new_parents`.
 pub async fn rebase_commit(
     mut_repo: &mut MutableRepo,
     old_commit: Commit,
@@ -1312,6 +689,7 @@ impl<'repo> CommitRewriter<'repo> {
         let builder = self
             .mut_repo
             .rewrite_commit(&self.old_commit)
+            .await
             .set_parents(self.new_parents)
             .set_tree(new_tree);
         Ok(Some(builder))
@@ -1326,19 +704,28 @@ impl<'repo> CommitRewriter<'repo> {
 
     /// Rewrite the old commit onto the new parents without changing its
     /// contents. Returns a `CommitBuilder` for the new commit.
-    pub fn reparent(self) -> CommitBuilder<'repo> {
+    pub async fn reparent(self) -> CommitBuilder<'repo> {
         self.mut_repo
             .rewrite_commit(&self.old_commit)
+            .await
             .set_parents(self.new_parents)
     }
 }
 
+/// Result of rebasing a commit with [`rebase_commit_with_options()`].
 #[derive(Debug)]
 pub enum RebasedCommit {
+    /// The commit was rewritten into this new commit.
     Rewritten(Commit),
-    Abandoned { parent_id: CommitId },
+    /// The commit was abandoned because it became empty.
+    Abandoned {
+        /// The (single) new parent of the abandoned commit.
+        parent_id: CommitId,
+    },
 }
 
+/// Rebases the commit in `rewriter` according to `options`, abandoning it if
+/// it becomes empty as requested by [`RebaseOptions::empty`].
 pub async fn rebase_commit_with_options(
     mut rewriter: CommitRewriter<'_>,
     options: &RebaseOptions,
@@ -1371,7 +758,7 @@ pub async fn rebase_commit_with_options(
 /// Moves changes from `sources` to the `destination` parent, returns new tree.
 // TODO: pass conflict labels as argument to provide more specific information
 pub async fn rebase_to_dest_parent(
-    repo: &dyn Repo,
+    index: &dyn Index,
     sources: &[Commit],
     destination: &Commit,
 ) -> BackendResult<MergedTree> {
@@ -1384,7 +771,7 @@ pub async fn rebase_to_dest_parent(
     let diffs: Vec<_> = try_join_all(sources.iter().map(async |source| -> BackendResult<_> {
         Ok(Diff::new(
             (
-                source.parent_tree(repo).await?,
+                source.parent_tree(index).await?,
                 format!(
                     "{} (original parents)",
                     source.parents_conflict_label().await?
@@ -1399,7 +786,7 @@ pub async fn rebase_to_dest_parent(
     .await?;
     MergedTree::merge(Merge::from_diffs(
         (
-            destination.parent_tree(repo).await?,
+            destination.parent_tree(index).await?,
             format!(
                 "{} (new parents)",
                 destination.parents_conflict_label().await?
@@ -1410,18 +797,19 @@ pub async fn rebase_to_dest_parent(
     .await
 }
 
+/// Determines which commits become abandoned for being empty when rebased.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum EmptyBehavior {
     /// Always keep empty commits
     #[default]
     Keep,
-    /// Skips commits that would be empty after the rebase, but that were not
+    /// Abandons commits that would be empty after the rebase, but that were not
     /// originally empty.
-    /// Will never skip merge commits with multiple non-empty parents.
+    /// Will never abandon merge commits with multiple non-empty parents.
     AbandonNewlyEmpty,
-    /// Skips all empty commits, including ones that were empty before the
+    /// Abandons all empty commits, including ones that were empty before the
     /// rebase.
-    /// Will never skip merge commits with multiple non-empty parents.
+    /// Will never abandon merge commits with multiple non-empty parents.
     AbandonAllEmpty,
 }
 
@@ -1433,7 +821,9 @@ pub enum EmptyBehavior {
 // plumb it in.
 #[derive(Clone, Debug, Default)]
 pub struct RebaseOptions {
+    /// Which empty commits to abandon.
     pub empty: EmptyBehavior,
+    /// Options for updating references to rewritten commits.
     pub rewrite_refs: RewriteRefsOptions,
     /// If a merge commit would end up with one parent being an ancestor of the
     /// other, then filter out the ancestor.
@@ -1450,6 +840,7 @@ pub struct RewriteRefsOptions {
     pub delete_abandoned_bookmarks: bool,
 }
 
+/// Statistics about commits moved by [`move_commits()`].
 #[derive(Debug)]
 pub struct MoveCommitsStats {
     /// The number of commits in the target set which were rebased.
@@ -1468,11 +859,15 @@ pub struct MoveCommitsStats {
 /// Target and destination commits to be rebased by [`move_commits()`].
 #[derive(Clone, Debug)]
 pub struct MoveCommitsLocation {
+    /// Parents that the target commits should be rebased onto.
     pub new_parent_ids: Vec<CommitId>,
+    /// Children that should be rebased onto the heads of the target commits.
     pub new_child_ids: Vec<CommitId>,
+    /// The commits to move.
     pub target: MoveCommitsTarget,
 }
 
+/// Specifies which commits should be moved by [`move_commits()`].
 #[derive(Clone, Debug)]
 pub enum MoveCommitsTarget {
     /// The commits to be moved. Commits should be mutable and in reverse
@@ -1482,6 +877,8 @@ pub enum MoveCommitsTarget {
     Roots(Vec<CommitId>),
 }
 
+/// Commit moves computed by [`compute_move_commits()`], to be applied with
+/// [`ComputedMoveCommits::apply()`].
 #[derive(Clone, Debug)]
 pub struct ComputedMoveCommits {
     target_commit_ids: IndexSet<CommitId>,
@@ -1510,6 +907,7 @@ impl ComputedMoveCommits {
         self.to_abandon.extend(commit_ids);
     }
 
+    /// Rebases the commits as computed and returns statistics about the move.
     pub async fn apply(
         self,
         mut_repo: &mut MutableRepo,
@@ -1538,6 +936,8 @@ pub async fn move_commits(
         .await
 }
 
+/// Computes how commits would be moved by [`move_commits()`] without rewriting
+/// anything.
 pub async fn compute_move_commits(
     repo: &MutableRepo,
     loc: &MoveCommitsLocation,
@@ -1903,6 +1303,8 @@ async fn apply_move_commits(
     })
 }
 
+/// Statistics about commits duplicated by [`duplicate_commits()`] or
+/// [`duplicate_commits_onto_parents()`].
 #[derive(Debug, Default)]
 pub struct DuplicateCommitsStats {
     /// Map of original commit ID to newly duplicated commit.
@@ -2105,6 +1507,7 @@ pub async fn duplicate_commits_onto_parents(
             .collect();
         let mut new_commit_builder = mut_repo
             .rewrite_commit(&original_commit)
+            .await
             .clear_rewrite_source()
             .generate_new_change_id()
             .set_parents(new_parent_ids);
@@ -2177,10 +1580,14 @@ fn compute_commits_heads(
         .collect_vec()
 }
 
+/// A commit together with a selected subset of its changes.
 #[derive(Debug)]
 pub struct CommitWithSelection {
+    /// The commit the changes were selected from.
     pub commit: Commit,
+    /// The tree with the selected changes applied on top of `parent_tree`.
     pub selected_tree: MergedTree,
+    /// The tree of the commit's parents.
     pub parent_tree: MergedTree,
 }
 
@@ -2311,6 +1718,7 @@ pub async fn squash_commits<'repo>(
             .await?;
             let new_source = repo
                 .rewrite_commit(&source.commit.commit)
+                .await
                 .set_tree(new_source_tree)
                 .write()
                 .await?;
@@ -2373,6 +1781,7 @@ pub async fn squash_commits<'repo>(
 
     let commit_builder = repo
         .rewrite_commit(&rewritten_destination)
+        .await
         .set_tree(destination_tree)
         .set_predecessors(predecessors);
     Ok(Some(SquashedCommit {
@@ -2463,9 +1872,12 @@ pub async fn find_duplicate_divergent_commits(
                 .store()
                 .get_commit_async(&ancestor_candidate_id)
                 .await?;
-            let new_tree =
-                rebase_to_dest_parent(repo, slice::from_ref(target_commit), &ancestor_candidate)
-                    .await?;
+            let new_tree = rebase_to_dest_parent(
+                repo.index(),
+                slice::from_ref(target_commit),
+                &ancestor_candidate,
+            )
+            .await?;
             // Check whether the rebased commit would have the same tree as the existing
             // commit if they had the same parents. If so, we can skip this rebased commit.
             if new_tree.tree_ids() == ancestor_candidate.tree_ids() {
@@ -2475,29 +1887,4 @@ pub async fn find_duplicate_divergent_commits(
         }
     }
     Ok(duplicate_divergent)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_contribution_fold_without_its_first_commits_origins_fails() {
-        let order = [CommitId::from_hex("0123"), CommitId::from_hex("abcd")];
-        let call = merge_contributions::Call::new(&order);
-        let entering = HashMap::from([(order[1].clone(), vec![PathOrigins::new()])]);
-        let paths = [RepoPathBuf::from_internal_string("f").unwrap()];
-        let fold = ContributionFold {
-            order: &order,
-            paths: &paths,
-            entering: &entering,
-            started: AtomicBool::new(false),
-            call: &call,
-        };
-        let error = fold.first_origins().unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "The contribution fold of 0123, abcd took a step out of the commits' order"
-        );
-    }
 }

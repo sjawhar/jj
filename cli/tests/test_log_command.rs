@@ -209,7 +209,7 @@ fn test_log_with_or_without_diff() {
     │  index 257cc5642c..3bd1f0e297 100644
     │  --- a/file1
     │  +++ b/file1
-    │  @@ -1,1 +1,2 @@
+    │  @@ -1,1 +1,2 @@ foo
     │   foo
     │  +bar
     ○  add a file
@@ -219,7 +219,7 @@ fn test_log_with_or_without_diff() {
     │  index 0000000000..257cc5642c
     │  --- /dev/null
     │  +++ b/file1
-    │  @@ -0,0 +1,1 @@
+    │  @@ -0,0 +1,1 @@ foo
     │  +foo
     ◆
     [EOF]
@@ -253,7 +253,7 @@ fn test_log_with_or_without_diff() {
     │  index 257cc5642c..3bd1f0e297 100644
     │  --- a/file1
     │  +++ b/file1
-    │  @@ -1,1 +1,2 @@
+    │  @@ -1,1 +1,2 @@ foo
     │   foo
     │  +bar
     ○  add a file
@@ -264,7 +264,7 @@ fn test_log_with_or_without_diff() {
     │  index 0000000000..257cc5642c
     │  --- /dev/null
     │  +++ b/file1
-    │  @@ -0,0 +1,1 @@
+    │  @@ -0,0 +1,1 @@ foo
     │  +foo
     ◆  0 files changed, 0 insertions(+), 0 deletions(-)
     [EOF]
@@ -310,7 +310,7 @@ fn test_log_with_or_without_diff() {
     index 257cc5642c..3bd1f0e297 100644
     --- a/file1
     +++ b/file1
-    @@ -1,1 +1,2 @@
+    @@ -1,1 +1,2 @@ foo
      foo
     +bar
     add a file
@@ -319,7 +319,7 @@ fn test_log_with_or_without_diff() {
     index 0000000000..257cc5642c
     --- /dev/null
     +++ b/file1
-    @@ -0,0 +1,1 @@
+    @@ -0,0 +1,1 @@ foo
     +foo
     [EOF]
     ");
@@ -372,7 +372,7 @@ fn test_log_with_or_without_diff() {
     ~  index 257cc5642c..3bd1f0e297 100644
        --- a/file1
        +++ b/file1
-       @@ -1,1 +1,2 @@
+       @@ -1,1 +1,2 @@ foo
         foo
        +bar
     [EOF]
@@ -384,7 +384,7 @@ fn test_log_with_or_without_diff() {
     index 257cc5642c..3bd1f0e297 100644
     --- a/file1
     +++ b/file1
-    @@ -1,1 +1,2 @@
+    @@ -1,1 +1,2 @@ foo
      foo
     +bar
     [EOF]
@@ -1348,11 +1348,11 @@ fn test_graph_template_color() {
     ");
     let output = work_dir.run_jj(["--color=debug", "log", "-T", template]);
     insta::assert_snapshot!(output, @"
-    [1m[38;5;2m<<log commit node working_copy mutable::@>>[0m  [1m[38;5;2m<<log commit working_copy description::single line>>[0m
-    <<log commit node mutable::○>>  [38;5;1m<<log commit description::first line>>[39m
-    │  [38;5;1m<<log commit description::second line>>[39m
-    │  [38;5;1m<<log commit description::third line>>[39m
-    [1m[38;5;14m<<log commit node immutable::◆>>[0m
+    [1m[38;5;2m<<graph line0 log commit node working_copy mutable::@>>[0m  [1m[38;5;2m<<log commit working_copy description::single line>>[0m
+    <<graph line0 log commit node mutable::○>>  [38;5;1m<<log commit description::first line>>[39m
+    <<graph line0::│>>  [38;5;1m<<log commit description::second line>>[39m
+    <<graph line0::│>>  [38;5;1m<<log commit description::third line>>[39m
+    [1m[38;5;14m<<graph line0 log commit node immutable::◆>>[0m
     [EOF]
     ");
 }
@@ -1689,8 +1689,7 @@ fn test_elided() {
     [EOF]
     ");
 
-    // Elide some commits from each side of the merge. It's unclear that a revision
-    // was skipped on the left side.
+    // Elide some commits from each side of the merge.
     test_env.add_config("ui.log-synthetic-elided-nodes = false");
     insta::assert_snapshot!(get_log("@ | @- | subject(initial)"), @"
     @    merge
@@ -1699,19 +1698,53 @@ fn test_elided() {
     │ ╷
     ○ ╷  main bookmark 2
     ├─╯
+    ╷
     ○  initial
     │
     ~
     [EOF]
     ");
 
-    // Elide shared commits. It's unclear that a revision was skipped on the right
-    // side (#1252).
+    // Elide a commit on the left side of the merge. It's unclear that a
+    // revision was skipped on the left side.
+    insta::assert_snapshot!(get_log("all() ~ subject('main bookmark 1')"), @"
+    @    merge
+    ├─╮
+    │ ○  side bookmark 2
+    │ │
+    │ ○  side bookmark 1
+    │ │
+    ○ │  main bookmark 2
+    ├─╯
+    ○  initial
+    │
+    ◆
+    [EOF]
+    ");
+
+    // Elide a commit on the right side of the merge.
+    insta::assert_snapshot!(get_log("all() ~ subject('side bookmark 1')"), @"
+    @    merge
+    ├─╮
+    │ ○  side bookmark 2
+    │ ╷
+    ○ ╷  main bookmark 2
+    │ ╷
+    ○ ╷  main bookmark 1
+    ├─╯
+    ○  initial
+    │
+    ◆
+    [EOF]
+    ");
+
+    // Elide shared commits.
     insta::assert_snapshot!(get_log("@-- | root()"), @"
     ○  side bookmark 1
     ╷
     ╷ ○  main bookmark 1
     ╭─╯
+    ╷
     ◆
     [EOF]
     ");
@@ -1733,6 +1766,41 @@ fn test_elided() {
     ○  initial
     │
     ~
+    [EOF]
+    ");
+
+    // Elide a commit on the left side of the merge.
+    insta::assert_snapshot!(get_log("all() ~ subject('main bookmark 1')"), @"
+    @    merge
+    ├─╮
+    │ ○  side bookmark 2
+    │ │
+    │ ○  side bookmark 1
+    │ │
+    ○ │  main bookmark 2
+    │ │
+    ~ │  (elided revisions)
+    ├─╯
+    ○  initial
+    │
+    ◆
+    [EOF]
+    ");
+
+    // Elide a commit on the right side of the merge.
+    insta::assert_snapshot!(get_log("all() ~ subject('side bookmark 1')"), @"
+    @    merge
+    ├─╮
+    │ ○  side bookmark 2
+    │ │
+    │ ~  (elided revisions)
+    ○ │  main bookmark 2
+    │ │
+    ○ │  main bookmark 1
+    ├─╯
+    ○  initial
+    │
+    ◆
     [EOF]
     ");
 
@@ -1867,6 +1935,9 @@ fn test_log_anonymize() {
     origin_dir
         .run_jj(["bookmark", "create", "-r@", "b1", "b2", "b3"])
         .success();
+    origin_dir
+        .run_jj(["tag", "set", "-r@", "tag1", "tag2"])
+        .success();
     origin_dir.run_jj(["git", "export"]).success();
 
     test_env
@@ -1879,9 +1950,9 @@ fn test_log_anonymize() {
 
     let output = work_dir.run_jj(["log", "-r::", "-Tbuiltin_log_redacted"]);
     insta::assert_snapshot!(output, @"
-    @  yqosqzyt user-78cd 2001-02-03 08:05:13 bookmark-dc8b* de3c47af
+    @  vruxwmqv user-78cd 2001-02-03 08:05:14 bookmark-dc8b* e1ae80a8
     │  (empty) (redacted)
-    ◆  qpvuntsm user-78cd 2001-02-03 08:05:08 bookmark-dc8b@remote-86e9 bookmark-56f1 bookmark-ff9e@remote-86e9 37b69cda
+    ◆  qpvuntsm user-78cd 2001-02-03 08:05:08 bookmark-dc8b@remote-86e9 bookmark-56f1 bookmark-ff9e@remote-86e9 tag-b503 tag-fe97 37b69cda
     │  (empty) (redacted)
     ◆  zzzzzzzz root() 00000000
     [EOF]
@@ -1928,6 +1999,80 @@ fn test_log_count() {
     let output = work_dir.run_jj(["log", "--count"]);
     insta::assert_snapshot!(output, @"
     14
+    [EOF]
+    ");
+}
+
+#[test]
+fn test_graph_line_colors() {
+    let test_env = TestEnvironment::default();
+    test_env.run_jj_in(".", ["git", "init", "repo"]).success();
+    let work_dir = test_env.work_dir("repo");
+
+    work_dir.run_jj(["describe", "-m", "base"]).success();
+    work_dir.run_jj(["new", "-m", "a"]).success();
+    work_dir
+        .run_jj(["new", "subject(base)", "-m", "b"])
+        .success();
+    work_dir
+        .run_jj(["new", "subject(a)", "subject(b)", "-m", "merge"])
+        .success();
+    // This separate head makes the link from b to base cross the line
+    // from merge to a.
+    work_dir
+        .run_jj(["new", "subject(base)", "-m", "side"])
+        .success();
+    work_dir.run_jj(["new", "-m", "tip"]).success();
+
+    // Each line has its own label, and the label follows the line when the
+    // line moves to another column or crosses another line.
+    let output = work_dir.run_jj([
+        "--color=debug",
+        "log",
+        "-r",
+        "..",
+        "-T",
+        "description.first_line()",
+    ]);
+    insta::assert_snapshot!(output, @"
+    [1m[38;5;2m<<graph line0 log commit node working_copy mutable::@>>[0m  <<log commit description first_line::tip>>
+    <<graph line0 log commit node mutable::○>>  <<log commit description first_line::side>>
+    <<graph line0::│>> <<graph line1 log commit node mutable::○>>    <<log commit description first_line::merge>>
+    <<graph line0::│>> <<graph line1::├>><<graph line2::─╮>>
+    <<graph line0::│>> <<graph line1::│>> <<graph line2 log commit node mutable::○>>  <<log commit description first_line::b>>
+    <<graph line0::├─>><<graph line1::│>><<graph line0::─╯>>
+    <<graph line0::│>> <<graph line1 log commit node mutable::○>>  <<log commit description first_line::a>>
+    <<graph line0::├─╯>>
+    <<graph line0 log commit node mutable::○>>  <<log commit description first_line::base>>
+    <<graph line0::│>>
+    <<graph line0::~>>
+    [EOF]
+    ");
+
+    // The label colors the graph
+    let output = work_dir.run_jj([
+        "--color=always",
+        "log",
+        "-r",
+        "..",
+        "-T",
+        "description.first_line()",
+        "--config=colors.'graph line0'='bright black'",
+        "--config=colors.'graph line1'='white'",
+        "--config=colors.'graph line2'='yellow'",
+    ]);
+    insta::assert_snapshot!(output, @"
+    [1m[38;5;2m@[0m  tip
+    [38;5;8m○[39m  side
+    [38;5;8m│[39m [38;5;7m○[39m    merge
+    [38;5;8m│[39m [38;5;7m├[39m[38;5;3m─╮[39m
+    [38;5;8m│[39m [38;5;7m│[39m [38;5;3m○[39m  b
+    [38;5;8m├─[39m[38;5;7m│[39m[38;5;8m─╯[39m
+    [38;5;8m│[39m [38;5;7m○[39m  a
+    [38;5;8m├─╯[39m
+    [38;5;8m○[39m  base
+    [38;5;8m│[39m
+    [38;5;8m~[39m
     [EOF]
     ");
 }

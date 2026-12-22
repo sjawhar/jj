@@ -16,21 +16,22 @@ use std::assert_matches;
 use std::slice;
 
 use itertools::Itertools as _;
-use jj_lib::backend::ChangeId;
-use jj_lib::commit::Commit;
-use jj_lib::commit::conflict_label_for_commits;
-use jj_lib::matchers::EverythingMatcher;
-use jj_lib::matchers::FilesMatcher;
-use jj_lib::merge::Merge;
-use jj_lib::merged_tree::MergedTree;
-use jj_lib::op_store::RefTarget;
-use jj_lib::op_store::RemoteRef;
-use jj_lib::op_store::RemoteRefState;
-use jj_lib::ref_name::RefName;
-use jj_lib::ref_name::RemoteName;
-use jj_lib::ref_name::RemoteRefSymbol;
-use jj_lib::ref_name::WorkspaceName;
-use jj_lib::ref_name::WorkspaceNameBuf;
+use jj_core::backend::ChangeId;
+use jj_core::commit::Commit;
+use jj_core::commit::conflict_label_for_commits;
+use jj_core::commit::find_recursive_merge_commits;
+use jj_core::matchers::EverythingMatcher;
+use jj_core::matchers::FilesMatcher;
+use jj_core::merge::Merge;
+use jj_core::merged_tree::MergedTree;
+use jj_core::op_store::RefTarget;
+use jj_core::op_store::RemoteRef;
+use jj_core::op_store::RemoteRefState;
+use jj_core::ref_name::RefName;
+use jj_core::ref_name::RemoteName;
+use jj_core::ref_name::RemoteRefSymbol;
+use jj_core::ref_name::WorkspaceName;
+use jj_core::ref_name::WorkspaceNameBuf;
 use jj_lib::repo::Repo as _;
 use jj_lib::revset::RevsetExpression;
 use jj_lib::rewrite::CommitRewriter;
@@ -41,7 +42,6 @@ use jj_lib::rewrite::RebaseOptions;
 use jj_lib::rewrite::RebasedCommit;
 use jj_lib::rewrite::RewriteRefsOptions;
 use jj_lib::rewrite::find_duplicate_divergent_commits;
-use jj_lib::rewrite::find_recursive_merge_commits;
 use jj_lib::rewrite::merge_commit_trees;
 use jj_lib::rewrite::merge_commit_trees_no_resolve;
 use jj_lib::rewrite::rebase_commit_with_options;
@@ -487,7 +487,7 @@ fn test_restore_tree_with_conflicts() -> TestResult {
         (right_side2.clone(), "right side 2".into()),
         (
             expected_base,
-            "base files for restore (from right side)".into(),
+            "base files for restore (from right side 1)".into(),
         ),
         (expected_left_side1, "left side 1".into()),
         (expected_left_base1, "left base 1".into()),
@@ -1297,6 +1297,7 @@ fn test_rebase_descendants_some_excluded() -> TestResult {
     let commit_a2 = tx
         .repo_mut()
         .rewrite_commit(&commit_a)
+        .block_on()
         .set_description("a2")
         .write()
         .block_on()?;
@@ -1352,6 +1353,7 @@ fn test_rebase_descendants_repeated() {
     let commit_b2 = tx
         .repo_mut()
         .rewrite_commit(&commit_b)
+        .block_on()
         .set_description("b2")
         .write_unwrap();
     let rebase_map =
@@ -1375,6 +1377,7 @@ fn test_rebase_descendants_repeated() {
     let commit_b3 = tx
         .repo_mut()
         .rewrite_commit(&commit_b2)
+        .block_on()
         .set_description("b3")
         .write_unwrap();
     let rebase_map =
@@ -1477,7 +1480,11 @@ fn test_rebase_descendants_basic_bookmark_update() -> TestResult {
     let repo = tx.commit("test").block_on()?;
 
     let mut tx = repo.start_transaction();
-    let commit_b2 = tx.repo_mut().rewrite_commit(&commit_b).write_unwrap();
+    let commit_b2 = tx
+        .repo_mut()
+        .rewrite_commit(&commit_b)
+        .block_on()
+        .write_unwrap();
     tx.repo_mut().rebase_descendants().block_on()?;
     assert_eq!(
         tx.repo().get_local_bookmark("main".as_ref()),
@@ -1515,11 +1522,13 @@ fn test_rebase_descendants_bookmark_move_two_steps() -> TestResult {
     let commit_b2 = tx
         .repo_mut()
         .rewrite_commit(&commit_b)
+        .block_on()
         .set_description("different")
         .write_unwrap();
     let commit_c2 = tx
         .repo_mut()
         .rewrite_commit(&commit_c)
+        .block_on()
         .set_description("more different")
         .write_unwrap();
     tx.repo_mut().rebase_descendants().block_on()?;
@@ -1565,7 +1574,11 @@ fn test_rebase_descendants_basic_bookmark_update_with_non_local_bookmark() -> Te
     let repo = tx.commit("test").block_on()?;
 
     let mut tx = repo.start_transaction();
-    let commit_b2 = tx.repo_mut().rewrite_commit(&commit_b).write_unwrap();
+    let commit_b2 = tx
+        .repo_mut()
+        .rewrite_commit(&commit_b)
+        .block_on()
+        .write_unwrap();
     tx.repo_mut().rebase_descendants().block_on()?;
     assert_eq!(
         tx.repo().get_local_bookmark("main".as_ref()),
@@ -1682,17 +1695,23 @@ fn test_rebase_descendants_update_bookmarks_after_divergent_rewrite() -> TestRes
     let repo = tx.commit("test").block_on()?;
 
     let mut tx = repo.start_transaction();
-    let commit_b2 = tx.repo_mut().rewrite_commit(&commit_b).write_unwrap();
+    let commit_b2 = tx
+        .repo_mut()
+        .rewrite_commit(&commit_b)
+        .block_on()
+        .write_unwrap();
     // Different description so they're not the same commit
     let commit_b3 = tx
         .repo_mut()
         .rewrite_commit(&commit_b)
+        .block_on()
         .set_description("different")
         .write_unwrap();
     // Different description so they're not the same commit
     let commit_b4 = tx
         .repo_mut()
         .rewrite_commit(&commit_b)
+        .block_on()
         .set_description("more different")
         .write_unwrap();
     tx.repo_mut().set_divergent_rewrite(
@@ -1703,10 +1722,15 @@ fn test_rebase_descendants_update_bookmarks_after_divergent_rewrite() -> TestRes
             commit_b4.id().clone(),
         ],
     );
-    let commit_b41 = tx.repo_mut().rewrite_commit(&commit_b4).write_unwrap();
+    let commit_b41 = tx
+        .repo_mut()
+        .rewrite_commit(&commit_b4)
+        .block_on()
+        .write_unwrap();
     let commit_b42 = tx
         .repo_mut()
         .rewrite_commit(&commit_b4)
+        .block_on()
         .set_description("different")
         .write_unwrap();
     tx.repo_mut().set_divergent_rewrite(
@@ -1772,18 +1796,28 @@ fn test_rebase_descendants_rewrite_updates_bookmark_conflict() -> TestResult {
     let repo = tx.commit("test").block_on()?;
 
     let mut tx = repo.start_transaction();
-    let commit_a2 = tx.repo_mut().rewrite_commit(&commit_a).write_unwrap();
+    let commit_a2 = tx
+        .repo_mut()
+        .rewrite_commit(&commit_a)
+        .block_on()
+        .write_unwrap();
     // Different description so they're not the same commit
     let commit_a3 = tx
         .repo_mut()
         .rewrite_commit(&commit_a)
+        .block_on()
         .set_description("different")
         .write_unwrap();
-    let commit_b2 = tx.repo_mut().rewrite_commit(&commit_b).write_unwrap();
+    let commit_b2 = tx
+        .repo_mut()
+        .rewrite_commit(&commit_b)
+        .block_on()
+        .write_unwrap();
     // Different description so they're not the same commit
     let commit_b3 = tx
         .repo_mut()
         .rewrite_commit(&commit_b)
+        .block_on()
         .set_description("different")
         .write_unwrap();
     tx.repo_mut().set_divergent_rewrite(
@@ -1853,6 +1887,7 @@ fn test_rebase_descendants_rewrite_resolves_bookmark_conflict() -> TestResult {
     let commit_b2 = tx
         .repo_mut()
         .rewrite_commit(&commit_b)
+        .block_on()
         .set_parents(vec![commit_c.id().clone()])
         .write_unwrap();
     tx.repo_mut().rebase_descendants().block_on()?;
@@ -2052,6 +2087,7 @@ fn test_rebase_descendants_update_checkout() -> TestResult {
     let commit_c = tx
         .repo_mut()
         .rewrite_commit(&commit_b)
+        .block_on()
         .set_description("C")
         .write_unwrap();
     tx.repo_mut().rebase_descendants().block_on()?;
@@ -2373,7 +2409,7 @@ fn test_commit_with_selection() {
     let repo = &test_repo.repo;
 
     let mut tx = repo.start_transaction();
-    let root_tree = repo.store().root_commit().tree();
+    let root_tree = repo.store().root_commit().block_on().tree();
     let commit = write_random_commit(tx.repo_mut());
     let commit_tree = commit.tree();
     let empty_selection = CommitWithSelection {

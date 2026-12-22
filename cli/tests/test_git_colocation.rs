@@ -494,7 +494,14 @@ fn test_git_colocation_enable_disable_child_workspace() {
     main_dir.run_jj(["commit", "-m", "initial"]).success();
 
     main_dir
-        .run_jj(["workspace", "add", "--no-colocate", "../secondary"])
+        .run_jj([
+            "workspace",
+            "add",
+            "--no-colocate",
+            "-r",
+            "@-",
+            "../secondary",
+        ])
         .success();
     let secondary_dir = test_env.work_dir("secondary");
 
@@ -597,7 +604,7 @@ fn test_git_colocation_disable_child_workspace_fails_when_worktree_stays_linked(
     main_dir.write_file("file", "contents");
     main_dir.run_jj(["commit", "-m", "initial"]).success();
     main_dir
-        .run_jj(["workspace", "add", "../secondary"])
+        .run_jj(["workspace", "add", "-r", "@-", "../secondary"])
         .success();
     let secondary_dir = test_env.work_dir("secondary");
     let secondary = test_env.env_root().join("secondary");
@@ -646,7 +653,7 @@ fn test_git_colocation_disable_child_workspace_fails_when_not_a_linked_worktree(
     main_dir.write_file("file", "contents");
     main_dir.run_jj(["commit", "-m", "initial"]).success();
     main_dir
-        .run_jj(["workspace", "add", "../secondary"])
+        .run_jj(["workspace", "add", "-r", "@-", "../secondary"])
         .success();
     let secondary_dir = test_env.work_dir("secondary");
     let secondary = test_env.env_root().join("secondary");
@@ -692,7 +699,7 @@ fn test_git_colocation_disable_child_workspace_follows_symlinked_gitlink() {
     main_dir.write_file("file", "contents");
     main_dir.run_jj(["commit", "-m", "initial"]).success();
     main_dir
-        .run_jj(["workspace", "add", "../secondary"])
+        .run_jj(["workspace", "add", "-r", "@-", "../secondary"])
         .success();
     let secondary_dir = test_env.work_dir("secondary");
     let secondary = test_env.env_root().join("secondary");

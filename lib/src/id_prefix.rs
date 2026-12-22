@@ -12,45 +12,50 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![expect(missing_docs)]
+//! Disambiguation of commit and change ID prefixes.
 
 use std::iter;
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use futures::TryStreamExt as _;
-use once_cell::sync::OnceCell;
-use pollster::FutureExt as _;
+use jj_core::backend::ChangeId;
+use jj_core::backend::CommitId;
+use jj_core::hex_util;
+use jj_core::index::IndexResult;
+use jj_core::index::ResolvedChangeTargets;
+use jj_core::object_id::HexPrefix;
+use jj_core::object_id::ObjectId;
+use jj_core::object_id::PrefixResolution;
+use jj_core::revset_backend::RevsetEvaluationError;
+use jj_core::view::View;
 use thiserror::Error;
 
-use crate::backend::ChangeId;
-use crate::backend::CommitId;
-use crate::hex_util;
-use crate::index::IndexResult;
-use crate::index::ResolvedChangeTargets;
-use crate::object_id::HexPrefix;
-use crate::object_id::ObjectId;
-use crate::object_id::PrefixResolution;
 use crate::repo::Repo;
-use crate::revset::RevsetEvaluationError;
 use crate::revset::RevsetExtensions;
 use crate::revset::RevsetResolutionError;
 use crate::revset::SymbolResolver;
 use crate::revset::SymbolResolverExtension;
 use crate::revset::UserRevsetExpression;
-use crate::view::View;
 
+/// Error from loading an [`IdPrefixIndex`].
 #[derive(Debug, Error)]
 pub enum IdPrefixIndexLoadError {
+    /// Failed to resolve the disambiguation revset.
     #[error("Failed to resolve short-prefixes disambiguation revset")]
     Resolution(#[from] RevsetResolutionError),
+    /// Failed to evaluate the disambiguation revset.
     #[error("Failed to evaluate short-prefixes disambiguation revset")]
     Evaluation(#[from] RevsetEvaluationError),
 }
 
 struct DisambiguationData {
     expression: Arc<UserRevsetExpression>,
-    indexes: OnceCell<Indexes>,
+    indexes: OnceLock<Indexes>,
+    /// Held while computing `indexes` so concurrent callers wait for a single
+    /// computation instead of each computing their own.
+    init_lock: futures::lock::Mutex<()>,
 }
 
 struct Indexes {
@@ -60,32 +65,39 @@ struct Indexes {
 }
 
 impl DisambiguationData {
-    fn indexes(
+    async fn indexes(
         &self,
         repo: &dyn Repo,
         extensions: &[Box<dyn SymbolResolverExtension>],
     ) -> Result<&Indexes, IdPrefixIndexLoadError> {
-        self.indexes.get_or_try_init(|| {
-            let symbol_resolver = SymbolResolver::new(repo, extensions);
-            let revset = self
-                .expression
-                .resolve_user_expression(repo, &symbol_resolver)?
-                .evaluate()?;
+        if let Some(indexes) = self.indexes.get() {
+            return Ok(indexes);
+        }
+        let _guard = self.init_lock.lock().await;
+        if let Some(indexes) = self.indexes.get() {
+            return Ok(indexes);
+        }
+        let symbol_resolver = SymbolResolver::new(repo, extensions);
+        let revset = self
+            .expression
+            .resolve_user_expression(repo, &symbol_resolver)
+            .await?
+            .evaluate()?;
 
-            let commit_change_ids: Vec<_> = revset.commit_change_ids().try_collect().block_on()?;
-            let mut commit_index = IdIndex::with_capacity(commit_change_ids.len());
-            let mut change_index = IdIndex::with_capacity(commit_change_ids.len());
-            for (i, (commit_id, change_id)) in commit_change_ids.iter().enumerate() {
-                let i: u32 = i.try_into().unwrap();
-                commit_index.insert(commit_id, i);
-                change_index.insert(change_id, i);
-            }
-            Ok(Indexes {
-                commit_change_ids,
-                commit_index: commit_index.build(),
-                change_index: change_index.build(),
-            })
-        })
+        let commit_change_ids: Vec<_> = revset.commit_change_ids().try_collect().await?;
+        let mut commit_index = IdIndex::with_capacity(commit_change_ids.len());
+        let mut change_index = IdIndex::with_capacity(commit_change_ids.len());
+        for (i, (commit_id, change_id)) in commit_change_ids.iter().enumerate() {
+            let i: u32 = i.try_into().unwrap();
+            commit_index.insert(commit_id, i);
+            change_index.insert(change_id, i);
+        }
+        let indexes = Indexes {
+            commit_change_ids,
+            commit_index: commit_index.build(),
+            change_index: change_index.build(),
+        };
+        Ok(self.indexes.get_or_init(|| indexes))
     }
 }
 
@@ -119,6 +131,7 @@ pub struct IdPrefixContext {
 }
 
 impl IdPrefixContext {
+    /// Creates a context that resolves prefixes within the entire repo.
     pub fn new(extensions: Arc<RevsetExtensions>) -> Self {
         Self {
             disambiguation: None,
@@ -126,19 +139,29 @@ impl IdPrefixContext {
         }
     }
 
+    /// Makes prefixes of commits in `expression` resolve to them in preference
+    /// to other commits, allowing those prefixes to be shorter.
     pub fn disambiguate_within(mut self, expression: Arc<UserRevsetExpression>) -> Self {
         self.disambiguation = Some(DisambiguationData {
             expression,
-            indexes: OnceCell::new(),
+            indexes: OnceLock::new(),
+            init_lock: futures::lock::Mutex::new(()),
         });
         self
     }
 
     /// Loads disambiguation index once, returns a borrowed index to
     /// disambiguate commit/change IDs.
-    pub fn populate(&self, repo: &dyn Repo) -> Result<IdPrefixIndex<'_>, IdPrefixIndexLoadError> {
+    pub async fn populate(
+        &self,
+        repo: &dyn Repo,
+    ) -> Result<IdPrefixIndex<'_>, IdPrefixIndexLoadError> {
         let indexes = if let Some(disambiguation) = &self.disambiguation {
-            Some(disambiguation.indexes(repo, self.extensions.symbol_resolvers())?)
+            Some(
+                disambiguation
+                    .indexes(repo, self.extensions.symbol_resolvers())
+                    .await?,
+            )
         } else {
             None
         };
@@ -158,7 +181,7 @@ impl IdPrefixIndex<'_> {
     }
 
     /// Resolve an unambiguous commit ID prefix.
-    pub fn resolve_commit_prefix(
+    pub async fn resolve_commit_prefix(
         &self,
         repo: &dyn Repo,
         prefix: &HexPrefix,
@@ -174,7 +197,7 @@ impl IdPrefixIndex<'_> {
                 PrefixResolution::SingleMatch(id) => {
                     // The disambiguation set may be loaded from a different repo,
                     // and contain a commit that doesn't exist in the current repo.
-                    if repo.index().has_id(&id).block_on()? {
+                    if repo.index().has_id(&id).await? {
                         return Ok(PrefixResolution::SingleMatch(id));
                     } else {
                         return Ok(PrefixResolution::NoMatch);
@@ -185,17 +208,19 @@ impl IdPrefixIndex<'_> {
                 }
             }
         }
-        repo.index().resolve_commit_id_prefix(prefix).block_on()
+        repo.index().resolve_commit_id_prefix(prefix).await
     }
 
     /// Returns the shortest length of a prefix of `commit_id` that can still be
     /// resolved by `resolve_commit_prefix()` and [`SymbolResolver`].
-    pub fn shortest_commit_prefix_len(
+    pub async fn shortest_commit_prefix_len(
         &self,
         repo: &dyn Repo,
         commit_id: &CommitId,
     ) -> IndexResult<usize> {
-        let len = self.shortest_commit_prefix_len_exact(repo, commit_id)?;
+        let len = self
+            .shortest_commit_prefix_len_exact(repo, commit_id)
+            .await?;
         Ok(disambiguate_prefix_with_refs(
             repo.view(),
             &commit_id.to_string(),
@@ -203,7 +228,10 @@ impl IdPrefixIndex<'_> {
         ))
     }
 
-    pub fn shortest_commit_prefix_len_exact(
+    /// Returns the shortest length of a prefix of `commit_id` that can still be
+    /// resolved by `resolve_commit_prefix()`, without considering conflicts
+    /// with other symbols such as bookmarks and tags.
+    pub async fn shortest_commit_prefix_len_exact(
         &self,
         repo: &dyn Repo,
         commit_id: &CommitId,
@@ -217,7 +245,7 @@ impl IdPrefixIndex<'_> {
         }
         repo.index()
             .shortest_unique_commit_id_prefix_len(commit_id)
-            .block_on()
+            .await
     }
 
     /// Resolve an unambiguous change ID prefix to the commit IDs in the revset.
@@ -322,17 +350,21 @@ pub struct IdIndex<K, P, const N: usize> {
 
 /// Source table for `IdIndex` to map pointer of type `P` to entry.
 pub trait IdIndexSource<P> {
+    /// Type of entries in the table.
     type Entry;
 
+    /// Returns the entry at `pointer`.
     fn entry_at(&self, pointer: &P) -> Self::Entry;
 }
 
 /// Source table entry of `IdIndex`, which is conceptually a `(key, value)`
 /// pair.
 pub trait IdIndexSourceEntry<K> {
+    /// Returns the key of this entry.
     fn to_key(&self) -> K;
 }
 
+/// Builder of [`IdIndex`].
 #[derive(Clone, Debug)]
 pub struct IdIndexBuilder<K, P, const N: usize> {
     unsorted_index: Vec<([u8; N], P)>,
@@ -349,6 +381,7 @@ where
         self.unsorted_index.push((*short_key, pointer));
     }
 
+    /// Builds the index from the inserted entries.
     pub fn build(self) -> IdIndex<K, P, N> {
         let mut index = self.unsorted_index;
         index.sort_unstable_by_key(|(s, _)| *s);
@@ -361,6 +394,7 @@ impl<K, P, const N: usize> IdIndex<K, P, N>
 where
     K: ObjectId + Ord,
 {
+    /// Creates an empty index builder.
     pub fn builder() -> IdIndexBuilder<K, P, N> {
         IdIndexBuilder {
             unsorted_index: Vec::new(),
@@ -368,6 +402,7 @@ where
         }
     }
 
+    /// Creates an empty index builder with space for `capacity` entries.
     pub fn with_capacity(capacity: usize) -> IdIndexBuilder<K, P, N> {
         IdIndexBuilder {
             unsorted_index: Vec::with_capacity(capacity),
@@ -410,7 +445,7 @@ where
             }
         }
 
-        let min_bytes = prefix.min_prefix_bytes();
+        let min_bytes = prefix.lower_bound_bytes();
         if min_bytes.is_empty() {
             // We consider an empty prefix ambiguous even if the index has a single entry.
             return PrefixResolution::AmbiguousMatch;
@@ -506,6 +541,7 @@ where
     }
 }
 
+/// Result of looking up a key in an [`IdIndex`].
 #[derive(Clone, Copy, Debug)]
 pub struct IdIndexLookup<'i, 'q, K, P, S, const N: usize> {
     index: &'i Vec<([u8; N], P)>,
@@ -528,6 +564,8 @@ where
             .any(|(_, p)| self.source.entry_at(p).to_key() == *self.key)
     }
 
+    /// Returns the smallest number of leading hex digits from the key that are needed to make it
+    /// unique in the index. Returns at least 1.
     pub fn shortest_unique_prefix_len(&self) -> usize {
         // Since entries having the same short key aren't sorted by the full-length key,
         // we need to scan all entries in the current chunk, plus left/right neighbors.

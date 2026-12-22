@@ -19,7 +19,21 @@ again. In other words, the Google CLA is not scoped to a specific project. If
 you sign the Google CLA, it applies to other Google open-source projects as
 well (including future projects).
 
+The `cla/google` check on pull requests requires CLA coverage for every commit
+author and every person listed in a `Co-authored-by` trailer.
+
 {% include-markdown '../AI_POLICY.md' heading-offset=2 %}
+
+### Paid contributors
+
+If your employer pays anyone (not necessarily you) to contribute to Jujutsu,
+please make sure your GitHub username is [recorded](paid_contributors.md).
+To avoid conflicts of interest, please don't merge a PR that has only been
+approved by someone from the same organization. Similarly, as a reviewer, there
+is no need to approve your coworkers' PRs, since the author should await an
+approval from someone else anyway. It is of course still appreciated if you
+review and comment on their PRs. Also, if the PR seems completely unrelated to
+your company's interests, do feel free to approve it.
 
 ### Commit guidelines
 
@@ -36,6 +50,13 @@ use `jj split` to do it if you didn't realize ahead of time how it should be
 split up. Include tests and documentation in the same commit as the code they
 test and document.
 
+If you have been invited to the `jj-vcs/` organization feel free to create
+branches directly in the repo, ideally prefixed by your name or username. This
+allows other people to directly check out your work and possibly integrate them
+in their custom builds of jj.
+
+#### Commit message guidelines
+
 The commit message should describe the changes in the commit;
 the PR description can even be empty, but feel free to include a personal
 message. We don't use [Conventional Commits] and instead start the commit
@@ -50,11 +71,6 @@ strict about the style, but please do explain the reason for the change unless
 it's obvious. If the PR closes an open issue or feature request for the
 project, include the `Closes #<issue-number>` or `Fixes #<issue-number>` in
 the commit description.
-
-If you have been invited to the `jj-vcs/` organization feel free to create
-branches directly in the repo, ideally prefixed by your name or username. This
-allows other people to directly check out your work and possibly integrate them
-in their custom builds of jj.
 
 [Conventional Commits]: https://www.conventionalcommits.org/en/v1.0.0/
 [How to Write a Git Commit Message]: https://cbea.ms/git-commit/
@@ -78,27 +94,47 @@ review others' PRs so the maintainers don't need to spend as much time on them.
 When you address comments on a PR, don't make the changes in a commit on top (as
 is typical on GitHub). Instead, please make the changes in the appropriate
 commit. You can do that by creating a new commit on top of the initial commit
- (`jj new <commit>`) and then squash in the changes when you're done (`jj squash`).
-`jj git push`
-will automatically force-push the bookmark.
+(`jj new <commit>`) and then squash in the changes when you're done
+(`jj squash`). `jj git push` will automatically force-push the bookmark.
 
 Mark conversation threads as resolved when you have addressed them. If you
-realize that a comment requires non-trivial changes, write a reply instead and
-ask your reviewer to take another look after updating the code.
+realize that a comment requires non-trivial changes, write a reply and ask your
+reviewer to take another look after updating the code.
 
 When your first PR has been approved, we typically invite you to the
-`jj-vcs/contributors` team to give you contributor access,
-so you can address any remaining minor comments and then merge the PR yourself
-when you're ready.
+`jj-vcs/contributors` team to give you contributor access, so you can address
+any remaining minor comments and then merge the PR yourself when you're ready.
 
-If your employer pays anyone (not necessarily you) to contribute to Jujutsu,
-please make sure your GitHub username is [recorded](paid_contributors.md).
-To avoid conflicts of interest, please don't merge a PR that has only been
-approved by someone from the same organization. Similarly, as a reviewer, there
-is no need to approve your coworkers' PRs, since the author should await an
-approval from someone else anyway. It is of course still appreciated if you
-review and comment on their PRs. Also, if the PR seems completely unrelated to
-your company's interests, do feel free to approve it.
+### Changelog entries
+
+If your PR should have a changelog entry, add a changelog note in the
+`changelog/` directory. Run this command anywhere in the repository (it needs
+[`uv`](#install-uv)) and answer the questions it asks:
+
+```shell
+uv run changelog new
+```
+
+This creates a Markdown file in the `changelog/<type>/` directory, such as
+`changelog/fix/`, for the kind of change you chose. Include it in the commit
+that makes the change. Don't edit `CHANGELOG.md`; the notes are compiled into it
+during a release. Make sure to file any breaking changes or deprecations as
+such. If you fixed a bug that has a corresponding issue, link the issue with
+Markdown link format, so that the changelog page on the generated docs can
+point to the actual issue. A maintainer will add "Release highlights" during a
+release as needed.
+
+Not every change requires a changelog entry. Generally, changelog entries are
+useful for two reasons:
+
+1. Teach existing users about changes that affect their behavior. For example
+   new features or fixed bugs would be good to know, as well as deprecations.
+2. Attract new users. Maybe there was some limitation (lack of support for
+   something they needed), or maybe a shiny new feature really spoke to them.
+
+By this reasoning, it's not necessary to mention changes that people will simply
+notice when they run into them (or not notice at all), such as a reworded error
+message, backend refactors, or documentation updates.
 
 ### Community Guidelines
 
@@ -147,7 +183,8 @@ already was deemed not to be a fit for the project.
 Since many ideas have come up before, but they haven't been implemented because
 they might be deceptively nuanced, or there may be strong opinions around them,
 bringing it up to the community first helps discover past discussions, so your
-design can be informed by them.
+design can be informed by them. See [Project decisions](project-decisions.md) in
+case the project has made a previous decision about your idea.
 
 Once you have vetted your idea with the community, please write a
 [Design Doc](design_docs.md) which requires an architecture review from
@@ -158,9 +195,8 @@ multiple stakeholders, see the [process here](design_docs.md#process).
 We appreciate [bug
 reports](https://github.com/jj-vcs/jj/issues/new?template=bug_report.md)
 about any problems, however small, lurking in [our documentation
-website](https://docs.jj-vcs.dev/prerelease) or in the `jj help
-<command>` docs. If a part of the bug report template does not apply, you can
-just delete it.
+website](https://docs.jj-vcs.dev/prerelease) or in the `jj help <command>` docs.
+If a part of the bug report template does not apply, you can just delete it.
 
 Before reporting a problem with the documentation website, we'd appreciate it if
 you could check that the problem still exists in the "prerelease" version of the
@@ -260,13 +296,16 @@ These are listed roughly in order of decreasing importance.
    On Linux, you may be able to speed up `nextest` even further by using
    the `mold` linker, as explained below.
 
-### Configuring `jj fix` to run `rustfmt`
+### Configuring `jj fix` to run `rustfmt` and `rumdl`
 
 Run this in the jj repo:
 
 ```shell
 jj config set --repo fix.tools.rustfmt '{ command = ["rustfmt", "+nightly"], patterns = ["glob:**/*.rs"] }'
+jj config set --repo fix.tools.rumdl '{ command = ["rumdl", "fmt", "--stdin", "--silent", "--stdin-filename=$path"], patterns = ["glob:**/*.md"] }'
 ```
+
+Install `rumdl` with `cargo install rumdl`.
 
 > Note: users of Nix and `direnv` should drop the `"+nightly"` argument above
 > since the devShell is already configured to pull in a nightly version of
@@ -486,7 +525,7 @@ if you are adding a new page, or doing a major rewrite.
 
 ### Install `uv`
 
-The only thing you need is [`uv`][uv] (version 0.5.1 or newer).
+The only thing you need is [`uv`][uv] (version 0.8.13 or newer).
 
 `uv` is a Python project manager written in Rust. It will fetch the right Python
 version and the dependencies needed to build the docs. Install it like so:
@@ -657,11 +696,11 @@ to adjust the `site_url` to something like `https://jjfan.github.io/jj`.
    protobuf-compiler` or downloading [an official release]. The
    `prost` [library docs] have additional advice.
  - Run `cargo run -p gen-protos` regularly (or after every edit to a `.proto`
-   file). This is the same as running `cargo run` from `lib/gen-protos`. The
+   file). This is the same as running `cargo run` from `gen-protos`. The
    `gen-protos` binary will use the `prost-build` library to compile the
    `.proto` files into `.rs` files.
  - If you are adding a new `.proto` file, you will need to edit the list of
-   these files in `lib/gen-protos/src/main.rs`.
+   these files in `gen-protos/src/main.rs`.
 
 [an official release]: https://github.com/protocolbuffers/protobuf/releases
 [library docs]: https://docs.rs/prost-build/latest/prost_build/#sourcing-protoc
@@ -700,10 +739,10 @@ Set the `JJ_TRACE` environment variable to generate a trace file:
 
 ```shell
 # Generate trace with auto-generated filename (jj-trace-{timestamp}.json)
-JJ_TRACE= jj st
+JJ_TRACE= jj status
 
 # Generate trace with specific filename
-JJ_TRACE=/tmp/trace.json jj st
+JJ_TRACE=/tmp/trace.json jj status
 ```
 
 To include function argument values in the trace (useful for detailed

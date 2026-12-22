@@ -27,6 +27,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
+use futures::StreamExt as _;
 use itertools::Itertools as _;
 use jj_lib::backend::CommitId;
 use jj_lib::backend::CopyId;
@@ -46,7 +47,6 @@ use jj_lib::merge_contributions::RegionSide;
 use jj_lib::merge_contributions::Split;
 use jj_lib::merge_contributions::VirtualBaseSpan;
 use jj_lib::merged_tree::MergedTree;
-use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
 use jj_lib::rewrite::merge_commit_trees;
@@ -58,6 +58,7 @@ use jj_lib::transaction::Transaction;
 use jj_lib::virtual_base::virtual_base_terms;
 use pollster::FutureExt as _;
 use testutils::CommitBuilderExt as _;
+use testutils::PaddedTreeBuilder;
 use testutils::TestRepo;
 use testutils::TestResult;
 use testutils::repo_path;
@@ -102,7 +103,7 @@ impl Case {
     }
 
     fn root(&self) -> Commit {
-        self.store().root_commit()
+        self.store().root_commit().block_on()
     }
 
     /// The value that `write` writes at `path`.
@@ -155,9 +156,9 @@ impl Case {
     ) -> TestResult<Commit> {
         let parent_commits = parents.iter().map(|&commit| commit.clone()).collect_vec();
         let base = merge_commit_trees(self.tx.repo(), &parent_commits).block_on()?;
-        let mut builder = MergedTreeBuilder::new(base);
+        let mut builder = PaddedTreeBuilder::new(base);
         for (path, write) in writes {
-            builder.set_or_remove(
+            builder.set_or_remove_merge(
                 repo_path_buf(*path),
                 Merge::resolved(self.value(path, *write)),
             );
@@ -1667,10 +1668,10 @@ fn two_parents_holding_the_same_conflict_both_count() -> TestResult {
     let m_value = m.tree().path_value(repo_path("f")).block_on()?;
     assert!(!m_value.is_resolved());
     let p2_tree = {
-        let mut builder = MergedTreeBuilder::new(o.tree());
+        let mut builder = PaddedTreeBuilder::new(o.tree());
         let mut value = m_value.clone();
         value.pad_to(m.tree().tree_ids().num_sides(), &None);
-        builder.set_or_remove(repo_path_buf("f"), value);
+        builder.set_or_remove_merge(repo_path_buf("f"), value);
         builder.write_tree().block_on()?
     };
     let p2 = case
@@ -2211,7 +2212,10 @@ fn a_stored_conflict_whose_hunks_all_merge_is_one_region() -> TestResult {
     let b = case.commit("B", &[&t], &[("f", W::Text("one\nkeep\nright\n"))])?;
     let tree = merge_commit_trees_no_resolve(case.tx.repo(), &[a.clone(), b.clone()]).block_on()?;
     assert_eq!(
-        tree.conflicts().map(|(path, _)| path).collect_vec(),
+        tree.conflicts()
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>()
+            .block_on(),
         vec![repo_path_buf("f")]
     );
     assert_eq!(
@@ -2346,8 +2350,8 @@ fn commit_with_text(
         .store()
         .write_file(repo_path("f"), &mut content.as_bytes())
         .block_on()?;
-    let mut builder = MergedTreeBuilder::new(base);
-    builder.set_or_remove(
+    let mut builder = PaddedTreeBuilder::new(base);
+    builder.set_or_remove_merge(
         repo_path_buf("f"),
         Merge::resolved(Some(TreeValue::File {
             id,
@@ -2761,8 +2765,8 @@ fn stored_answer(
     let root = case.root();
     let mut tree_ids = vec![];
     for term in terms {
-        let mut builder = MergedTreeBuilder::new(root.tree());
-        builder.set_or_remove(repo_path_buf("f"), Merge::resolved(term));
+        let mut builder = PaddedTreeBuilder::new(root.tree());
+        builder.set_or_remove_merge(repo_path_buf("f"), Merge::resolved(term));
         let tree = builder.write_tree().block_on()?;
         tree_ids.push(tree.tree_ids().as_resolved().expect("one tree").clone());
     }
@@ -2896,6 +2900,77 @@ fn a_relabelled_virtual_base_keeps_the_base_that_survives_a_hunk() -> TestResult
     Ok(())
 }
 
+#[test]
+fn a_marker_base_label_is_not_a_conflict_boundary() -> TestResult {
+    let mut case = Case::new();
+    let names = Merge::from_vec(
+        ["left", "base", "right"]
+            .map(|t| case.value("f", W::Link(t)))
+            .to_vec(),
+    );
+    let (before, serialized) = virtual_base_value(&case, &names, "X")?;
+    let (after, _) = virtual_base_value(&case, &names, "Y")?;
+    let serialized = std::str::from_utf8(&serialized)?;
+    let payload = serialized
+        .lines()
+        .find(|line| line.starts_with("symlink:") && line.ends_with("@X"))
+        .expect("labeled payload");
+    let sides = [format!("a\n{payload}\nb\n"), format!("c\n{payload}\nd\n")].map(|text| {
+        let id = case
+            .store()
+            .write_file(repo_path("f"), &mut text.as_bytes())
+            .block_on()
+            .unwrap();
+        Some(TreeValue::File {
+            id,
+            executable: false,
+            copy_id: CopyId::placeholder(),
+        })
+    });
+    let read = |case: &mut Case, base| {
+        stored_answer(case, Merge::from_removes_adds([Some(base)], sides.clone()))
+    };
+    assert_eq!(read(&mut case, before)?, read(&mut case, after)?);
+    Ok(())
+}
+
+#[test]
+fn a_quoted_virtual_base_label_does_not_resolve_a_region() -> TestResult {
+    let mut case = Case::new();
+    let terms = Merge::from_vec(
+        [
+            "x\nSEP\nbase-tail\n",
+            "o\nSEP\nbase-tail\n",
+            "y\nSEP\nbase-tail\n",
+        ]
+        .map(|text| case.value("f", W::Text(text)))
+        .to_vec(),
+    );
+    let (before, bytes) = virtual_base_value(&case, &terms, "X")?;
+    let (after, _) = virtual_base_value(&case, &terms, "Y")?;
+    let bytes = std::str::from_utf8(&bytes)?;
+    let (block, tail) = bytes.split_once("SEP\n").expect("base has separator");
+    assert_eq!(tail, "base-tail\n");
+    let quoted = format!("{block}SEP\nleft-tail\n");
+    let id = case
+        .store()
+        .write_file(repo_path("f"), &mut quoted.as_bytes())
+        .block_on()?;
+    let sides = [
+        Some(TreeValue::File {
+            id,
+            executable: false,
+            copy_id: CopyId::placeholder(),
+        }),
+        case.value("f", W::Text("other\nSEP\nright-tail\n")),
+    ];
+    let read = |case: &mut Case, base| {
+        stored_answer(case, Merge::from_removes_adds([Some(base)], sides.clone()))
+    };
+    assert_eq!(read(&mut case, before)?, read(&mut case, after)?);
+    Ok(())
+}
+
 /// Three tips of one criss-cross, P, Q and R, each a merge of A and B: their
 /// merge holds two virtual bases that name the same terms and differ only in
 /// their salt, because each later step of the fold writes the virtual base
@@ -2977,7 +3052,8 @@ fn two_splits_can_share_a_first_base() -> TestResult {
             .into_iter()
             .sorted()
             .collect_vec(),
-        vec![1, 2]
+        vec![1, 2],
+        "{splits:#?}"
     );
     Ok(())
 }

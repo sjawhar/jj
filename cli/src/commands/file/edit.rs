@@ -104,7 +104,7 @@ pub(crate) async fn cmd_file_edit(
         }
         Err(conflict) => {
             // A conflict is editable only if every term is a file (or absent).
-            if conflict.to_file_merge().is_none() {
+            if conflict.to_file_id_merge().is_none() {
                 return Err(user_error(format!(
                     "Path '{ui_path}' has a non-file conflict and cannot be edited"
                 )));
@@ -140,8 +140,9 @@ pub(crate) async fn cmd_file_edit(
     .map_err(user_error)?;
     tree_state
         .set_sparse_patterns(vec![repo_path.clone()])
+        .await
         .map_err(internal_error)?;
-    tree_state.check_out(&tree).map_err(internal_error)?;
+    tree_state.check_out(&tree).await.map_err(internal_error)?;
 
     let file_path = repo_path
         .to_fs_path(tree_state.working_copy_path())
@@ -180,6 +181,7 @@ pub(crate) async fn cmd_file_edit(
     let mut tx = workspace_command.start_transaction();
     tx.repo_mut()
         .rewrite_commit(&commit)
+        .await
         .set_tree(new_tree)
         .write()
         .await?;

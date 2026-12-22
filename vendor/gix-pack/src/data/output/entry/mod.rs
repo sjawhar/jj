@@ -1,6 +1,7 @@
+use gix_error::Result;
 use std::io::Write;
 
-use gix_error::{ErrorExt, ExnResult, ResultExt, message};
+use gix_error::{ErrorExt, ResultExt, bail, message};
 use gix_hash::ObjectId;
 
 use crate::{data, data::output, find};
@@ -54,14 +55,16 @@ impl output::Entry {
     /// Create an Entry from a previously counted object which is located in a pack. It's `entry` is provided here.
     /// The `target_version` specifies what kind of target `Entry` version the caller desires. Both supported versions use
     /// the same entry encoding.
+    ///
+    /// Errors from `pack_offset_to_oid` are propagated rather than triggering recompression as if the base were absent.
     pub fn from_pack_entry(
         mut entry: find::Entry,
         count: &output::Count,
         potential_bases: &[output::Count],
         bases_index_offset: usize,
-        pack_offset_to_oid: Option<impl FnMut(u32, u64) -> Option<ObjectId>>,
+        pack_offset_to_oid: Option<impl FnMut(u32, u64) -> Result<Option<ObjectId>>>,
         target_version: data::Version,
-    ) -> Option<ExnResult<Self>> {
+    ) -> Option<Result<Self>> {
         if entry.version != target_version {
             return None;
         }
@@ -69,7 +72,7 @@ impl output::Entry {
         let pack_offset_must_be_zero = 0;
         let pack_entry = match data::Entry::from_bytes(&entry.data, pack_offset_must_be_zero, count.id.kind()) {
             Ok(e) => e,
-            Err(err) => return Some(Err(err.erased())),
+            Err(err) => return Some(Err(err)),
         };
 
         use crate::data::entry::Header::*;
@@ -83,28 +86,28 @@ impl output::Entry {
                 let Some(base_offset) =
                     crate::data::entry::Header::verified_base_pack_offset(pack_location.pack_offset, base_distance)
                 else {
-                    return Some(Err(gix_error::corruption(
-                        "an ofs-delta base distance pointing before pack start",
-                    )
-                    .raise_erased()));
+                    return Some(Err(
+                        message("an ofs-delta base distance pointing before pack start").corrupted_error()
+                    ));
                 };
-                potential_bases
-                    .binary_search_by(|e| {
-                        e.entry_pack_location
-                            .as_ref()
-                            .expect("packed")
-                            .pack_offset
-                            .cmp(&base_offset)
-                    })
-                    .ok()
-                    .map(|idx| output::entry::Kind::DeltaRef {
+                match potential_bases.binary_search_by(|e| {
+                    e.entry_pack_location
+                        .as_ref()
+                        .expect("packed")
+                        .pack_offset
+                        .cmp(&base_offset)
+                }) {
+                    Ok(idx) => Some(output::entry::Kind::DeltaRef {
                         object_index: idx + bases_index_offset,
-                    })
-                    .or_else(|| {
-                        pack_offset_to_oid
-                            .and_then(|mut f| f(pack_location.pack_id, base_offset))
-                            .map(|id| output::entry::Kind::DeltaOid { id })
-                    })
+                    }),
+                    Err(_) => match pack_offset_to_oid {
+                        Some(mut lookup) => match lookup(pack_location.pack_id, base_offset) {
+                            Ok(base_id) => base_id.map(|id| output::entry::Kind::DeltaOid { id }),
+                            Err(err) => return Some(Err(err)),
+                        },
+                        None => None,
+                    },
+                }
             }
             RefDelta { base_id: _ } => None, // ref deltas are for thin packs or legacy, repack them as base objects
         }
@@ -135,7 +138,7 @@ impl output::Entry {
         count: &output::Count,
         obj: &gix_object::Data<'_>,
         compression: gix_zlib::Compression,
-    ) -> ExnResult<Self> {
+    ) -> Result<Self> {
         Ok(output::Entry {
             id: count.id.to_owned(),
             kind: Kind::Base(obj.kind),
@@ -145,13 +148,13 @@ impl output::Entry {
                 if let Err(err) = std::io::copy(&mut &*obj.data, &mut out) {
                     match err.kind() {
                         std::io::ErrorKind::Other => {
-                            return Err(err.and_raise(message("Failed to compress pack entry")).erased());
+                            bail!(err.and_raise(message("Failed to compress pack entry")));
                         }
                         err => unreachable!("Should never see other errors than zlib, but got {:?}", err),
                     }
                 }
                 out.flush()
-                    .or_raise_erased(|| message("Failed to finish compressing pack entry"))?;
+                    .or_raise(|| message("Failed to finish compressing pack entry"))?;
                 out.into_inner()
             },
         })

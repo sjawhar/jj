@@ -72,8 +72,8 @@ harness = false
 
 [dependencies]
 ansi-to-tui = { workspace = true }
+async-trait = { workspace = true }
 bstr = { workspace = true }
-chrono = { workspace = true }
 clap = { workspace = true }
 clap-markdown = { workspace = true }
 clap_complete = { workspace = true }
@@ -91,12 +91,13 @@ globset = { workspace = true }
 indexmap = { workspace = true }
 indoc = { workspace = true }
 itertools = { workspace = true }
+jiff = { workspace = true }
+jj-frontend = { workspace = true }
 jj-lib = { workspace = true }
 maplit = { workspace = true }
 mimalloc = { workspace = true }
 once_cell = { workspace = true }
 pest = { workspace = true }
-pest_derive = { workspace = true }
 pollster = { workspace = true }
 rand = { workspace = true }
 rand_chacha = { workspace = true }
@@ -131,12 +132,11 @@ nix = { workspace = true, features = [ "signal" ] }
 [dev-dependencies]
 anstream = { workspace = true }
 assert_cmd = { workspace = true }
-async-trait = { workspace = true }
 datatest-stable = { workspace = true }
+gix = { workspace = true }
+hegeltest = { workspace = true }
 insta = { workspace = true }
 jsonschema = { workspace = true }
-proptest = { workspace = true }
-proptest-state-machine = { workspace = true }
 test-case = { workspace = true }
 testutils = { workspace = true }
 # https://github.com/rust-lang/cargo/issues/2911#issuecomment-1483256987
@@ -145,7 +145,7 @@ jj-cli = { path = ".", features = ["test-fakes"], default-features = false }
 [features]
 default = ["watchman", "git"]
 bench = ["dep:criterion"]
-git = ["jj-lib/git", "dep:gix"]
+git = ["jj-lib/git", "jj-frontend/git", "dep:gix"]
 test-fakes = ["jj-lib/testing"]
 watchman = ["jj-lib/watchman"]
 

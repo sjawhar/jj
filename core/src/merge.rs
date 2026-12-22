@@ -461,6 +461,30 @@ impl<T> Merge<T> {
         Self { values }
     }
 
+    /// Replaces each term that cancels out against an equal term of the
+    /// opposite sign (i.e. each term [`Self::simplify()`] would drop) by
+    /// `replacement`. The result is equivalent to the input and has the same
+    /// arity.
+    #[must_use]
+    pub fn replace_canceled_terms(mut self, replacement: T) -> Self
+    where
+        T: Eq + Hash + Clone,
+    {
+        // Avoid allocating the mapping in the common case
+        if self.is_resolved() {
+            return self;
+        }
+        let mut kept_indices = self.get_simplified_mapping();
+        kept_indices.sort_unstable();
+        let mut kept_indices = kept_indices.into_iter().peekable();
+        for (index, value) in self.values.iter_mut().enumerate() {
+            if kept_indices.next_if_eq(&index).is_none() {
+                *value = replacement.clone();
+            }
+        }
+        self
+    }
+
     /// Simplify the merge by joining diffs like A->B and B->C into A->C.
     /// Also drops trivial diffs like A->A.
     #[must_use]
@@ -481,6 +505,18 @@ impl<T> Merge<T> {
     {
         let mapping = self.map(f).get_simplified_mapping();
         self.apply_simplified_mapping(&mapping)
+    }
+
+    /// Pads this merge with to the specified number of sides with the specified
+    /// value. No-op if the requested size is not larger than the current size.
+    pub fn pad_to(&mut self, num_sides: usize, value: &T)
+    where
+        T: Clone,
+    {
+        if num_sides <= self.num_sides() {
+            return;
+        }
+        self.values.resize(num_sides * 2 - 1, value.clone());
     }
 
     /// Updates the merge based on the given simplified merge.
@@ -529,18 +565,6 @@ impl<T> Merge<T> {
         T: Eq + Hash,
     {
         trivial_merge(&self.values, same_change)
-    }
-
-    /// Pads this merge with to the specified number of sides with the specified
-    /// value. No-op if the requested size is not larger than the current size.
-    pub fn pad_to(&mut self, num_sides: usize, value: &T)
-    where
-        T: Clone,
-    {
-        if num_sides <= self.num_sides() {
-            return;
-        }
-        self.values.resize(num_sides * 2 - 1, value.clone());
     }
 
     /// Returns a slice containing the terms. The items will alternate between
@@ -1126,6 +1150,29 @@ mod tests {
     }
 
     #[test]
+    fn test_replace_canceled_terms() {
+        // 1-way merge
+        assert_eq!(c(&[0]).replace_canceled_terms(9), c(&[0]));
+        // 3-way merge
+        assert_eq!(c(&[0, 0, 0]).replace_canceled_terms(9), c(&[9, 9, 0]));
+        assert_eq!(c(&[1, 0, 0]).replace_canceled_terms(9), c(&[1, 9, 9]));
+        assert_eq!(c(&[1, 0, 2]).replace_canceled_terms(9), c(&[1, 0, 2]));
+        // 5-way merge
+        assert_eq!(
+            c(&[0, 1, 2, 3, 1]).replace_canceled_terms(9),
+            c(&[0, 9, 2, 3, 9])
+        );
+        assert_eq!(
+            c(&[0, 1, 1, 0, 2]).replace_canceled_terms(9),
+            c(&[9, 9, 9, 9, 2])
+        );
+        assert_eq!(
+            c(&[0, 1, 2, 3, 4]).replace_canceled_terms(9),
+            c(&[0, 1, 2, 3, 4])
+        );
+    }
+
+    #[test]
     fn test_simplify() {
         // 1-way merge
         assert_eq!(c(&[0]).simplify(), c(&[0]));
@@ -1330,16 +1377,6 @@ mod tests {
         assert_eq!(x, c(&[4, 5, 6]));
         assert_eq!(x.swap_remove(0, 1), (5, 6));
         assert_eq!(x, c(&[4]));
-    }
-
-    #[test]
-    fn test_pad_to() {
-        let mut x = c(&[1]);
-        x.pad_to(3, &2);
-        assert_eq!(x, c(&[1, 2, 2, 2, 2]));
-        // No change if the requested size is smaller
-        x.pad_to(1, &3);
-        assert_eq!(x, c(&[1, 2, 2, 2, 2]));
     }
 
     #[test]

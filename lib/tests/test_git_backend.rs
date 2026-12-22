@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::assert_matches;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
@@ -21,27 +22,30 @@ use std::time::SystemTime;
 
 use futures::executor::block_on_stream;
 use itertools::Itertools as _;
-use jj_lib::backend::CommitId;
-use jj_lib::backend::CopyRecord;
-use jj_lib::backend::Tree;
-use jj_lib::backend::TreeId;
-use jj_lib::backend::TreeValue;
-use jj_lib::commit::Commit;
-use jj_lib::conflict_labels::ConflictLabels;
-use jj_lib::git_backend::GitBackend;
-use jj_lib::git_backend::JJ_TREES_COMMIT_HEADER;
-use jj_lib::merge::Merge;
-use jj_lib::merged_tree::MergedTree;
-use jj_lib::object_id::ObjectId as _;
+use jj_core::backend::Backend as _;
+use jj_core::backend::BackendError;
+use jj_core::backend::CommitId;
+use jj_core::backend::CopyRecord;
+use jj_core::backend::Tree;
+use jj_core::backend::TreeId;
+use jj_core::backend::TreeValue;
+use jj_core::commit::Commit;
+use jj_core::conflict_labels::ConflictLabels;
+use jj_core::index::Index;
+use jj_core::merge::Merge;
+use jj_core::merged_tree::MergedTree;
+use jj_core::merged_tree_builder::MergedTreeBuilder;
+use jj_core::object_id::ObjectId as _;
+use jj_core::repo_path::RepoPath;
+use jj_core::repo_path::RepoPathBuf;
+use jj_core::store::Store;
+use jj_git_backend::git_backend::GitBackend;
+use jj_git_backend::git_backend::JJ_TREES_COMMIT_HEADER;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
-use jj_lib::repo_path::RepoPath;
-use jj_lib::repo_path::RepoPathBuf;
-use jj_lib::stacked_table::TableSegment as _;
-use jj_lib::stacked_table::TableStore;
-use jj_lib::store::Store;
 use jj_lib::transaction::Transaction;
-use jj_lib::tree_builder::TreeBuilder;
+use jj_local_util::stacked_table::TableSegment as _;
+use jj_local_util::stacked_table::TableStore;
 use maplit::hashmap;
 use maplit::hashset;
 use pollster::FutureExt as _;
@@ -205,9 +209,11 @@ fn test_gc() -> TestResult {
         },
     );
 
-    // Empty index, but all kept by file modification time
+    // Empty list of heads, but all kept by file modification time
     // (Beware that this invokes "git gc" and refs will be packed.)
-    get_git_backend(&repo).gc(base_index.as_index(), SystemTime::UNIX_EPOCH)?;
+    get_git_backend(&repo)
+        .gc(&[], SystemTime::UNIX_EPOCH)
+        .block_on()?;
     assert_eq!(
         collect_no_gc_refs(git_repo_path),
         hashset! {
@@ -226,8 +232,14 @@ fn test_gc() -> TestResult {
     // have lower precision for example.
     let now = || SystemTime::now() + Duration::from_secs(1);
 
+    let gc = |repo: &Arc<ReadonlyRepo>, index: &dyn Index| -> TestResult {
+        let heads: Vec<_> = index.all_heads_for_gc().unwrap().collect_vec();
+        get_git_backend(repo).gc(&heads, now()).block_on()?;
+        Ok(())
+    };
+
     // All reachable: redundant no-gc refs will be removed
-    get_git_backend(&repo).gc(repo.index(), now())?;
+    gc(&repo, repo.index())?;
     assert_eq!(
         collect_no_gc_refs(git_repo_path),
         hashset! {
@@ -246,7 +258,7 @@ fn test_gc() -> TestResult {
     mut_index.add_commit(&commit_e).block_on()?;
     mut_index.add_commit(&commit_f).block_on()?;
     mut_index.add_commit(&commit_h).block_on()?;
-    get_git_backend(&repo).gc(mut_index.as_index(), now())?;
+    gc(&repo, mut_index.as_index())?;
     assert_eq!(
         collect_no_gc_refs(git_repo_path),
         hashset! {
@@ -262,7 +274,7 @@ fn test_gc() -> TestResult {
     mut_index.add_commit(&commit_b).block_on()?;
     mut_index.add_commit(&commit_c).block_on()?;
     mut_index.add_commit(&commit_f).block_on()?;
-    get_git_backend(&repo).gc(mut_index.as_index(), now())?;
+    gc(&repo, mut_index.as_index())?;
     assert_eq!(
         collect_no_gc_refs(git_repo_path),
         hashset! {
@@ -274,7 +286,7 @@ fn test_gc() -> TestResult {
     // B|C|F are no longer reachable
     let mut mut_index = base_index.start_modification();
     mut_index.add_commit(&commit_a).block_on()?;
-    get_git_backend(&repo).gc(mut_index.as_index(), now())?;
+    gc(&repo, mut_index.as_index())?;
     assert_eq!(
         collect_no_gc_refs(git_repo_path),
         hashset! {
@@ -283,7 +295,7 @@ fn test_gc() -> TestResult {
     );
 
     // All unreachable
-    get_git_backend(&repo).gc(base_index.as_index(), now())?;
+    gc(&repo, base_index.as_index())?;
     assert_eq!(collect_no_gc_refs(git_repo_path), hashset! {});
     Ok(())
 }
@@ -333,16 +345,22 @@ fn test_gc_extra_table() -> TestResult {
 
     // Reload repo to invalidate cache in TableStore
     let repo = load_repo();
-    let index = repo.readonly_index().as_index();
+    let heads = repo
+        .readonly_index()
+        .as_index()
+        .all_heads_for_gc()?
+        .collect_vec();
 
     // All segments should be kept by modification time
-    get_git_backend(&repo).gc(index, SystemTime::UNIX_EPOCH)?;
+    get_git_backend(&repo)
+        .gc(&heads, SystemTime::UNIX_EPOCH)
+        .block_on()?;
     assert_eq!(collect_extra_segment_num_entries(), [3, 1]);
     assert_eq!(list_dir(&extra_path).len(), 5 + 1);
 
     // All unreachable segments should be removed
     let now = SystemTime::now() + Duration::from_secs(1);
-    get_git_backend(&repo).gc(index, now)?;
+    get_git_backend(&repo).gc(&heads, now).block_on()?;
     assert_eq!(collect_extra_segment_num_entries(), [3, 1]);
     assert_eq!(list_dir(&extra_path).len(), 2 + 1);
 
@@ -476,15 +494,13 @@ fn test_jj_trees_header_with_one_tree() -> TestResult {
     // Import new commit into `jj` repo. This should fail, because allowing a
     // non-conflicted commit to have a different tree in `jj` than in Git could be
     // used to hide malicious code.
-    insta::assert_debug_snapshot!(git_backend.import_head_commits(std::slice::from_ref(&new_commit_id)), @r#"
-    Err(
-        ReadObject {
-            object_type: "commit",
-            hash: "87df728a30166ce1de0bf883948dd66b74cf25a0",
-            source: "Invalid jj:trees header",
-        },
-    )
-    "#);
+    assert_matches!(
+        git_backend.import_head_commits(std::slice::from_ref(&new_commit_id)),
+        Err(BackendError::ReadObject { object_type, hash, source })
+            if object_type == "commit"
+                && hash == new_commit_id.hex()
+                && source.to_string() == "Invalid jj:trees header"
+    );
     Ok(())
 }
 
@@ -538,9 +554,11 @@ fn test_conflict_headers_roundtrip() -> TestResult {
     Ok(())
 }
 
-/// A no-op override writes again a Git tree above it that is in another form.
+/// A no-op override leaves a Git tree above it in the form it has: jj 0.48's
+/// tree builder writes only the trees that an override changes, where jj
+/// 0.46's wrote every tree above an override again.
 #[test]
-fn test_tree_builder_writes_again_a_noncanonical_tree_under_a_noop_override() -> TestResult {
+fn test_tree_builder_keeps_a_noncanonical_tree_under_a_noop_override() -> TestResult {
     let test_repo = TestRepo::init_with_backend(TestRepoBackend::Git);
     let repo = &test_repo.repo;
     let store = repo.store();
@@ -570,11 +588,17 @@ fn test_tree_builder_writes_again_a_noncanonical_tree_under_a_noop_override() ->
         .path_value(path)
         .block_on()?
         .unwrap();
-    let mut builder = TreeBuilder::new(store.clone(), raw_root_id.clone());
-    builder.set(path.to_owned(), value);
-    let built_id = builder.write_tree().block_on()?;
-    assert_eq!(built_id, root_id);
-    assert_ne!(built_id, raw_root_id);
+    let mut builder =
+        MergedTreeBuilder::new(MergedTree::resolved(store.clone(), raw_root_id.clone()));
+    builder.set_or_remove(path.to_owned(), Some(value));
+    let built_id = builder
+        .write_tree()
+        .block_on()?
+        .into_tree_ids()
+        .into_resolved()
+        .unwrap();
+    assert_eq!(built_id, raw_root_id);
+    assert_ne!(built_id, root_id);
     Ok(())
 }
 

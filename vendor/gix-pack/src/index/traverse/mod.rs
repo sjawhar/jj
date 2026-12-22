@@ -1,7 +1,9 @@
+use gix_error::{Result, corruption};
 use std::sync::atomic::AtomicBool;
 
-use gix_error::{ErrorExt, ExnResult, ResultExt, message};
-use gix_features::{parallel, progress::Progress};
+use gix_error::{ErrorExt, ResultExt, bail, message};
+use gix_parallel as parallel;
+use gix_utils::progress::Progress;
 
 use crate::index;
 
@@ -12,7 +14,7 @@ pub mod with_index;
 pub mod with_lookup;
 use reduce::Reducer;
 
-use gix_features::progress::DynNestedProgress;
+use gix_utils::progress::DynNestedProgress;
 
 mod types;
 pub use types::{Algorithm, ProgressId, SafetyCheck, Statistics};
@@ -62,7 +64,7 @@ where
     /// Iterate through all _decoded objects_ in the given `pack` and handle them with a `Processor`.
     /// The return value is (pack-checksum, [`Outcome`], `progress`), thus the pack traversal will always verify
     /// the whole packs checksum to assure it was correct. In case of bit-rod, the operation will abort early without
-    /// verifying all objects using the [interrupt mechanism][gix_features::interrupt] mechanism.
+    /// verifying all objects using the [interrupt mechanism][gix_utils::interrupt] mechanism.
     ///
     /// # Algorithms
     ///
@@ -92,10 +94,10 @@ where
             alloc_limit_bytes,
             make_pack_lookup_cache,
         }: Options<F>,
-    ) -> ExnResult<Outcome>
+    ) -> Result<Outcome>
     where
         C: crate::cache::DecodeEntry,
-        Processor: FnMut(gix_object::Kind, &[u8], &index::Entry, &dyn Progress) -> ExnResult + Send + Clone,
+        Processor: FnMut(gix_object::Kind, &[u8], &index::Entry, &dyn Progress) -> Result + Send + Clone,
         F: Fn() -> C + Send + Clone,
         D: crate::FileData + Send + Sync,
     {
@@ -132,14 +134,14 @@ where
         pack_progress: &mut dyn Progress,
         index_progress: &mut dyn Progress,
         should_interrupt: &AtomicBool,
-    ) -> ExnResult<gix_hash::ObjectId>
+    ) -> Result<gix_hash::ObjectId>
     where
         D: crate::FileData + Send + Sync,
     {
         Ok(if check.file_checksum() {
             pack.checksum()
                 .verify(&self.pack_checksum())
-                .or_raise_erased(|| gix_error::corruption("Pack checksum differs from index"))?;
+                .or_raise(|| corruption("Pack checksum differs from index"))?;
             let (pack_res, id) = parallel::join(
                 move || pack.verify_checksum(pack_progress, should_interrupt),
                 move || self.verify_checksum(index_progress, should_interrupt),
@@ -161,23 +163,25 @@ where
         inflate: &mut gix_zlib::Inflate,
         progress: &mut dyn Progress,
         index_entry: &index::Entry,
-        processor: &mut impl FnMut(gix_object::Kind, &[u8], &index::Entry, &dyn Progress) -> ExnResult,
-    ) -> ExnResult<Option<crate::data::decode::entry::Outcome>>
+        processor: &mut impl FnMut(gix_object::Kind, &[u8], &index::Entry, &dyn Progress) -> Result,
+    ) -> Result<Option<crate::data::decode::entry::Outcome>>
     where
         C: crate::cache::DecodeEntry,
         D: crate::FileData + Send + Sync,
     {
-        let pack_entry = pack.entry(index_entry.pack_offset).or_erased()?;
+        let pack_entry = pack.entry(index_entry.pack_offset)?;
         let pack_entry_data_offset = pack_entry.data_offset;
         let entry_stats = match pack.decode_entry(
             pack_entry,
             buf,
             inflate,
             &|id, _| {
-                let index = self.lookup(id)?;
-                pack.entry(self.pack_offset_at_index(index))
-                    .ok()
-                    .map(crate::data::decode::entry::ResolvedBase::InPack)
+                self.lookup(id)
+                    .map(|index| {
+                        pack.entry(self.pack_offset_at_index(index))
+                            .map(crate::data::decode::entry::ResolvedBase::InPack)
+                    })
+                    .transpose()
             },
             cache,
         ) {
@@ -190,13 +194,11 @@ where
                 return Ok(None);
             }
             Err(err) => {
-                return Err(err
-                    .raise(message!(
-                        "Object {} at offset {} could not be decoded",
-                        index_entry.oid,
-                        index_entry.pack_offset
-                    ))
-                    .erased());
+                return Err(err.and_raise(message!(
+                    "Object {} at offset {} could not be decoded",
+                    index_entry.oid,
+                    index_entry.pack_offset
+                )));
             }
         };
         let object_kind = entry_stats.kind;
@@ -223,13 +225,13 @@ fn process_entry(
     index_entry: &index::Entry,
     pack_entry_crc32: impl FnOnce() -> u32,
     progress: &dyn Progress,
-    processor: &mut impl FnMut(gix_object::Kind, &[u8], &index::Entry, &dyn Progress) -> ExnResult,
-) -> ExnResult {
+    processor: &mut impl FnMut(gix_object::Kind, &[u8], &index::Entry, &dyn Progress) -> Result,
+) -> Result {
     if check.object_checksum() {
         gix_object::Data::new(decompressed, object_kind, index_entry.oid.kind())
             .verify_checksum(&index_entry.oid)
-            .or_raise_erased(|| {
-                gix_error::corruption(format!(
+            .or_raise(|| {
+                corruption(format!(
                     "Error verifying object at offset {} against checksum in the index file",
                     index_entry.pack_offset
                 ))
@@ -237,11 +239,10 @@ fn process_entry(
         if let Some(desired_crc32) = index_entry.crc32 {
             let actual_crc32 = pack_entry_crc32();
             if actual_crc32 != desired_crc32 {
-                return Err(gix_error::corruption(format!(
-                    "The CRC32 of {object_kind} object at offset {} didn't match the checksum in the index file: expected {desired_crc32}, got {actual_crc32}",
+                bail!(
+                    "The CRC32 of {object_kind} object at offset {} didn't match the checksum in the index file: expected {desired_crc32}, got {actual_crc32}".corrupted(),
                     index_entry.pack_offset
-                ))
-                .raise_erased());
+                );
             }
         }
     }

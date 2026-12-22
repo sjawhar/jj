@@ -32,7 +32,7 @@ use tracing::instrument;
 use crate::cli_util::CommandHelper;
 use crate::cli_util::LogContentFormat;
 use crate::cli_util::RevisionArg;
-use crate::cli_util::format_template;
+use crate::cli_util::check_json_word_wrap_mangling;
 use crate::command_error::CommandError;
 use crate::complete;
 use crate::diff_util::DiffFormatArgs;
@@ -112,7 +112,8 @@ pub(crate) async fn cmd_evolog(
 
     let start_commit_ids: Vec<_> = workspace_command
         .parse_union_revsets(ui, &args.revisions)?
-        .evaluate_to_commit_ids()?
+        .evaluate_to_commit_ids()
+        .await?
         .try_collect()
         .await?;
 
@@ -141,6 +142,9 @@ pub(crate) async fn cmd_evolog(
                     .get_string("templates.log_node")?,
             )?
             .labeled(["evolog", "commit", "node"]);
+        if with_content_format.word_wrap() {
+            check_json_word_wrap_mangling(ui, workspace_command.env(), &template_string)?;
+        }
     }
 
     ui.request_pager();
@@ -150,8 +154,7 @@ pub(crate) async fn cmd_evolog(
     let repo = workspace_command.repo();
     let evolution_entries = walk_predecessors(repo, &start_commit_ids).boxed_local();
     if !args.no_graph {
-        let mut raw_output = formatter.raw()?;
-        let mut graph = get_graphlog(graph_style, raw_output.as_mut());
+        let mut graph = get_graphlog(ui, graph_style, formatter);
 
         let evolution_nodes = evolution_entries.map_ok(|entry| {
             let ids = entry.predecessor_ids();
@@ -203,11 +206,11 @@ pub(crate) async fn cmd_evolog(
                     )
                     .await?;
             }
-            let node_symbol = format_template(ui, &Some(entry.commit.clone()), &node_template);
+            let commit = Some(entry.commit.clone());
             graph.add_node(
                 entry.commit.id(),
                 &edges,
-                &node_symbol,
+                &|formatter| node_template.format(&commit, formatter),
                 &String::from_utf8_lossy(&buffer),
             )?;
         }

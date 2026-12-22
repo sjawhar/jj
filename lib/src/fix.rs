@@ -23,27 +23,27 @@ use futures::StreamExt as _;
 use futures::TryStreamExt as _;
 use futures::future::try_join_all;
 use indexmap::IndexSet;
+use jj_core::backend::BackendError;
+use jj_core::backend::CommitId;
+use jj_core::backend::FileId;
+use jj_core::backend::TreeValue;
+use jj_core::commit::Commit;
+use jj_core::diff::ContentDiff;
+use jj_core::diff::DiffHunkKind;
+use jj_core::matchers::Matcher;
+use jj_core::merged_tree::TreeDiffEntry;
+use jj_core::merged_tree_builder::MergedTreeBuilder;
+use jj_core::repo_path::RepoPathBuf;
+use jj_core::revset_backend::RevsetEvaluationError;
+use jj_core::revset_backend::RevsetStreamExt as _;
+use jj_core::store::Store;
 use rayon::iter::IntoParallelIterator as _;
 use rayon::prelude::ParallelIterator as _;
 
-use crate::backend::BackendError;
-use crate::backend::CommitId;
-use crate::backend::FileId;
-use crate::backend::TreeValue;
-use crate::commit::Commit;
-use crate::diff::ContentDiff;
-use crate::diff::DiffHunkKind;
-use crate::matchers::Matcher;
-use crate::merged_tree::TreeDiffEntry;
-use crate::merged_tree_builder::MergedTreeBuilder;
 use crate::repo::MutableRepo;
 use crate::repo::Repo as _;
-use crate::repo_path::RepoPathBuf;
-use crate::revset::RevsetEvaluationError;
 use crate::revset::RevsetExpression;
-use crate::revset::RevsetStreamExt as _;
 use crate::rewrite::merge_commit_trees;
-use crate::store::Store;
 
 /// Represents a file whose content may be transformed by a FileFixer.
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
@@ -253,7 +253,7 @@ pub async fn fix_files(
         };
 
         // TODO: handle copy tracking
-        let mut diff_stream = diff_base_tree.diff_stream(&commit.tree(), &matcher);
+        let mut diff_stream = diff_base_tree.diff(&commit.tree(), &matcher);
         while let Some(TreeDiffEntry {
             path: repo_path,
             values,
@@ -358,7 +358,9 @@ pub async fn fix_files(
                     old_term.clone()
                 });
                 if new_value != old_value {
-                    tree_builder.set_or_remove(repo_path.clone(), new_value);
+                    tree_builder
+                        .set_or_remove_merge(repo_path.clone(), new_value)
+                        .unwrap();
                     has_changes = true;
                 }
             }
@@ -366,13 +368,13 @@ pub async fn fix_files(
             if has_changes {
                 summary.num_fixed_commits += 1;
                 let new_tree = tree_builder.write_tree().await?;
-                let builder = rewriter.reparent();
+                let builder = rewriter.reparent().await;
                 let new_commit = builder.set_tree(new_tree).write().await?;
                 summary
                     .rewrites
                     .insert(old_commit_id, new_commit.id().clone());
             } else if rewriter.parents_changed() {
-                let new_commit = rewriter.reparent().write().await?;
+                let new_commit = rewriter.reparent().await.write().await?;
                 summary
                     .rewrites
                     .insert(old_commit_id, new_commit.id().clone());

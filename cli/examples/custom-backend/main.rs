@@ -14,6 +14,7 @@
 
 use std::path::Path;
 use std::pin::Pin;
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 use futures::AsyncRead;
@@ -38,14 +39,16 @@ use jj_lib::backend::SigningFn;
 use jj_lib::backend::SymlinkId;
 use jj_lib::backend::Tree;
 use jj_lib::backend::TreeId;
+use jj_lib::default_backend_factories::git_backend_settings;
 use jj_lib::git_backend::GitBackend;
 use jj_lib::object_read::ObjectReadResults;
 use jj_lib::object_read::ObjectRequest;
-use jj_lib::repo::StoreFactories;
+use jj_lib::ref_name::WorkspaceName;
 use jj_lib::repo_path::RepoPath;
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::settings::UserSettings;
 use jj_lib::signing_factory::signer_from_settings;
+use jj_lib::store_factories::StoreFactories;
 use jj_lib::workspace::Workspace;
 use jj_lib::workspace::WorkspaceInitError;
 
@@ -79,6 +82,7 @@ async fn run_custom_command(
             Workspace::init_with_backend(
                 &settings,
                 wc_path,
+                WorkspaceName::DEFAULT,
                 &|settings, store_path| Ok(Box::new(JitBackend::init(settings, store_path)?)),
                 signer_from_settings(&settings).map_err(WorkspaceInitError::SignInit)?,
             )
@@ -104,12 +108,15 @@ struct JitBackend {
 
 impl JitBackend {
     fn init(settings: &UserSettings, store_path: &Path) -> Result<Self, BackendInitError> {
-        let inner = GitBackend::init_internal(settings, store_path, gix::hash::Kind::default())?;
+        let git_settings = git_backend_settings(settings).map_err(BackendInitError::new)?;
+        let inner =
+            GitBackend::init_internal(&git_settings, store_path, gix::hash::Kind::default())?;
         Ok(Self { inner })
     }
 
     fn load(settings: &UserSettings, store_path: &Path) -> Result<Self, BackendLoadError> {
-        let inner = GitBackend::load(settings, store_path)?;
+        let git_settings = git_backend_settings(settings).map_err(BackendLoadError::new)?;
+        let inner = GitBackend::load(&git_settings, store_path)?;
         Ok(Self { inner })
     }
 }
@@ -219,5 +226,9 @@ impl Backend for JitBackend {
         head: &CommitId,
     ) -> BackendResult<BoxStream<'_, BackendResult<CopyRecord>>> {
         self.inner.get_copy_records(paths, root, head)
+    }
+
+    async fn gc(&self, heads: &[CommitId], keep_newer: SystemTime) -> BackendResult<()> {
+        self.inner.gc(heads, keep_newer).await
     }
 }

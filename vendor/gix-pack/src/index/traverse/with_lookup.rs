@@ -1,12 +1,9 @@
+use gix_error::Result;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gix_error::ExnResult;
-
-use gix_features::{
-    parallel::{self, in_parallel_if},
-    progress::{self, Count, DynNestedProgress, Progress},
-    threading::{Mutable, OwnShared, lock},
-};
+use gix_parallel::{self as parallel, in_parallel_if};
+use gix_parallel::{Mutable, OwnShared, lock};
+use gix_utils::progress::{self, Count, DynNestedProgress, Progress};
 
 use super::Reducer;
 use crate::{
@@ -50,7 +47,7 @@ pub enum ProgressId {
     DecodedObjects,
 }
 
-impl From<ProgressId> for gix_features::progress::Id {
+impl From<ProgressId> for gix_utils::progress::Id {
     fn from(v: ProgressId) -> Self {
         match v {
             ProgressId::HashPackDataBytes => *b"PTHP",
@@ -81,21 +78,21 @@ where
             check,
             make_pack_lookup_cache,
         }: Options<F>,
-    ) -> ExnResult<Outcome>
+    ) -> Result<Outcome>
     where
         C: crate::cache::DecodeEntry,
-        Processor: FnMut(gix_object::Kind, &[u8], &index::Entry, &dyn Progress) -> ExnResult + Send + Clone,
+        Processor: FnMut(gix_object::Kind, &[u8], &index::Entry, &dyn Progress) -> Result + Send + Clone,
         F: Fn() -> C + Send + Clone,
         D: crate::FileData + Send + Sync,
     {
         let (verify_result, traversal_result) = parallel::join(
             {
                 let mut pack_progress = progress.add_child_with_id(
-                    format!("Hash of pack '{}'", crate::source_name(pack.path())),
+                    format!("Hash of pack \"{}\"", crate::source_name(pack.path())),
                     ProgressId::HashPackDataBytes.into(),
                 );
                 let mut index_progress = progress.add_child_with_id(
-                    format!("Hash of index '{}'", crate::source_name(&self.path)),
+                    format!("Hash of index \"{}\"", crate::source_name(&self.path)),
                     ProgressId::HashPackIndexBytes.into(),
                 );
                 move || {
@@ -133,7 +130,7 @@ where
                             Vec::with_capacity(2048), // decode buffer
                             gix_zlib::Inflate::default(),
                             lock(&reduce_progress)
-                                .add_child_with_id(format!("thread {index}"), gix_features::progress::UNKNOWN), // per thread progress
+                                .add_child_with_id(format!("thread {index}"), gix_utils::progress::UNKNOWN), // per thread progress
                         )
                     }
                 };
@@ -145,10 +142,10 @@ where
                     state_per_thread,
                     move |entries: &[index::Entry],
                           (cache, buf, inflate, progress)|
-                          -> ExnResult<Vec<data::decode::entry::Outcome>> {
+                          -> Result<Vec<data::decode::entry::Outcome>> {
                         progress.init(
                             Some(entries.len()),
-                            gix_features::progress::count_with_decimals("objects", 2),
+                            gix_utils::progress::count_with_decimals("objects", 2),
                         );
                         let mut stats = exact_vec(entries.len());
                         progress.set(0);

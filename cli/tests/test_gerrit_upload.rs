@@ -171,19 +171,12 @@ fn test_gerrit_upload_default_revision_already_in_trunk() {
     local_dir.run_jj(["describe", "-m="]).success();
 
     let output = local_dir.run_jj(["gerrit", "upload", "--dry-run"]);
-    insta::assert_snapshot!(output, @r#"
+    insta::assert_snapshot!(output, @"
     ------- stderr -------
     No revision provided and @ has no description. Defaulting to @-
-    Error: Commit 57df4838fd85 is immutable
-    Hint: Could not modify commit: rlvkpnrz 57df4838 main@origin | main
-    Hint: Immutable commits are used to protect shared history.
-    Hint: For more information, see:
-          - https://docs.jj-vcs.dev/latest/config/#set-of-immutable-commits
-          - `jj help -k config`, "Set of immutable commits"
-    Hint: This operation would rewrite 1 immutable commits.
+    No revisions to upload.
     [EOF]
-    [exit status: 1]
-    "#);
+    ");
 }
 
 #[test]
@@ -304,6 +297,36 @@ fn test_gerrit_upload_failure() {
 }
 
 #[test]
+fn test_gerrit_upload_object_format_mismatch() {
+    let test_env = TestEnvironment::default();
+    test_env
+        .run_jj_in(".", ["git", "init", "--colocate", "remote"])
+        .success();
+    let remote_dir = test_env.work_dir("remote");
+    create_commit(&remote_dir, "a", &[]);
+
+    test_env
+        .run_jj_in(".", ["git", "init", "--object-hash=sha256", "local"])
+        .success();
+    let local_dir = test_env.work_dir("local");
+    local_dir
+        .run_jj(["git", "remote", "add", "origin", "../remote"])
+        .success();
+    create_commit(&local_dir, "b", &[]);
+
+    let output = local_dir.run_jj(["gerrit", "upload", "-r", "b", "--remote-branch=main"]);
+    insta::assert_snapshot!(output, @"
+    ------- stderr -------
+    Found 1 heads to push to Gerrit (remote 'origin'), target branch 'main'.
+    Pushing royxmykx 00398bf1 b | b
+    Error: The remote repository uses a different object format
+    Hint: jj cannot convert between object formats. To use this remote, clone it into a new repository with `jj git clone`.
+    [EOF]
+    [exit status: 1]
+    ");
+}
+
+#[test]
 fn test_gerrit_upload_local_implicit_change_ids() {
     let test_env = TestEnvironment::default();
     test_env
@@ -393,6 +416,39 @@ fn test_gerrit_upload_local_implicit_change_ids() {
         a
     [EOF]
     ");
+}
+
+#[test]
+fn test_gerrit_upload_immutable_ancestor_not_on_remote() {
+    let test_env = TestEnvironment::default();
+    test_env
+        .run_jj_in(".", ["git", "init", "--colocate", "remote"])
+        .success();
+    let remote_dir = test_env.work_dir("remote");
+    create_commit(&remote_dir, "a", &[]);
+
+    test_env
+        .run_jj_in(".", ["git", "clone", "remote", "local"])
+        .success();
+    let local_dir = test_env.work_dir("local");
+    create_commit(&local_dir, "b", &["a@origin"]);
+    create_commit(&local_dir, "c", &["b"]);
+    test_env.add_config(r#"revset-aliases."immutable_heads()" = "builtin_immutable_heads() | b""#);
+
+    // `b` is immutable but not on the remote
+    let output = local_dir.run_jj(["gerrit", "upload", "-r", "c", "--remote-branch=main"]);
+    insta::assert_snapshot!(output, @r#"
+    ------- stderr -------
+    Error: Commit 3bcb28c476e3 is immutable
+    Hint: Could not modify commit: mzvwutvl 3bcb28c4 b | b
+    Hint: Immutable commits are used to protect shared history.
+    Hint: For more information, see:
+          - https://docs.jj-vcs.dev/latest/config/#set-of-immutable-commits
+          - `jj help -k config`, "Set of immutable commits"
+    Hint: This operation would rewrite 1 immutable commits.
+    [EOF]
+    [exit status: 1]
+    "#);
 }
 
 #[test]
@@ -872,4 +928,237 @@ fn test_gerrit_upload_rejected_by_remote() -> TestResult {
     [exit status: 1]
     ");
     Ok(())
+}
+
+#[test]
+fn test_gerrit_upload_empty_merge_commit() {
+    let test_env = TestEnvironment::default();
+    test_env
+        .run_jj_in(".", ["git", "init", "--colocate", "remote"])
+        .success();
+    let remote_dir = test_env.work_dir("remote");
+    create_commit(&remote_dir, "base", &[]);
+
+    test_env
+        .run_jj_in(".", ["git", "clone", "remote", "local"])
+        .success();
+    let local_dir = test_env.work_dir("local");
+
+    create_commit(&local_dir, "side_a", &["base@origin"]);
+    create_commit(&local_dir, "side_b", &["base@origin"]);
+    create_commit_with_files(&local_dir, "merge_commit", &["side_a", "side_b"], &[]);
+
+    let output = local_dir.run_jj([
+        "gerrit",
+        "upload",
+        "-r",
+        "merge_commit",
+        "--remote-branch=main",
+    ]);
+    insta::assert_snapshot!(output, @"
+    ------- stderr -------
+    Found 1 heads to push to Gerrit (remote 'origin'), target branch 'main'.
+    Pushing yostqsxw f1ed0873 merge_commit | (empty) merge_commit
+    [EOF]
+    ");
+}
+
+#[test_case::test_case(None, false, None, false, false; "disabled by default")]
+#[test_case::test_case(Some("mine()"), false, None, true, true; "sign rewritten uploads")]
+#[test_case::test_case(Some("mine()"), true, None, true, true; "sign unchanged uploads")]
+#[test_case::test_case(Some("b"), true, None, true, false; "select ancestor before rewriting")]
+#[test_case::test_case(Some("mine()"), true, Some("upload-key"), true, true; "already signed")]
+fn test_gerrit_upload_sign_on_push(
+    revset: Option<&str>,
+    explicit_trailers: bool,
+    local_signing_key: Option<&str>,
+    sign_b: bool,
+    sign_c: bool,
+) {
+    let test_env = TestEnvironment::default();
+    test_env.add_config(
+        r#"
+        signing.backend = "test"
+        signing.key = "upload-key"
+        signing.behavior = "drop"
+        "#,
+    );
+    if let Some(revset) = revset {
+        test_env.add_config(format!("revsets.git-sign-on-push = {revset:?}"));
+    }
+    if local_signing_key.is_some() {
+        test_env.add_config("experimental.record-predecessors-in-commit = false");
+    }
+    test_env
+        .run_jj_in(".", ["git", "init", "--colocate", "remote"])
+        .success();
+    let remote_dir = test_env.work_dir("remote");
+    create_commit(&remote_dir, "a", &[]);
+    test_env
+        .run_jj_in(".", ["git", "clone", "remote", "local"])
+        .success();
+    let local_dir = test_env.work_dir("local");
+    create_commit(&local_dir, "b", &["a@origin"]);
+    create_commit(&local_dir, "c", &["b"]);
+    if explicit_trailers {
+        for (name, id) in [
+            ("b", "I1111111111111111111111111111111111111111"),
+            ("c", "I2222222222222222222222222222222222222222"),
+        ] {
+            local_dir
+                .run_jj([
+                    "describe",
+                    name,
+                    "-m",
+                    &format!("{name}\n\nChange-Id: {id}"),
+                ])
+                .success();
+        }
+    }
+    if let Some(key) = local_signing_key {
+        local_dir
+            .run_jj(["sign", "-r", "b|c", "--key", key])
+            .success();
+    }
+    local_dir.run_jj(["new", "c"]).success();
+    let before = local_dir
+        .run_jj([
+            "log",
+            "--no-graph",
+            "-r",
+            "::c",
+            "-T",
+            r#"commit_id ++ "\n""#,
+        ])
+        .success();
+
+    // A dry run must not invoke the signer, even when uploads need signatures.
+    local_dir
+        .run_jj([
+            "gerrit",
+            "upload",
+            "-r",
+            "c",
+            "--remote-branch=main",
+            "--dry-run",
+            "--config=signing.backend='ssh'",
+            "--config=signing.key='missing-upload-signing-key'",
+        ])
+        .success();
+
+    // Cause an ordinary working-copy snapshot during upload. It must stay unsigned.
+    local_dir.write_file("unrelated", "not being uploaded\n");
+    local_dir
+        .run_jj(["gerrit", "upload", "-r", "c", "--remote-branch=main"])
+        .success();
+    let local_signed = local_dir
+        .run_jj(["log", "--no-graph", "-r", "signed()", "-T", "commit_id"])
+        .success();
+    if local_signing_key.is_none() {
+        insta::allow_duplicates! {
+            insta::assert_snapshot!(local_signed, @"");
+        }
+    }
+    let after = local_dir
+        .run_jj([
+            "log",
+            "--no-graph",
+            "-r",
+            "::c",
+            "-T",
+            r#"commit_id ++ "\n""#,
+        ])
+        .success();
+    // Only the unrelated working-copy snapshot changes locally.
+    insta::allow_duplicates! {
+        for output in [before, after] {
+            match local_signing_key {
+                None if explicit_trailers => insta::assert_snapshot!(output, @"
+                b5c42d2492a98fdbc03453d415d7eb6c70ecbcd2
+                84bdf35fbb9185cdc7bf21a39533e0607cde09e7
+                7d980be7a1d499e4d316ab4c01242885032f7eaf
+                0000000000000000000000000000000000000000
+                [EOF]
+                "),
+                None => insta::assert_snapshot!(output, @"
+                9590bf26e1f1ab90f02020a527710e6b39d9c763
+                3bcb28c476e3b0d8fa6d5f3f5f5969c502be5027
+                7d980be7a1d499e4d316ab4c01242885032f7eaf
+                0000000000000000000000000000000000000000
+                [EOF]
+                "),
+                Some("upload-key") => insta::assert_snapshot!(output, @"
+                eb6b94c9cc5ec9fd63bccc9d23fdf957c564dd3e
+                658623c1ab6a721ede0718f33516e93194c67c49
+                7d980be7a1d499e4d316ab4c01242885032f7eaf
+                0000000000000000000000000000000000000000
+                [EOF]
+                "),
+                Some(_) => unreachable!(),
+            }
+        }
+    }
+
+    for (revision, expected_signed) in [
+        ("refs/for/main", sign_c),
+        ("refs/for/main^", sign_b),
+        ("refs/for/main^^", false),
+    ] {
+        let output = remote_dir
+            .run_jj(["util", "exec", "--", "git", "cat-file", "commit", revision])
+            .success();
+        assert_eq!(output.stdout.raw().contains("\ngpgsig "), expected_signed);
+        if revision != "refs/for/main^^" {
+            assert!(output.stdout.raw().contains("\nChange-Id: I"));
+        }
+    }
+    remote_dir
+        .run_jj([
+            "util",
+            "exec",
+            "--",
+            "git",
+            "update-ref",
+            "refs/heads/upload",
+            "refs/for/main",
+        ])
+        .success();
+    let signatures = remote_dir
+        .run_jj([
+            "log",
+            "--no-graph",
+            "-r",
+            "::upload ~ root()",
+            "-T",
+            r#"description.first_line() ++ ":" ++ if(signature, signature.status() ++ ":" ++ signature.key(), "unsigned") ++ "\n""#,
+        ])
+        .success();
+    insta::allow_duplicates! {
+        match (sign_b, sign_c) {
+            (false, false) => insta::assert_snapshot!(signatures.stdout, @"
+            c:unsigned
+            b:unsigned
+            a:unsigned
+            [EOF]
+            "),
+            (true, true) => insta::assert_snapshot!(signatures.stdout, @"
+            c:good:upload-key
+            b:good:upload-key
+            a:unsigned
+            [EOF]
+            "),
+            (true, false) => insta::assert_snapshot!(signatures.stdout, @"
+            c:unsigned
+            b:good:upload-key
+            a:unsigned
+            [EOF]
+            "),
+            (false, true) => insta::assert_snapshot!(signatures.stdout, @"
+            c:good:upload-key
+            b:unsigned
+            a:unsigned
+            [EOF]
+            "),
+        }
+    }
 }

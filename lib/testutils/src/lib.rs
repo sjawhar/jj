@@ -26,73 +26,107 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use futures::AsyncReadExt as _;
+use futures::StreamExt as _;
 use itertools::Itertools as _;
-use jj_lib::backend;
-use jj_lib::backend::Backend;
-use jj_lib::backend::BackendInitError;
-use jj_lib::backend::ChangeId;
-use jj_lib::backend::CommitId;
-use jj_lib::backend::CopyHistory;
-use jj_lib::backend::CopyId;
-use jj_lib::backend::FileId;
-use jj_lib::backend::MillisSinceEpoch;
-use jj_lib::backend::Signature;
-use jj_lib::backend::Timestamp;
-use jj_lib::backend::TreeValue;
-use jj_lib::commit::Commit;
+use jj_config::config::ConfigLayer;
+use jj_config::config::ConfigSource;
+use jj_config::config::StackedConfig;
+use jj_config::settings::UserSettings;
+use jj_core::backend;
+use jj_core::backend::Backend;
+use jj_core::backend::BackendInitError;
+use jj_core::backend::BackendLoadError;
+use jj_core::backend::BackendResult;
+use jj_core::backend::ChangeId;
+use jj_core::backend::CommitId;
+use jj_core::backend::CopyHistory;
+use jj_core::backend::CopyId;
+use jj_core::backend::FileId;
+use jj_core::backend::MergedTreeValue;
+use jj_core::backend::MillisSinceEpoch;
+use jj_core::backend::Signature;
+use jj_core::backend::Timestamp;
+use jj_core::backend::TreeValue;
+use jj_core::commit::Commit;
+use jj_core::conflict_labels::ConflictLabels;
+use jj_core::matchers::EverythingMatcher;
+use jj_core::matchers::NothingMatcher;
+use jj_core::merge::Merge;
+use jj_core::merged_tree::MergedTree;
+use jj_core::merged_tree_builder::MergedTreeBuilder;
+use jj_core::object_id::ObjectId as _;
+use jj_core::ref_name::WorkspaceName;
+use jj_core::repo_path::RepoPath;
+use jj_core::repo_path::RepoPathBuf;
+use jj_core::repo_path::RepoPathComponent;
+use jj_core::signing::Signer;
+use jj_core::store::Store;
+use jj_core::tree::Tree;
+use jj_git_backend::git_backend::GitBackend;
+use jj_git_backend::secret_backend::SecretBackend;
 use jj_lib::commit_builder::CommitBuilder;
-use jj_lib::config::ConfigLayer;
-use jj_lib::config::ConfigSource;
-use jj_lib::config::StackedConfig;
-use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::default_backend_factories::default_backend_factories;
+use jj_lib::default_backend_factories::default_index_store_initializer;
+use jj_lib::default_backend_factories::default_store_initializers;
+use jj_lib::default_backend_factories::default_working_copy_factories;
+use jj_lib::default_backend_factories::default_workspace_loader_factory;
+use jj_lib::default_backend_factories::git_backend_settings;
 use jj_lib::default_index::DefaultIndexStore;
-use jj_lib::git_backend::GitBackend;
-use jj_lib::gitignore::GitIgnoreFile;
-use jj_lib::matchers::EverythingMatcher;
-use jj_lib::matchers::NothingMatcher;
-use jj_lib::merge::Merge;
 use jj_lib::merge::SameChange;
-use jj_lib::merged_tree::MergedTree;
-use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::RefTarget;
-use jj_lib::repo::IndexStoreInitializer;
 use jj_lib::repo::MutableRepo;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo;
-use jj_lib::repo::RepoLoader;
-use jj_lib::repo::StoreFactories;
-use jj_lib::repo_path::RepoPath;
-use jj_lib::repo_path::RepoPathBuf;
-use jj_lib::repo_path::RepoPathComponent;
+use jj_lib::repo::RepoLoaderError;
 use jj_lib::revset::RevsetExpression;
 use jj_lib::rewrite::RebaseOptions;
 use jj_lib::rewrite::RebasedCommit;
-use jj_lib::secret_backend::SecretBackend;
-use jj_lib::settings::UserSettings;
-use jj_lib::signing::Signer;
 use jj_lib::signing_factory::signer_from_settings;
-use jj_lib::simple_backend::SimpleBackend;
-use jj_lib::store::Store;
+use jj_lib::store_factories::IndexStoreInitializer;
+use jj_lib::store_factories::StoreFactories;
+use jj_lib::store_factories::StoreInitializers;
 use jj_lib::transaction::Transaction;
-use jj_lib::tree::Tree;
-use jj_lib::tree_builder::TreeBuilder;
-use jj_lib::working_copy::SnapshotError;
-use jj_lib::working_copy::SnapshotOptions;
-use jj_lib::working_copy::SnapshotStats;
 use jj_lib::workspace::Workspace;
+use jj_lib::workspace::WorkspaceLoadError;
+use jj_simple_stores::simple_backend::SimpleBackend;
+use jj_working_copy::gitignore::GitIgnoreFile;
+use jj_working_copy::working_copy::SnapshotError;
+use jj_working_copy::working_copy::SnapshotOptions;
+use jj_working_copy::working_copy::SnapshotStats;
 use pollster::FutureExt as _;
 use tempfile::TempDir;
 
+use crate::recording_index::FreshChangeIds;
+use crate::recording_index::RecordingIndexStore;
 use crate::test_backend::TestBackendFactory;
 
 pub mod git;
-pub mod proptest;
+pub mod prefetch_recording;
+pub mod recording_index;
 pub mod test_backend;
+pub mod working_copy;
 mod wrapping_index;
 
 /// Convenient return type for test functions.
 pub type TestResult<T = ()> = eyre::Result<T>;
+
+/// Path that `GIT_CONFIG_SYSTEM` and `GIT_CONFIG_GLOBAL` are pointed at so
+/// that neither `git` nor `gix` picks up the user's configuration.
+///
+/// This is `/dev/null` on Unix. On Windows, `/dev/null` is an ordinary path
+/// relative to the current drive, and `gix` would parse whatever happens to
+/// be at `\dev\null`. The `NUL` device isn't an option either, since Git for
+/// Windows 2.52 (ARM64) rejects it with "unable to access 'NUL': Invalid
+/// argument". A file that doesn't exist is skipped by both, so use a path
+/// that can't exist before this process created it.
+pub fn hermetic_git_config_path() -> PathBuf {
+    if cfg!(windows) {
+        let name = format!("jj-test-{}-no-gitconfig", std::process::id());
+        std::env::temp_dir().join(name)
+    } else {
+        PathBuf::from("/dev/null")
+    }
+}
 
 pub const HERMETIC_GIT_CONFIGS: &[(&str, &str)] = &[
     // gitoxide uses "main" as the default branch name, whereas git uses "master". This also
@@ -105,11 +139,13 @@ pub const HERMETIC_GIT_CONFIGS: &[(&str, &str)] = &[
 // somewhat tricky because `gix` looks at system and user configuration, and
 // `GitBackend` also calls into `git(1)` for things like garbage collection.
 pub fn hermetic_git() {
+    let config_path = hermetic_git_config_path();
+    let config_path = config_path.to_str().unwrap();
     let mut envs = [
         // Prevent GitBackend from loading user and system configurations. For
         // gitoxide API use in tests, Config::isolated() is probably better.
-        ("GIT_CONFIG_SYSTEM", "/dev/null"),
-        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CONFIG_SYSTEM", config_path),
+        ("GIT_CONFIG_GLOBAL", config_path),
     ]
     .map(|(key, value)| (key.to_string(), value.to_string()))
     .to_vec();
@@ -235,10 +271,25 @@ impl TestEnvironment {
         factories.add_backend(
             SecretBackend::NAME,
             Box::new(|settings, store_path| {
-                Ok(Box::new(SecretBackend::load(settings, store_path)?))
+                let git_settings = git_backend_settings(settings).map_err(BackendLoadError::new)?;
+                Ok(Box::new(SecretBackend::load(&git_settings, store_path)?))
             }),
         );
         factories
+    }
+
+    pub fn load_workspace(
+        &self,
+        settings: &UserSettings,
+        workspace_root: &Path,
+    ) -> Result<Workspace, WorkspaceLoadError> {
+        let loader = default_workspace_loader_factory().create(workspace_root)?;
+        let workspace = loader.load(
+            settings,
+            &self.default_backend_factories(),
+            &default_working_copy_factories(),
+        )?;
+        Ok(workspace)
     }
 
     pub fn load_repo_at_head(
@@ -246,9 +297,10 @@ impl TestEnvironment {
         settings: &UserSettings,
         repo_path: &Path,
     ) -> Arc<ReadonlyRepo> {
-        RepoLoader::init_from_file_system(settings, repo_path, &self.default_backend_factories())
+        self.default_backend_factories()
+            .load_repo(settings, repo_path)
             .unwrap()
-            .load_at_head()
+            .load_at_head(Some(WorkspaceName::DEFAULT))
             .block_on()
             .unwrap()
     }
@@ -262,7 +314,11 @@ pub struct TestRepo {
 
 #[derive(PartialEq, Eq, Copy, Clone)]
 pub enum TestRepoBackend {
+    /// Git backend using the object format from [`git::object_hash()`].
     Git,
+    /// Git backend that always uses SHA-1, for tests that depend on specific
+    /// commit ids.
+    GitSha1,
     Simple,
     Test,
 }
@@ -275,15 +331,25 @@ impl TestRepoBackend {
         store_path: &Path,
     ) -> Result<Box<dyn Backend>, BackendInitError> {
         match self {
-            Self::Git => Ok(Box::new(GitBackend::init_internal(
-                settings,
-                store_path,
-                gix::hash::Kind::default(),
-            )?)),
+            Self::Git => init_git_backend(settings, store_path, git::object_hash()),
+            Self::GitSha1 => init_git_backend(settings, store_path, gix::hash::Kind::Sha1),
             Self::Simple => Ok(Box::new(SimpleBackend::init(store_path))),
             Self::Test => Ok(Box::new(env.test_backend_factory.init(store_path))),
         }
     }
+}
+
+fn init_git_backend(
+    settings: &UserSettings,
+    store_path: &Path,
+    object_hash: gix::hash::Kind,
+) -> Result<Box<dyn Backend>, BackendInitError> {
+    let git_settings = git_backend_settings(settings).map_err(BackendInitError::new)?;
+    Ok(Box::new(GitBackend::init_internal(
+        &git_settings,
+        store_path,
+        object_hash,
+    )?))
 }
 
 impl TestRepo {
@@ -303,11 +369,7 @@ impl TestRepo {
         backend: TestRepoBackend,
         settings: &UserSettings,
     ) -> Self {
-        Self::init_with_index_store(
-            backend,
-            settings,
-            ReadonlyRepo::default_index_store_initializer(),
-        )
+        Self::init_with_index_store(backend, settings, default_index_store_initializer())
     }
 
     /// Initializes a repository whose index is of a type other than jj's
@@ -326,6 +388,19 @@ impl TestRepo {
         })
     }
 
+    /// Initializes a repository whose index answers from jj's default index
+    /// and records the change ids passed to
+    /// [`Index::note_fresh_change_id()`](jj_core::index::Index::note_fresh_change_id).
+    pub fn init_recording_fresh_change_ids(settings: &UserSettings) -> (Self, FreshChangeIds) {
+        let noted = FreshChangeIds::default();
+        let test_repo =
+            Self::init_with_index_store(TestRepoBackend::Test, settings, &|_, store_path| {
+                let inner = DefaultIndexStore::init(store_path)?;
+                Ok(Box::new(RecordingIndexStore::new(inner, noted.clone())))
+            });
+        (test_repo, noted)
+    }
+
     fn init_with_index_store(
         backend: TestRepoBackend,
         settings: &UserSettings,
@@ -336,19 +411,15 @@ impl TestRepo {
         let repo_dir = env.root().join("repo");
         fs::create_dir(&repo_dir).unwrap();
 
-        let repo = ReadonlyRepo::init(
-            settings,
-            &repo_dir,
-            &|settings, store_path| backend.init_backend(&env, settings, store_path),
-            signer_from_settings(settings).unwrap(),
-            ReadonlyRepo::default_workspace_store_initializer(),
-            ReadonlyRepo::default_op_store_initializer(),
-            ReadonlyRepo::default_op_heads_store_initializer(),
-            index_store_initializer,
-            ReadonlyRepo::default_submodule_store_initializer(),
-        )
-        .block_on()
-        .unwrap();
+        let store_initializers = StoreInitializers {
+            backend: &|settings, store_path| backend.init_backend(&env, settings, store_path),
+            index_store: index_store_initializer,
+            ..default_store_initializers()
+        };
+        let repo = store_initializers
+            .init_repo(settings, &repo_dir, signer_from_settings(settings).unwrap())
+            .block_on()
+            .unwrap();
 
         Self {
             env,
@@ -402,6 +473,7 @@ impl TestWorkspace {
         let (workspace, repo) = Workspace::init_with_backend(
             settings,
             &workspace_root,
+            WorkspaceName::DEFAULT,
             &|settings, store_path| backend.init_backend(&env, settings, store_path),
             signer,
         )
@@ -422,7 +494,8 @@ impl TestWorkspace {
         let (workspace, repo) = Workspace::init_colocated_git(
             &user_settings(),
             &workspace_root,
-            gix::hash::Kind::default(),
+            WorkspaceName::DEFAULT,
+            git::object_hash(),
         )
         .block_on()
         .unwrap();
@@ -439,6 +512,10 @@ impl TestWorkspace {
 
     pub fn repo_path(&self) -> &Path {
         self.workspace.repo_path()
+    }
+
+    pub async fn reload_at_head(&self) -> Result<Arc<ReadonlyRepo>, RepoLoaderError> {
+        self.workspace.load_at_head().await
     }
 
     /// Snapshots the working copy and returns the tree. Updates the working
@@ -478,10 +555,10 @@ impl TestWorkspace {
 /// `repo_path` is the workspace's `.jj/repo` directory.
 pub fn strip_git_heads_from_head_view(repo_path: &Path) {
     let settings = user_settings();
-    let loader =
-        RepoLoader::init_from_file_system(&settings, repo_path, &default_backend_factories())
-            .unwrap();
-    let repo = loader.load_at_head().block_on().unwrap();
+    let loader = default_backend_factories()
+        .load_repo(&settings, repo_path)
+        .unwrap();
+    let repo = loader.load_at_head(None).block_on().unwrap();
     let workspaces = repo.view().wc_commit_ids().keys().cloned().collect_vec();
     let mut tx = repo.start_transaction();
     for name in &workspaces {
@@ -499,7 +576,8 @@ pub fn commit_transactions(txs: Vec<Transaction>) -> Arc<ReadonlyRepo> {
         op_ids.push(tx.commit("test").block_on().unwrap().op_id().clone());
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    let repo = repo_loader.load_at_head().block_on().unwrap();
+    let workspace_name = None;
+    let repo = repo_loader.load_at_head(workspace_name).block_on().unwrap();
     // Test the setup. The assumption here is that the parent order matches the
     // order in which they were merged (which currently matches the transaction
     // commit order), so we want to know make sure they appear in a certain
@@ -537,12 +615,15 @@ pub fn write_file(store: &Store, path: &RepoPath, contents: &str) -> FileId {
 
 pub struct TestTreeBuilder {
     store: Arc<Store>,
-    tree_builder: TreeBuilder,
+    tree_builder: MergedTreeBuilder,
 }
 
 impl TestTreeBuilder {
     pub fn new(store: Arc<Store>) -> Self {
-        let tree_builder = TreeBuilder::new(store.clone(), store.empty_tree_id().clone());
+        let tree_builder = MergedTreeBuilder::new(MergedTree::resolved(
+            store.clone(),
+            store.empty_tree_id().clone(),
+        ));
         Self {
             store,
             tree_builder,
@@ -555,6 +636,7 @@ impl TestTreeBuilder {
         contents: impl AsRef<[u8]>,
     ) -> TestTreeFileEntryBuilder<'_> {
         TestTreeFileEntryBuilder {
+            store: &self.store,
             tree_builder: &mut self.tree_builder,
             path: path.to_owned(),
             contents: contents.as_ref().to_vec(),
@@ -567,30 +649,31 @@ impl TestTreeBuilder {
     pub fn symlink(&mut self, path: &RepoPath, target: &str) {
         let id = self.store.write_symlink(path, target).block_on().unwrap();
         self.tree_builder
-            .set(path.to_owned(), TreeValue::Symlink(id));
+            .set_or_remove(path.to_owned(), Some(TreeValue::Symlink(id)));
     }
 
     pub fn submodule(&mut self, path: &RepoPath, commit: CommitId) {
         self.tree_builder
-            .set(path.to_owned(), TreeValue::GitSubmodule(commit));
+            .set_or_remove(path.to_owned(), Some(TreeValue::GitSubmodule(commit)));
     }
 
     pub fn write_single_tree(self) -> Tree {
-        let id = self.tree_builder.write_tree().block_on().unwrap();
-        self.store
-            .get_tree(RepoPathBuf::root(), &id)
+        let tree = self.write_merged_tree();
+        let id = tree.tree_ids().as_resolved().unwrap();
+        tree.store()
+            .get_tree(RepoPathBuf::root(), id)
             .block_on()
             .unwrap()
     }
 
     pub fn write_merged_tree(self) -> MergedTree {
-        let id = self.tree_builder.write_tree().block_on().unwrap();
-        MergedTree::resolved(self.store, id)
+        self.tree_builder.write_tree().block_on().unwrap()
     }
 }
 
 pub struct TestTreeFileEntryBuilder<'a> {
-    tree_builder: &'a mut TreeBuilder,
+    store: &'a Store,
+    tree_builder: &'a mut MergedTreeBuilder,
     path: RepoPathBuf,
     contents: Vec<u8>,
     executable: bool,
@@ -624,15 +707,13 @@ impl TestTreeFileEntryBuilder<'_> {
 impl Drop for TestTreeFileEntryBuilder<'_> {
     fn drop(&mut self) {
         let id = self
-            .tree_builder
-            .store()
+            .store
             .write_file(&self.path, &mut self.contents.as_slice())
             .block_on()
             .unwrap();
         let path = std::mem::replace(&mut self.path, RepoPathBuf::root());
         let copy_id = if let Some(copy_history) = self.copy_history.as_ref() {
-            self.tree_builder
-                .store()
+            self.store
                 .backend()
                 .write_copy(copy_history)
                 .block_on()
@@ -640,13 +721,13 @@ impl Drop for TestTreeFileEntryBuilder<'_> {
         } else {
             self.copy_id.clone()
         };
-        self.tree_builder.set(
+        self.tree_builder.set_or_remove(
             path,
-            TreeValue::File {
+            Some(TreeValue::File {
                 id,
                 executable: self.executable,
                 copy_id,
-            },
+            }),
         );
     }
 }
@@ -797,11 +878,16 @@ pub fn dump_tree(merged_tree: &MergedTree) -> String {
     use std::fmt::Write as _;
     let store = merged_tree.store();
     let mut buf = String::new();
-    let trees = merged_tree.trees().block_on().unwrap();
-    writeln!(&mut buf, "merged tree (sides: {})", trees.num_sides()).unwrap();
-    for tree in &trees {
-        writeln!(&mut buf, "  tree {}", tree.id()).unwrap();
-        for (path, entry) in tree.entries_matching(&EverythingMatcher) {
+    let tree_ids = merged_tree.tree_ids();
+    writeln!(&mut buf, "merged tree (sides: {})", tree_ids.num_sides()).unwrap();
+    for tree_id in tree_ids {
+        writeln!(&mut buf, "  tree {tree_id}").unwrap();
+        let entries: Vec<_> = MergedTree::resolved(store.clone(), tree_id.clone())
+            .entries()
+            .map(|(path, entry)| (path, entry.unwrap().into_resolved().unwrap().unwrap()))
+            .collect()
+            .block_on();
+        for (path, entry) in entries {
             match entry {
                 TreeValue::File {
                     id,
@@ -852,7 +938,7 @@ pub fn write_random_commit(mut_repo: &mut MutableRepo) -> Commit {
 
 pub fn write_random_commit_with_parents(mut_repo: &mut MutableRepo, parents: &[&Commit]) -> Commit {
     let parents = if parents.is_empty() {
-        &[&mut_repo.store().root_commit()]
+        &[&mut_repo.store().root_commit().block_on()]
     } else {
         parents
     };
@@ -867,7 +953,7 @@ pub fn write_random_commit_with_parents_and_description(
     description: &str,
 ) -> Commit {
     let parents = if parents.is_empty() {
-        &[&mut_repo.store().root_commit()]
+        &[&mut_repo.store().root_commit().block_on()]
     } else {
         parents
     };
@@ -1077,4 +1163,75 @@ pub fn check_strict_utf8_fs(dir: &Path) -> bool {
         .prefix(OsStr::from_bytes(b"strict-utf8-\xe0-"))
         .tempfile_in(dir);
     test_file_invalid.is_err()
+}
+
+/// Writes overrides over a base tree as jj 0.46's `MergedTreeBuilder` did,
+/// which the merge-rule tests were written against. An override with more
+/// sides than the base tree pads the base tree's terms with the empty tree,
+/// and a conflicted override with fewer sides with absent terms, to as many
+/// sides; jj 0.48's builder refuses such an override instead. `write_tree()`
+/// resolves the whole result, where jj 0.48's resolves only the overrides.
+pub struct PaddedTreeBuilder {
+    base_tree: MergedTree,
+    overrides: Vec<(RepoPathBuf, MergedTreeValue)>,
+}
+
+impl PaddedTreeBuilder {
+    /// A builder over `base_tree`.
+    pub fn new(base_tree: MergedTree) -> Self {
+        Self {
+            base_tree,
+            overrides: vec![],
+        }
+    }
+
+    /// Sets `path` to `value`, or removes it where `value` is `None`.
+    pub fn set_or_remove(&mut self, path: RepoPathBuf, value: Option<TreeValue>) {
+        self.overrides.push((path, Merge::resolved(value)));
+    }
+
+    /// Sets `path` to `values`, a conflict of any number of sides.
+    pub fn set_or_remove_merge(&mut self, path: RepoPathBuf, values: MergedTreeValue) {
+        self.overrides.push((path, values));
+    }
+
+    /// Writes the trees, then resolves the result's conflicts.
+    pub async fn write_tree(self) -> BackendResult<MergedTree> {
+        let tree = self.write_tree_no_resolve().await?;
+        if tree.has_conflict() {
+            tree.resolve().await
+        } else {
+            Ok(tree)
+        }
+    }
+
+    /// Writes the trees without resolving any conflict.
+    pub async fn write_tree_no_resolve(self) -> BackendResult<MergedTree> {
+        let store = self.base_tree.store().clone();
+        let base_sides = self.base_tree.tree_ids().num_sides();
+        let num_sides = self
+            .overrides
+            .iter()
+            .map(|(_, values)| values.num_sides())
+            .chain([base_sides])
+            .max()
+            .unwrap();
+        let labels = if num_sides == base_sides {
+            self.base_tree.labels().clone()
+        } else {
+            ConflictLabels::unlabeled()
+        };
+        let mut tree_ids = self.base_tree.tree_ids().clone();
+        tree_ids.pad_to(num_sides, store.empty_tree_id());
+        let mut builder = MergedTreeBuilder::new(MergedTree::new(store, tree_ids, labels));
+        for (path, mut values) in self.overrides {
+            if !values.is_resolved() {
+                values.pad_to(num_sides, &None);
+            }
+            builder
+                .set_or_remove_merge(path, values)
+                .expect("the base and the overrides have the same number of sides");
+        }
+        builder.write_tree_no_resolve().await
+    }
 }

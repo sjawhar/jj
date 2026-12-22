@@ -79,7 +79,8 @@ pub(crate) async fn cmd_abandon(
         } else {
             workspace_command.parse_revset(ui, &RevisionArg::AT)?
         }
-        .resolve()?;
+        .resolve()
+        .await?;
         let visible_expr = target_expr.intersection(&RevsetExpression::visible_heads().ancestors());
         workspace_command
             .check_rewritable_expr(&visible_expr)
@@ -124,7 +125,7 @@ pub(crate) async fn cmd_abandon(
                 if to_abandon.contains(rewriter.old_commit().id()) {
                     rewriter.abandon();
                 } else if args.restore_descendants {
-                    rewriter.reparent().write().await?;
+                    rewriter.reparent().await.write().await?;
                     num_rebased += 1;
                 } else {
                     rewriter.rebase().await?.write().await?;

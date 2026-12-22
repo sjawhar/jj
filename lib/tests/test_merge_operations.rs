@@ -14,9 +14,9 @@
 
 use std::process::Command;
 
-use jj_lib::op_store;
-use jj_lib::operation::Operation;
-use jj_lib::ref_name::WorkspaceName;
+use jj_core::op_store;
+use jj_core::operation::Operation;
+use jj_core::ref_name::WorkspaceName;
 use pollster::FutureExt as _;
 use testutils::CommitBuilderExt as _;
 use testutils::TestRepo;
@@ -75,6 +75,7 @@ fn run_merge_operations_deep_criss_cross(num_levels: usize) -> TestResult {
     let _commit_k2 = tx_b
         .repo_mut()
         .rewrite_commit(&commit_k)
+        .block_on()
         .set_description("K2")
         .write_unwrap();
     tx_b.repo_mut().rebase_descendants().block_on()?;

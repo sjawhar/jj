@@ -82,7 +82,8 @@ pub async fn cmd_sign(
     } else {
         workspace_command.parse_union_revsets(ui, &args.revisions)?
     }
-    .resolve()?;
+    .resolve()
+    .await?;
 
     workspace_command
         .check_rewritable_expr(&revset_expression)
@@ -108,7 +109,7 @@ pub async fn cmd_sign(
                 to_sign.iter().ids().cloned().collect_vec(),
                 async |rewriter| {
                     let old_commit = rewriter.old_commit().clone();
-                    let mut commit_builder = rewriter.reparent();
+                    let mut commit_builder = rewriter.reparent().await;
 
                     if let Some(writer) = &mut progress_writer {
                         writer

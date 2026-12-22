@@ -34,30 +34,30 @@ name = "runner"
 async-trait = { workspace = true }
 blake2 = { workspace = true }
 bstr = { workspace = true }
-chrono = { workspace = true }
 clap = { workspace = true, optional = true }
-clru = { workspace = true }
 digest = { workspace = true }
 dunce = { workspace = true }
 either = { workspace = true }
 futures = { workspace = true }
 gix = { workspace = true, optional = true }
-gix-attributes = { workspace = true }
-gix-ignore = { workspace = true }
 globset = { workspace = true }
 indexmap = { workspace = true }
-indoc = { workspace = true }
-interim = { workspace = true }
 itertools = { workspace = true }
+jiff = { workspace = true }
+jj-config = { workspace = true }
 jj-core = { workspace = true }
+jj-default-index = { workspace = true }
 jj-dsl = { workspace = true }
+jj-git-backend = { workspace = true, optional = true }
+jj-local-util = { workspace = true }
+jj-local-working-copy = { workspace = true }
+jj-simple-stores = { workspace = true }
+jj-working-copy = { workspace = true }
 maplit = { workspace = true }
 memchr = { workspace = true }
 once_cell = { workspace = true }
-pollster = { workspace = true }
 prost = { workspace = true }
 rand = { workspace = true }
-rand_chacha = { workspace = true }
 rayon = { workspace = true }
 ref-cast = { workspace = true }
 regex = { workspace = true }
@@ -66,24 +66,16 @@ shlex = { workspace = true }
 smallvec = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
-thread_local = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
-toml_edit = { workspace = true }
 tracing = { workspace = true }
-watchman_client = { workspace = true, optional = true }
-
-[target.'cfg(unix)'.dependencies]
-rustix = { workspace = true }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true }
 
 [dev-dependencies]
 eyre = { workspace = true }
+hegeltest = { workspace = true }
+indoc = { workspace = true }
 insta = { workspace = true }
 num_cpus = { workspace = true }
+pollster = { workspace = true }
 pretty_assertions = { workspace = true }
-proptest = { workspace = true }
 rustversion = { workspace = true }
 test-case = { workspace = true }
 testutils = { workspace = true }
@@ -101,9 +93,9 @@ nix = { workspace = true, features = [ "inotify" ] }
 
 [features]
 default = ["git"]
-git = ["dep:gix", "dep:thread_local"]
-watchman = ["dep:watchman_client", "dep:tokio"]
-testing = ["git"]
+git = ["dep:gix", "jj-simple-stores/git", "dep:jj-git-backend"]
+watchman = ["jj-local-working-copy/watchman"]
+testing = ["git", "jj-default-index/testing", "jj-git-backend/testing"]
 test-fakes = ["testing", "dep:clap"]
 
 [lints]

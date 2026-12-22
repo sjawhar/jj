@@ -115,9 +115,10 @@ fn test_git_remotes() {
     ------- stderr -------
     Error: Unexpected Git error when managing remotes
     Caused by:
-    1: The fetch url under `remote.foo` was invalid, "input"="foo"
-    2: Could not parse URL, "input"="https://", "key"="remote.<name>.url"
-    3: URL can not be parsed as valid URL, "input"="https://"
+    1: The fetch url under `remote.foo` was invalid, input="foo"
+    2: Could not parse URL, input="https://", key="remote.<name>.url"
+    3: URL can not be parsed as valid URL, input="https://"
+    4: Scheme requires host
     [EOF]
     [exit status: 1]
     "#);
@@ -452,7 +453,7 @@ fn test_git_remote_set_url() {
     ------- stderr -------
     error: the argument '[URL]' cannot be used with '--fetch <FETCH>'
 
-    Usage: jj git remote set-url <REMOTE> <URL>
+    Usage: jj git remote set-url <REMOTE> <URL|--push <PUSH>|--fetch <FETCH>>
 
     For more information, try '--help'.
     [EOF]
@@ -499,6 +500,20 @@ fn test_git_remote_set_url() {
     	pushurl = git@example.com:/repo/bar
     	fetch = +refs/heads/*:refs/remotes/foo/*
     "#);
+
+    // Without URL arguments
+    let output = work_dir.run_jj(["git", "remote", "set-url", "foo"]);
+    insta::assert_snapshot!(output, @"
+    ------- stderr -------
+    error: the following required arguments were not provided:
+      <URL|--push <PUSH>|--fetch <FETCH>>
+
+    Usage: jj git remote set-url <REMOTE> <URL|--push <PUSH>|--fetch <FETCH>>
+
+    For more information, try '--help'.
+    [EOF]
+    [exit status: 2]
+    ");
 }
 
 #[test]
@@ -603,7 +618,7 @@ fn test_git_remote_rename_updates_trunk() {
     let output = local_dir.run_jj(["git", "remote", "rename", "origin", "upstream"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
-    Updating the revset alias `trunk()` to `main@upstream`.
+    Updating the revset alias `trunk()` to `remote_bookmark(main@upstream)`.
     [EOF]
     ");
 
@@ -674,7 +689,7 @@ fn test_git_remote_with_preset_config() {
     [EOF]
     "#);
     insta::assert_snapshot!(list_trunk_config(), @r#"
-    revset-aliases.'trunk()' = "main@origin"
+    revset-aliases.'trunk()' = "remote_bookmark(main@origin)"
     [EOF]
     "#);
 
@@ -682,7 +697,7 @@ fn test_git_remote_with_preset_config() {
     let output = local_dir.run_jj(["git", "remote", "rename", "origin", "foo"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
-    Updating the revset alias `trunk()` to `main@foo`.
+    Updating the revset alias `trunk()` to `remote_bookmark(main@foo)`.
     [EOF]
     ");
     insta::assert_snapshot!(list_remotes_config(), @r#"
@@ -695,7 +710,7 @@ fn test_git_remote_with_preset_config() {
     [EOF]
     "#);
     insta::assert_snapshot!(list_trunk_config(), @r#"
-    revset-aliases.'trunk()' = "main@foo"
+    revset-aliases.'trunk()' = "remote_bookmark(main@foo)"
     [EOF]
     "#);
 
@@ -1085,7 +1100,7 @@ fn test_git_remote_name_validation() {
     ------- stderr -------
     Error: Invalid Git remote name
     Caused by:
-    1: remote names must be valid within refspecs for fetching, "input"="my remote"
+    1: remote names must be valid within refspecs for fetching, input="my remote"
     2: Reference name contains invalid byte: " "
     [EOF]
     [exit status: 1]

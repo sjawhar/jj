@@ -293,15 +293,17 @@ fn test_bookmark_move() {
     let output = work_dir.run_jj(["bookmark", "set", "-r@-", "foo"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
-    Error: Refusing to move bookmark backwards or sideways: foo
-    Hint: Use --allow-backwards to allow it.
+    Warning: Moving bookmarks backwards or sideways: foo
+    Warning: Target revision is empty.
+    Moved 1 bookmarks to qpvuntsm e8849ae1 foo | (empty) (no description set)
     [EOF]
-    [exit status: 1]
     ");
 
+    work_dir.run_jj(["undo"]).success();
     let output = work_dir.run_jj(["bookmark", "set", "-r@-", "--allow-backwards", "foo"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
+    Warning: Moving bookmarks backwards or sideways: foo
     Warning: Target revision is empty.
     Moved 1 bookmarks to qpvuntsm e8849ae1 foo | (empty) (no description set)
     [EOF]
@@ -318,15 +320,7 @@ fn test_bookmark_move() {
     let output = work_dir.run_jj(["bookmark", "move", "--to=@-", "foo"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
-    Error: Refusing to move bookmark backwards or sideways: foo
-    Hint: Use --allow-backwards to allow it.
-    [EOF]
-    [exit status: 1]
-    ");
-
-    let output = work_dir.run_jj(["bookmark", "move", "--to=@-", "--allow-backwards", "foo"]);
-    insta::assert_snapshot!(output, @"
-    ------- stderr -------
+    Warning: Moving bookmarks backwards or sideways: foo
     Warning: Target revision is empty.
     Moved 1 bookmarks to qpvuntsm e8849ae1 foo | (empty) (no description set)
     [EOF]
@@ -487,25 +481,26 @@ fn test_bookmark_move_matching() {
     ");
     work_dir.run_jj(["op", "restore", &setup_opid]).success();
 
-    // Try to move multiple bookmarks, but one of them isn't fast-forward
+    // Move multiple bookmarks, but one of them isn't fast-forward
     let output = work_dir.run_jj(["bookmark", "move", "'?1'"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
-    Error: Refusing to move bookmark backwards or sideways: a1
-    Hint: Use --allow-backwards to allow it.
+    Warning: Moving bookmarks backwards or sideways: a1
+    Moved 3 bookmarks to vruxwmqv 0dd9a4b1 a1 b1 c1 | (empty) head2
     [EOF]
-    [exit status: 1]
     ");
     insta::assert_snapshot!(get_log_output(&work_dir), @"
-    @   0dd9a4b12283
-    ○  c1 2cbf65662e56
-    ○  b1 c2934cfbfb19
+    @  a1 b1 c1 0dd9a4b12283
+    ○   2cbf65662e56
+    ○   c2934cfbfb19
     │ ○   9328ecc52471
-    │ ○  a1 a2 e8849ae12c70
+    │ ○  a2 e8849ae12c70
     ├─╯
     ◆   000000000000
     [EOF]
     ");
+
+    work_dir.run_jj(["op", "restore", &setup_opid]).success();
 
     // Select by revision and name
     let output = work_dir.run_jj(["bookmark", "move", "--from=::a1+", "--to=a1+", "'?1'"]);
@@ -562,15 +557,16 @@ fn test_bookmark_move_conflicting() {
     [EOF]
     ");
 
-    // Can't move the bookmark to C0 since it's sibling.
+    // Moving the bookmark to C0 warns since it's a sibling.
     let output = work_dir.run_jj(["bookmark", "set", "-rsubject(C0)", "foo"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
-    Error: Refusing to move bookmark backwards or sideways: foo
-    Hint: Use --allow-backwards to allow it.
+    Warning: Moving bookmarks backwards or sideways: foo
+    Moved 1 bookmarks to zsuskuln c7420bf7 foo | (empty) C0
     [EOF]
-    [exit status: 1]
     ");
+
+    work_dir.run_jj(["undo"]).success();
 
     // Can move the bookmark to A1 since it's descendant of A0. It's not
     // descendant of B0, though.
@@ -1395,7 +1391,7 @@ fn test_bookmark_forget_fetched_bookmark() {
         &[],
     );
 
-    // Fetch normally
+    // Fetch normally and export the fetched refs
     work_dir
         .run_jj(["git", "fetch", "--remote=origin"])
         .success();
@@ -1404,6 +1400,7 @@ fn test_bookmark_forget_fetched_bookmark() {
       @origin: qomsplrm ebeb70d8 message
     [EOF]
     ");
+    work_dir.run_jj(["git", "export"]).success();
 
     // TEST 1: with export-import
     // Forget the bookmark with --include-remotes
@@ -1434,6 +1431,7 @@ fn test_bookmark_forget_fetched_bookmark() {
     let output = work_dir.run_jj(["git", "fetch", "--remote=origin"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
+    Fetching from Git remotes: origin
     bookmark: feature1@origin [new] tracked
     [EOF]
     ");
@@ -1452,6 +1450,7 @@ fn test_bookmark_forget_fetched_bookmark() {
     let output = work_dir.run_jj(["git", "fetch", "--remote=origin"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
+    Fetching from Git remotes: origin
     bookmark: feature1@origin [new] tracked
     [EOF]
     ");
@@ -1483,6 +1482,7 @@ fn test_bookmark_forget_fetched_bookmark() {
     let output = work_dir.run_jj(["git", "fetch", "--remote=origin"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
+    Fetching from Git remotes: origin
     bookmark: feature1@origin [new] tracked
     [EOF]
     ");
@@ -1504,6 +1504,7 @@ fn test_bookmark_forget_fetched_bookmark() {
     let output = work_dir.run_jj(["git", "fetch", "--remote=origin"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
+    Fetching from Git remotes: origin
     Nothing changed.
     [EOF]
     ");
@@ -1602,6 +1603,7 @@ fn test_bookmark_forget_untracked_remote_only_bookmark() {
     let output = work_dir.run_jj(["git", "fetch", "--remote=origin"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
+    Fetching from Git remotes: origin
     bookmark: feature1@origin [new] untracked
     [EOF]
     ");
@@ -1654,6 +1656,7 @@ fn test_bookmark_track_untrack() -> TestResult {
     let output = work_dir.run_jj(["git", "fetch"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
+    Fetching from Git remotes: origin
     bookmark: feature1@origin [new] untracked
     bookmark: feature2@origin [new] untracked
     bookmark: main@origin     [new] untracked
@@ -1714,6 +1717,7 @@ fn test_bookmark_track_untrack() -> TestResult {
     feature1: qxxqrkql bd843888 commit 1
       @origin: qxxqrkql bd843888 commit 1
     feature2 (conflicted):
+      - (absent)
       + qpvuntsm e8849ae1 (empty) (no description set)
       + qxxqrkql bd843888 commit 1
       @origin (behind by 1 commits): qxxqrkql bd843888 commit 1
@@ -1763,6 +1767,7 @@ fn test_bookmark_track_untrack() -> TestResult {
     let output = work_dir.run_jj(["git", "fetch"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
+    Fetching from Git remotes: origin
     bookmark: feature1@origin [updated] untracked
     bookmark: feature2@origin [updated] untracked
     bookmark: main@origin     [updated] tracked
@@ -1803,6 +1808,7 @@ fn test_bookmark_track_untrack() -> TestResult {
     let output = work_dir.run_jj(["git", "fetch"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
+    Fetching from Git remotes: origin
     bookmark: feature1@origin [updated] untracked
     bookmark: feature2@origin [updated] untracked
     bookmark: feature3@origin [new] tracked
@@ -1886,6 +1892,7 @@ fn test_bookmark_track_conflict() {
     ------- stderr -------
     Started tracking 1 remote bookmarks.
     main (conflicted):
+      - (absent)
       + qpvuntsm/0 cfb13288 (divergent) (empty) c
       + qpvuntsm/2 6b9445d7 (divergent) (empty) a
       @origin (behind by 1 commits): qpvuntsm/2 6b9445d7 (divergent) (empty) a
@@ -1895,6 +1902,7 @@ fn test_bookmark_track_conflict() {
     // origin2 differs but is not in conflict
     insta::assert_snapshot!(get_bookmark_output(&work_dir), @"
     main (conflicted):
+      - (absent)
       + qpvuntsm/0 cfb13288 (divergent) (empty) c
       + qpvuntsm/2 6b9445d7 (divergent) (empty) a
       @origin (behind by 1 commits): qpvuntsm/2 6b9445d7 (divergent) (empty) a
@@ -1912,6 +1920,8 @@ fn test_bookmark_track_conflict() {
     ------- stderr -------
     Started tracking 1 remote bookmarks.
     main (conflicted):
+      - (absent)
+      - (absent)
       + qpvuntsm/0 cfb13288 (divergent) (empty) c
       + qpvuntsm/2 6b9445d7 (divergent) (empty) a
       + qpvuntsm/1 bdc03fa9 (divergent) (empty) b
@@ -1946,6 +1956,7 @@ fn test_bookmark_track_untrack_patterns() -> TestResult {
     let output = work_dir.run_jj(["git", "fetch"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
+    Fetching from Git remotes: origin
     bookmark: feature1@origin [new] untracked
     bookmark: feature2@origin [new] untracked
     [EOF]
@@ -2164,6 +2175,7 @@ fn test_bookmark_track_absent() -> TestResult {
     let output = work_dir.run_jj(["git", "fetch", "--all-remotes"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
+    Fetching from Git remotes: remote1, remote2
     bookmark: feature1@remote1 [new] untracked
     [EOF]
     ");
@@ -2400,7 +2412,7 @@ fn test_bookmark_list() -> TestResult {
     conflict: false
     normal_target: <Error: No value set to Option<Commit>>
     removed_targets:
-    added_targets:
+    added_targets: <Error: No value set to Option<Commit>>
     tracked: true
     tracking_present: true
     tracking_ahead_count: 0
@@ -2420,7 +2432,7 @@ fn test_bookmark_list() -> TestResult {
     conflict: false
     normal_target: <Error: No value set to Option<Commit>>
     removed_targets:
-    added_targets:
+    added_targets: <Error: No value set to Option<Commit>>
     tracked: false
     tracking_present: false
     tracking_ahead_count: <Error: Not a tracked remote ref>
@@ -3066,23 +3078,42 @@ fn test_bookmark_list_conflicted() {
     // Track existing bookmark. Local bookmark should result in conflict.
     work_dir.run_jj(["new", "root()", "-m", "a"]).success();
     work_dir.run_jj(["new", "root()", "-m", "b"]).success();
-    work_dir.run_jj(["bookmark", "create", "bar"]).success();
+    work_dir
+        .run_jj(["bookmark", "create", "bar", "baz"])
+        .success();
+    work_dir.run_jj(["new", "-m", "c"]).success();
     work_dir
         .run_jj(["bookmark", "create", "foo", "-rsubject(a)"])
         .success();
     work_dir
         .run_jj(["bookmark", "create", "foo", "-rsubject(b)", "--at-op=@-"])
         .success();
+    work_dir
+        .run_jj(["bookmark", "move", "baz", "--to=@"])
+        .success();
+    work_dir
+        .run_jj(["bookmark", "delete", "baz", "--at-op=@-"])
+        .success();
     work_dir.run_jj(["status"]).success();
     insta::assert_snapshot!(get_bookmark_output(&work_dir), @"
     bar: kkmpptxz a82129fb (empty) b
+    baz (conflicted):
+      - kkmpptxz a82129fb (empty) b
+      + mzvwutvl 016d6cfc (empty) c
+      + (absent)
     foo (conflicted):
+      - (absent)
       + rlvkpnrz 4e1b2d80 (empty) a
       + kkmpptxz a82129fb (empty) b
     [EOF]
     ");
     insta::assert_snapshot!(work_dir.run_jj(["bookmark", "list", "--conflicted"]), @"
+    baz (conflicted):
+      - kkmpptxz a82129fb (empty) b
+      + mzvwutvl 016d6cfc (empty) c
+      + (absent)
     foo (conflicted):
+      - (absent)
       + rlvkpnrz 4e1b2d80 (empty) a
       + kkmpptxz a82129fb (empty) b
     [EOF]

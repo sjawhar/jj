@@ -12,9 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![expect(missing_docs)]
+//! Revset expressions: parsing, resolution, and evaluation.
 
-use std::any::Any;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::hash_map;
@@ -25,146 +24,161 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
-use futures::Stream;
-use futures::StreamExt as _;
-use futures::future::LocalBoxFuture;
-use futures::stream::LocalBoxStream;
+use async_trait::async_trait;
+use futures::future;
 use itertools::Itertools as _;
+use jiff::ZonedDateTime;
+use jj_core::backend::BackendError;
+use jj_core::backend::CommitId;
+use jj_core::fileset_backend::FilesetExpression;
+use jj_core::index::IndexError;
+use jj_core::index::MutableIndex;
+use jj_core::index::ResolvedChangeTargets;
+use jj_core::object_id::HexPrefix;
+use jj_core::object_id::PrefixResolution;
+use jj_core::op_store::LocalRemoteRefTarget;
+use jj_core::op_store::OperationId;
+use jj_core::op_store::RefTarget;
+use jj_core::op_store::RemoteRefState;
+use jj_core::ref_name::RefName;
+use jj_core::ref_name::RemoteName;
+use jj_core::ref_name::RemoteRefSymbol;
+use jj_core::ref_name::RemoteRefSymbolBuf;
+use jj_core::ref_name::WorkspaceName;
+use jj_core::ref_name::WorkspaceNameBuf;
+pub use jj_core::revset_backend::DiffMatchSide;
+pub use jj_core::revset_backend::GENERATION_RANGE_EMPTY;
+pub use jj_core::revset_backend::GENERATION_RANGE_FULL;
+pub use jj_core::revset_backend::PARENTS_RANGE_FULL;
+pub use jj_core::revset_backend::ResolvedExpression;
+pub use jj_core::revset_backend::ResolvedPredicateExpression;
+pub use jj_core::revset_backend::Revset;
+pub use jj_core::revset_backend::RevsetContainingFn;
+pub use jj_core::revset_backend::RevsetEvaluationError;
+pub use jj_core::revset_backend::RevsetFilterExtension;
+pub use jj_core::revset_backend::RevsetFilterPredicate;
+pub use jj_core::revset_backend::RevsetStreamExt;
+use jj_core::str_util::StringExpression;
+use jj_core::str_util::StringPattern;
+use jj_core::time_util::DatePattern;
+use jj_dsl::dsl_util;
+use jj_dsl::dsl_util::collect_similar;
+use jj_dsl::revset_parser;
+pub use jj_dsl::revset_parser::BinaryOp;
+pub use jj_dsl::revset_parser::ExpressionKind;
+pub use jj_dsl::revset_parser::ExpressionNode;
+pub use jj_dsl::revset_parser::FunctionCallNode;
+pub use jj_dsl::revset_parser::RevsetAliasesMap;
+pub use jj_dsl::revset_parser::RevsetDiagnostics;
+pub use jj_dsl::revset_parser::RevsetParseError;
+pub use jj_dsl::revset_parser::RevsetParseErrorKind;
+pub use jj_dsl::revset_parser::UnaryOp;
+pub use jj_dsl::revset_parser::expect_literal;
+pub use jj_dsl::revset_parser::format_remote_symbol;
+pub use jj_dsl::revset_parser::format_symbol;
+pub use jj_dsl::revset_parser::new_string_node;
+pub use jj_dsl::revset_parser::parse_program;
+pub use jj_dsl::revset_parser::parse_symbol;
 use once_cell::unsync::OnceCell;
-use pollster::FutureExt as _;
 use thiserror::Error;
 
-use crate::backend::BackendError;
-use crate::backend::ChangeId;
-use crate::backend::CommitId;
-use crate::commit::Commit;
-use crate::dsl_util;
-use crate::dsl_util::collect_similar;
 use crate::fileset;
 use crate::fileset::FilesetAliasesMap;
 use crate::fileset::FilesetDiagnostics;
-use crate::fileset::FilesetExpression;
 use crate::fileset::FilesetParseContext;
-use crate::graph::GraphNode;
 use crate::id_prefix::IdPrefixContext;
 use crate::id_prefix::IdPrefixIndex;
-use crate::index::MutableIndex;
-use crate::index::ResolvedChangeTargets;
-use crate::object_id::HexPrefix;
-use crate::object_id::PrefixResolution;
-use crate::op_store::LocalRemoteRefTarget;
-use crate::op_store::OperationId;
-use crate::op_store::RefTarget;
-use crate::op_store::RemoteRefState;
 use crate::op_walk;
-use crate::ref_name::RefName;
-use crate::ref_name::RemoteName;
-use crate::ref_name::RemoteRefSymbol;
-use crate::ref_name::RemoteRefSymbolBuf;
-use crate::ref_name::WorkspaceName;
-use crate::ref_name::WorkspaceNameBuf;
 use crate::repo::ReadonlyRepo;
 use crate::repo::Repo;
 use crate::repo::RepoLoaderError;
-use crate::revset_parser;
-pub use crate::revset_parser::BinaryOp;
-pub use crate::revset_parser::ExpressionKind;
-pub use crate::revset_parser::ExpressionNode;
-pub use crate::revset_parser::FunctionCallNode;
-pub use crate::revset_parser::RevsetAliasesMap;
-pub use crate::revset_parser::RevsetDiagnostics;
-pub use crate::revset_parser::RevsetParseError;
-pub use crate::revset_parser::RevsetParseErrorKind;
-pub use crate::revset_parser::UnaryOp;
-pub use crate::revset_parser::expect_literal;
-pub use crate::revset_parser::format_remote_symbol;
-pub use crate::revset_parser::format_symbol;
-pub use crate::revset_parser::new_string_node;
-pub use crate::revset_parser::parse_program;
-pub use crate::revset_parser::parse_symbol;
-use crate::store::Store;
-use crate::str_util::StringExpression;
-use crate::str_util::StringPattern;
-use crate::time_util::DatePattern;
-use crate::time_util::DatePatternContext;
 use crate::ui_path::RepoPathUiConverter;
 
 /// Error occurred during symbol resolution.
 #[derive(Debug, Error)]
 pub enum RevsetResolutionError {
+    /// The symbol didn't resolve to any revision.
     #[error("Revision `{name}` doesn't exist")]
     NoSuchRevision {
+        /// The unresolved symbol.
         name: String,
+        /// Similar symbols that exist, for suggestions.
         candidates: Vec<String>,
     },
+    /// The workspace has no working-copy commit.
     #[error("Workspace `{}` doesn't have a working-copy commit", name.as_symbol())]
-    WorkspaceMissingWorkingCopy { name: WorkspaceNameBuf },
+    WorkspaceMissingWorkingCopy {
+        /// Name of the workspace.
+        name: WorkspaceNameBuf,
+    },
+    /// An empty string was used as a symbol.
     #[error("An empty string is not a valid revision")]
     EmptyString,
+    /// The commit ID prefix matches multiple commits.
     #[error("Commit ID prefix `{0}` is ambiguous")]
     AmbiguousCommitIdPrefix(String),
+    /// The change ID prefix matches multiple changes.
     #[error("Change ID prefix `{0}` is ambiguous")]
     AmbiguousChangeIdPrefix(String),
+    /// The change ID has multiple visible commits.
     #[error("Change ID `{symbol}` is divergent")]
     DivergentChangeId {
+        /// The change ID symbol.
         symbol: String,
+        /// Visible commits of the change, with their change offsets.
         visible_targets: Vec<(usize, CommitId)>,
     },
+    /// The bookmark or tag name points to multiple commits.
     #[error("Name `{symbol}` is conflicted")]
     ConflictedRef {
+        /// Kind of the ref (e.g. "bookmark" or "tag").
         kind: &'static str,
+        /// The ref symbol.
         symbol: String,
+        /// Commits the conflicted ref points to.
         targets: Vec<CommitId>,
     },
+    /// Error from the commit backend.
     #[error("Unexpected error from commit backend")]
     Backend(#[source] BackendError),
+    /// Other error, e.g. from a symbol resolver extension.
     #[error(transparent)]
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
 }
 
-/// Error occurred during revset evaluation.
-#[derive(Debug, Error)]
-pub enum RevsetEvaluationError {
-    #[error("Unexpected error from commit backend")]
-    Backend(#[from] BackendError),
-    #[error(transparent)]
-    Other(Box<dyn std::error::Error + Send + Sync>),
-}
-
-impl RevsetEvaluationError {
-    // TODO: Create a higher-level error instead of putting non-BackendErrors in a
-    // BackendError
-    pub fn into_backend_error(self) -> BackendError {
-        match self {
-            Self::Backend(err) => err,
-            Self::Other(err) => BackendError::Other(err),
-        }
-    }
-}
-
-// assumes index has less than u64::MAX entries.
-pub const GENERATION_RANGE_FULL: Range<u64> = 0..u64::MAX;
-pub const GENERATION_RANGE_EMPTY: Range<u64> = 0..0;
-
-pub const PARENTS_RANGE_FULL: Range<u32> = 0..u32::MAX;
-
 /// Symbol or function to be resolved to `CommitId`s.
 #[derive(Clone, Debug)]
 pub enum RevsetCommitRef {
+    /// Working-copy commit of the named workspace.
     WorkingCopy(WorkspaceNameBuf),
+    /// Working-copy commits of all workspaces.
     WorkingCopies,
+    /// Symbol such as a bookmark, tag, or commit/change ID prefix.
     Symbol(String),
+    /// Remote bookmark or tag symbol (`name@remote`).
     RemoteSymbol(RemoteRefSymbolBuf),
+    /// Remote bookmark symbol, as in `remote_bookmark(name@remote)`.
+    RemoteBookmark(RemoteRefSymbolBuf),
+    /// Change ID prefix, as in `change_id(prefix)`.
     ChangeId(HexPrefix),
+    /// Commit ID prefix, as in `commit_id(prefix)`.
     CommitId(HexPrefix),
+    /// Local bookmarks matching the expression.
     Bookmarks(StringExpression),
+    /// Remote bookmarks matching the expression.
     RemoteBookmarks {
+        /// Bookmark and remote names to match.
         symbol: RemoteRefSymbolExpression,
+        /// If set, only matches remote bookmarks in this state.
         remote_ref_state: Option<RemoteRefState>,
     },
+    /// Local tags matching the expression.
     Tags(StringExpression),
+    /// Remote tags matching the expression.
     RemoteTags {
+        /// Tag and remote names to match.
         symbol: RemoteRefSymbolExpression,
+        /// If set, only matches remote tags in this state.
         remote_ref_state: Option<RemoteRefState>,
     },
 }
@@ -176,62 +190,6 @@ pub struct RemoteRefSymbolExpression {
     pub name: StringExpression,
     /// Matches remote name.
     pub remote: StringExpression,
-}
-
-/// A custom revset filter expression, defined by an extension.
-pub trait RevsetFilterExtension: std::fmt::Debug + Any + Send + Sync {
-    /// Returns true iff this filter matches the specified commit.
-    fn matches_commit(&self, commit: &Commit) -> bool;
-}
-
-impl dyn RevsetFilterExtension {
-    /// Returns reference of the implementation type.
-    pub fn downcast_ref<T: RevsetFilterExtension>(&self) -> Option<&T> {
-        (self as &dyn Any).downcast_ref()
-    }
-}
-
-#[derive(Eq, Copy, Clone, Debug, PartialEq)]
-pub enum DiffMatchSide {
-    Either,
-    Left,
-    Right,
-}
-
-#[derive(Clone, Debug)]
-pub enum RevsetFilterPredicate {
-    /// Commits with number of parents in the range.
-    ParentCount(Range<u32>),
-    /// Commits with description matching the pattern.
-    Description(StringExpression),
-    /// Commits with first line of the description matching the pattern.
-    Subject(StringExpression),
-    /// Commits with author name matching the pattern.
-    AuthorName(StringExpression),
-    /// Commits with author email matching the pattern.
-    AuthorEmail(StringExpression),
-    /// Commits with author dates matching the given date pattern.
-    AuthorDate(DatePattern),
-    /// Commits with committer name matching the pattern.
-    CommitterName(StringExpression),
-    /// Commits with committer email matching the pattern.
-    CommitterEmail(StringExpression),
-    /// Commits with committer dates matching the given date pattern.
-    CommitterDate(DatePattern),
-    /// Commits modifying the paths specified by the fileset.
-    File(FilesetExpression),
-    /// Commits containing diffs matching the `text` pattern within the `files`.
-    DiffLines {
-        text: StringExpression,
-        files: FilesetExpression,
-        side: DiffMatchSide,
-    },
-    /// Commits with conflicts
-    HasConflict,
-    /// Commits that are cryptographically signed.
-    Signed,
-    /// Custom predicates provided by extensions
-    Extension(Arc<dyn RevsetFilterExtension>),
 }
 
 mod private {
@@ -274,77 +232,123 @@ pub type ResolvedRevsetExpression = RevsetExpression<ResolvedExpressionState>;
 /// expression of that state.
 #[derive(Clone, Debug)]
 pub enum RevsetExpression<St: ExpressionState> {
+    /// The empty set.
     None,
+    /// Ancestors of visible heads and all referenced commits within the
+    /// current expression scope.
     All,
+    /// Visible heads.
     VisibleHeads,
     /// Visible heads and all referenced commits within the current expression
     /// scope. Used as the default of `Range`/`DagRange` heads.
     VisibleHeadsOrReferenced,
+    /// The root commit.
     Root,
+    /// The given commits.
     Commits(Vec<CommitId>),
+    /// Symbol or function to be resolved to commits.
     CommitRef(St::CommitRef),
+    /// Ancestors of `heads` within the `generation` range.
     Ancestors {
+        /// Commits to start traversal from.
         heads: Arc<Self>,
+        /// Range of generations to include, relative to `heads`.
         generation: Range<u64>,
+        /// Range of parent indices to traverse (e.g. `0..1` for first
+        /// parents only).
         parents_range: Range<u32>,
     },
+    /// Descendants of `roots` within the `generation` range.
     Descendants {
+        /// Commits to start traversal from.
         roots: Arc<Self>,
+        /// Range of generations to include, relative to `roots`.
         generation: Range<u64>,
     },
-    // Commits that are ancestors of "heads" but not ancestors of "roots"
+    /// Commits that are ancestors of `heads` but not ancestors of `roots`.
     Range {
+        /// Commits whose ancestors are excluded.
         roots: Arc<Self>,
+        /// Commits whose ancestors are included.
         heads: Arc<Self>,
+        /// Range of generations to include, relative to `heads`.
         generation: Range<u64>,
-        // Parents range is only used for traversing heads, not roots
+        /// Range of parent indices to traverse. Only used for traversing
+        /// from heads, not from roots.
         parents_range: Range<u32>,
     },
-    // Commits that are descendants of "roots" and ancestors of "heads"
+    /// Commits that are descendants of `roots` and ancestors of `heads`.
     DagRange {
+        /// Commits whose descendants are included.
         roots: Arc<Self>,
+        /// Commits whose ancestors are included.
         heads: Arc<Self>,
         // TODO: maybe add generation_from_roots/heads?
     },
-    // Commits reachable from "sources" within "domain"
+    /// Commits reachable from `sources` within `domain`.
     Reachable {
+        /// Commits to start traversal from.
         sources: Arc<Self>,
+        /// Commits that may be traversed.
         domain: Arc<Self>,
     },
+    /// Commits in the set that don't have descendants in the set.
     Heads(Arc<Self>),
     /// Heads of the set of commits which are ancestors of `heads` but are not
     /// ancestors of `roots`, and which also are contained in `filter`.
     HeadsRange {
+        /// Commits whose ancestors are excluded.
         roots: Arc<Self>,
+        /// Commits whose ancestors are included.
         heads: Arc<Self>,
+        /// Range of parent indices to traverse from `heads`.
         parents_range: Range<u32>,
+        /// Commits that the heads must be contained in.
         filter: Arc<Self>,
     },
+    /// Commits in the set that don't have ancestors in the set.
     Roots(Arc<Self>),
+    /// Commits that have more than one child.
     Forks,
+    /// Fork point (closest common ancestors) of the set.
     ForkPoint(Arc<Self>),
+    /// Merge point (closest common descendants) of the set.
     MergePoint(Arc<Self>),
+    /// Commits with ~half of the descendants in the set.
     Bisect(Arc<Self>),
+    /// The `candidates` set, or an error if it doesn't have exactly `count`
+    /// commits.
     HasSize {
+        /// Commits to count.
         candidates: Arc<Self>,
+        /// Expected number of commits.
         count: usize,
     },
+    /// The `count` commits in `candidates` with the latest committer
+    /// timestamps.
     Latest {
+        /// Commits to select from.
         candidates: Arc<Self>,
+        /// Maximum number of commits to select.
         count: usize,
     },
+    /// Commits matching the filter predicate.
     Filter(RevsetFilterPredicate),
     /// Marker for subtree that should be intersected as filter.
     AsFilter(Arc<Self>),
+    /// Commits whose change ID has multiple visible commits.
     Divergent,
     /// Resolves symbols and visibility at the specified operation.
     AtOperation {
+        /// The operation to evaluate `candidates` at.
         operation: St::Operation,
+        /// Expression to evaluate at the operation.
         candidates: Arc<Self>,
     },
     /// Makes `All` include the commits and their ancestors in addition to the
     /// visible heads.
     WithinReference {
+        /// Expression to evaluate within the scope.
         candidates: Arc<Self>,
         /// Commits explicitly referenced within the scope.
         commits: Vec<CommitId>,
@@ -353,21 +357,29 @@ pub enum RevsetExpression<St: ExpressionState> {
     ///
     /// Commits referenced by the `candidates` expression are also scoped.
     WithinVisibility {
+        /// Expression to evaluate within the repo state.
         candidates: Arc<Self>,
         /// Copy of `repo.view().heads()` at the operation.
         visible_heads: Vec<CommitId>,
     },
+    /// The first set if it's non-empty, otherwise the second set.
     Coalesce(Arc<Self>, Arc<Self>),
+    /// The set, or the empty set if any symbol in it fails to resolve.
     Present(Arc<Self>),
+    /// Commits not in the set.
     NotIn(Arc<Self>),
+    /// Commits in either set.
     Union(Arc<Self>, Arc<Self>),
+    /// Commits in both sets.
     Intersection(Arc<Self>, Arc<Self>),
+    /// Commits in the first set but not in the second.
     Difference(Arc<Self>, Arc<Self>),
 }
 
-// Leaf expression that never contains unresolved commit refs, which can be
-// either user or resolved expression
+/// Leaf expression that never contains unresolved commit refs, which can be
+/// either user or resolved expression
 impl<St: ExpressionState> RevsetExpression<St> {
+    /// The empty set.
     pub fn none() -> Arc<Self> {
         Arc::new(Self::None)
     }
@@ -378,6 +390,7 @@ impl<St: ExpressionState> RevsetExpression<St> {
         Arc::new(Self::All)
     }
 
+    /// Visible heads.
     pub fn visible_heads() -> Arc<Self> {
         Arc::new(Self::VisibleHeads)
     }
@@ -386,26 +399,32 @@ impl<St: ExpressionState> RevsetExpression<St> {
         Arc::new(Self::VisibleHeadsOrReferenced)
     }
 
+    /// The root commit.
     pub fn root() -> Arc<Self> {
         Arc::new(Self::Root)
     }
 
+    /// Commits that have more than one child.
     pub fn forks() -> Arc<Self> {
         Arc::new(Self::Forks)
     }
 
+    /// The given commit.
     pub fn commit(commit_id: CommitId) -> Arc<Self> {
         Self::commits(vec![commit_id])
     }
 
+    /// The given commits.
     pub fn commits(commit_ids: Vec<CommitId>) -> Arc<Self> {
         Arc::new(Self::Commits(commit_ids))
     }
 
+    /// Commits matching the `predicate`.
     pub fn filter(predicate: RevsetFilterPredicate) -> Arc<Self> {
         Arc::new(Self::Filter(predicate))
     }
 
+    /// Commits whose change ID has multiple visible commits.
     pub fn divergent() -> Arc<Self> {
         Arc::new(Self::AsFilter(Arc::new(Self::Divergent)))
     }
@@ -418,37 +437,46 @@ impl<St: ExpressionState> RevsetExpression<St> {
 
 // Leaf expression that represents unresolved commit refs
 impl<St: ExpressionState<CommitRef = RevsetCommitRef>> RevsetExpression<St> {
+    /// Working-copy commit of the named workspace.
     pub fn working_copy(name: WorkspaceNameBuf) -> Arc<Self> {
         Arc::new(Self::CommitRef(RevsetCommitRef::WorkingCopy(name)))
     }
 
+    /// Working-copy commits of all workspaces.
     pub fn working_copies() -> Arc<Self> {
         Arc::new(Self::CommitRef(RevsetCommitRef::WorkingCopies))
     }
 
+    /// Commits referred to by the unresolved symbol.
     pub fn symbol(value: String) -> Arc<Self> {
         Arc::new(Self::CommitRef(RevsetCommitRef::Symbol(value)))
     }
 
+    /// Commit referred to by the `name@remote` symbol.
     pub fn remote_symbol(value: RemoteRefSymbolBuf) -> Arc<Self> {
         let commit_ref = RevsetCommitRef::RemoteSymbol(value);
         Arc::new(Self::CommitRef(commit_ref))
     }
 
+    /// Commits whose change ID matches the `prefix`.
     pub fn change_id_prefix(prefix: HexPrefix) -> Arc<Self> {
         let commit_ref = RevsetCommitRef::ChangeId(prefix);
         Arc::new(Self::CommitRef(commit_ref))
     }
 
+    /// Commit whose ID matches the `prefix`.
     pub fn commit_id_prefix(prefix: HexPrefix) -> Arc<Self> {
         let commit_ref = RevsetCommitRef::CommitId(prefix);
         Arc::new(Self::CommitRef(commit_ref))
     }
 
+    /// Targets of local bookmarks matching the `expression`.
     pub fn bookmarks(expression: StringExpression) -> Arc<Self> {
         Arc::new(Self::CommitRef(RevsetCommitRef::Bookmarks(expression)))
     }
 
+    /// Targets of remote bookmarks matching the `symbol`, optionally only those
+    /// in the given `remote_ref_state`.
     pub fn remote_bookmarks(
         symbol: RemoteRefSymbolExpression,
         remote_ref_state: Option<RemoteRefState>,
@@ -459,10 +487,13 @@ impl<St: ExpressionState<CommitRef = RevsetCommitRef>> RevsetExpression<St> {
         }))
     }
 
+    /// Targets of local tags matching the `expression`.
     pub fn tags(expression: StringExpression) -> Arc<Self> {
         Arc::new(Self::CommitRef(RevsetCommitRef::Tags(expression)))
     }
 
+    /// Targets of remote tags matching the `symbol`, optionally only those in
+    /// the given `remote_ref_state`.
     pub fn remote_tags(
         symbol: RemoteRefSymbolExpression,
         remote_ref_state: Option<RemoteRefState>,
@@ -476,6 +507,7 @@ impl<St: ExpressionState<CommitRef = RevsetCommitRef>> RevsetExpression<St> {
 
 // Compound expression
 impl<St: ExpressionState> RevsetExpression<St> {
+    /// The `count` commits in `self` with the latest committer timestamps.
     pub fn latest(self: &Arc<Self>, count: usize) -> Arc<Self> {
         Arc::new(Self::Latest {
             candidates: self.clone(),
@@ -690,12 +722,15 @@ impl<St: ExpressionState<CommitRef = RevsetCommitRef>> RevsetExpression<St> {
 impl UserRevsetExpression {
     /// Resolve a user-provided expression. Symbols will be resolved using the
     /// provided [`SymbolResolver`].
-    pub fn resolve_user_expression<'a>(
-        &self,
+    pub async fn resolve_user_expression<'a>(
+        self: &Arc<Self>,
         repo: &'a dyn Repo,
-        symbol_resolver: &SymbolResolver,
+        symbol_resolver: &SymbolResolver<'_>,
     ) -> Result<ResolvedRevset<'a>, RevsetResolutionError> {
-        let mut resolver = ExpressionSymbolResolver::new(repo, symbol_resolver);
+        let symbols = ReferencedSymbols::collect(self)
+            .resolve(repo, symbol_resolver)
+            .await?;
+        let mut resolver = ExpressionSymbolResolver::new(repo, symbols);
         let expression = resolver.fold_expression(self)?;
         Ok(ResolvedRevset {
             repo,
@@ -791,6 +826,31 @@ impl ResolvedRevsetExpression {
         repo.index().evaluate_revset(&expr, repo.store())
     }
 
+    /// Tests whether the set contains `commit` or one of its descendants.
+    ///
+    /// The candidate range includes hidden commits, so restricting the
+    /// expensive predicates to this range does not change the answer.
+    pub async fn contains_descendant_of(
+        self: &Arc<Self>,
+        repo: &dyn Repo,
+        commit: &CommitId,
+    ) -> Result<bool, RevsetEvaluationError> {
+        let candidate = Self::commit(commit.clone());
+        // Search candidates are not references from the heads expression.
+        // Keep them from making hidden commits visible inside its filters.
+        let scoped = self.within_visibility(repo);
+        let expression = match repo.index().all_heads_for_gc() {
+            Ok(heads) => candidate
+                .dag_range_to(&Self::commits(heads.collect()))
+                .intersection(&Arc::new(Self::AsFilter(scoped))),
+            Err(IndexError::AllHeadsForGcUnsupported) => {
+                scoped.ancestors().intersection(&candidate)
+            }
+            Err(err) => return Err(RevsetEvaluationError::Other(Box::new(err))),
+        };
+        Ok(!expression.evaluate(repo)?.is_empty().await?)
+    }
+
     /// Evaluates this expression without optimizing it.
     ///
     /// Use this function if `self` is already optimized, or to debug
@@ -817,94 +877,7 @@ impl ResolvedRevsetExpression {
     }
 }
 
-#[derive(Clone, Debug)]
-pub enum ResolvedPredicateExpression {
-    /// Pure filter predicate.
-    Filter(RevsetFilterPredicate),
-    Divergent {
-        visible_heads: Vec<CommitId>,
-    },
-    /// Set expression to be evaluated as filter. This is typically a subtree
-    /// node of `Union` with a pure filter predicate.
-    Set(Box<ResolvedExpression>),
-    NotIn(Box<Self>),
-    Union(Box<Self>, Box<Self>),
-    Intersection(Box<Self>, Box<Self>),
-}
-
-/// Describes evaluation plan of revset expression.
-///
-/// Unlike `RevsetExpression`, this doesn't contain unresolved symbols or `View`
-/// properties.
-///
-/// Use `RevsetExpression` API to build a query programmatically.
-// TODO: rename to BackendExpression?
-#[derive(Clone, Debug)]
-pub enum ResolvedExpression {
-    Commits(Vec<CommitId>),
-    Ancestors {
-        heads: Box<Self>,
-        generation: Range<u64>,
-        parents_range: Range<u32>,
-    },
-    /// Commits that are ancestors of `heads` but not ancestors of `roots`.
-    Range {
-        roots: Box<Self>,
-        heads: Box<Self>,
-        generation: Range<u64>,
-        // Parents range is only used for traversing heads, not roots
-        parents_range: Range<u32>,
-    },
-    /// Commits that are descendants of `roots` and ancestors of `heads`.
-    DagRange {
-        roots: Box<Self>,
-        heads: Box<Self>,
-        generation_from_roots: Range<u64>,
-    },
-    /// Commits reachable from `sources` within `domain`.
-    Reachable {
-        sources: Box<Self>,
-        domain: Box<Self>,
-    },
-    Heads(Box<Self>),
-    /// Heads of the set of commits which are ancestors of `heads` but are not
-    /// ancestors of `roots`, and which also are contained in `filter`.
-    HeadsRange {
-        roots: Box<Self>,
-        heads: Box<Self>,
-        parents_range: Range<u32>,
-        filter: Option<ResolvedPredicateExpression>,
-    },
-    Roots(Box<Self>),
-    Forks {
-        heads: Box<Self>,
-    },
-    ForkPoint(Box<Self>),
-    MergePoint {
-        roots: Box<Self>,
-        visible_heads: Box<Self>,
-    },
-    Bisect(Box<Self>),
-    HasSize {
-        candidates: Box<Self>,
-        count: usize,
-    },
-    Latest {
-        candidates: Box<Self>,
-        count: usize,
-    },
-    Coalesce(Box<Self>, Box<Self>),
-    Union(Box<Self>, Box<Self>),
-    /// Intersects `candidates` with `predicate` by filtering.
-    FilterWithin {
-        candidates: Box<Self>,
-        predicate: ResolvedPredicateExpression,
-    },
-    /// Intersects expressions by merging.
-    Intersection(Box<Self>, Box<Self>),
-    Difference(Box<Self>, Box<Self>),
-}
-
+/// Function that lowers a revset function call to an expression.
 pub type RevsetFunction = fn(
     &mut RevsetDiagnostics,
     &FunctionCallNode,
@@ -1166,7 +1139,7 @@ static BUILTIN_FUNCTION_MAP: LazyLock<HashMap<&str, RevsetFunction>> = LazyLock:
     });
     map.insert("author_date", |diagnostics, function, context| {
         let [arg] = function.expect_exact_arguments()?;
-        let pattern = expect_date_pattern(diagnostics, arg, context.date_pattern_context())?;
+        let pattern = expect_date_pattern(diagnostics, arg, context.current_time())?;
         Ok(RevsetExpression::filter(RevsetFilterPredicate::AuthorDate(
             pattern,
         )))
@@ -1207,7 +1180,7 @@ static BUILTIN_FUNCTION_MAP: LazyLock<HashMap<&str, RevsetFunction>> = LazyLock:
     });
     map.insert("committer_date", |diagnostics, function, context| {
         let [arg] = function.expect_exact_arguments()?;
-        let pattern = expect_date_pattern(diagnostics, arg, context.date_pattern_context())?;
+        let pattern = expect_date_pattern(diagnostics, arg, context.current_time())?;
         Ok(RevsetExpression::filter(
             RevsetFilterPredicate::CommitterDate(pattern),
         ))
@@ -1370,6 +1343,7 @@ pub fn expect_string_expression(
                 Ok(StringExpression::pattern(pattern))
             }
             ExpressionKind::RemoteSymbol(_)
+            | ExpressionKind::RemoteBookmark(_)
             | ExpressionKind::AtWorkspace(_)
             | ExpressionKind::AtCurrentWorkspace
             | ExpressionKind::DagRangeAll
@@ -1408,17 +1382,19 @@ pub fn expect_string_expression(
     })
 }
 
+/// Parses the `node` as a date pattern such as `after:"2024-01-01"`, relative
+/// to `current_time`.
 pub fn expect_date_pattern(
     diagnostics: &mut RevsetDiagnostics,
     node: &ExpressionNode,
-    context: &DatePatternContext,
+    current_time: &ZonedDateTime,
 ) -> Result<DatePattern, RevsetParseError> {
     revset_parser::catch_aliases(diagnostics, node, |_diagnostics, node| {
         let (value, kind) = revset_parser::expect_string_pattern("date pattern", node)?;
         let kind = kind.ok_or_else(|| {
             RevsetParseError::expression("Date pattern must specify 'after' or 'before'", node.span)
         })?;
-        context.parse_relative(value, kind).map_err(|err| {
+        DatePattern::from_str_kind(value, kind, current_time.clone()).map_err(|err| {
             RevsetParseError::expression("Invalid date pattern", node.span).with_source(err)
         })
     })
@@ -1484,6 +1460,9 @@ pub fn lower_expression(
             node.span,
         )),
         ExpressionKind::RemoteSymbol(symbol) => Ok(RevsetExpression::remote_symbol(symbol.clone())),
+        ExpressionKind::RemoteBookmark(symbol) => Ok(Arc::new(RevsetExpression::CommitRef(
+            RevsetCommitRef::RemoteBookmark(symbol.clone()),
+        ))),
         ExpressionKind::AtWorkspace(name) => Ok(RevsetExpression::working_copy(name.into())),
         ExpressionKind::AtCurrentWorkspace => {
             let ctx = context.workspace.as_ref().ok_or_else(|| {
@@ -1534,6 +1513,8 @@ pub fn lower_expression(
     })
 }
 
+/// Parses and lowers the revset string into an unresolved expression, expanding
+/// aliases defined in the `context`.
 pub fn parse(
     diagnostics: &mut RevsetDiagnostics,
     revset_str: &str,
@@ -2699,6 +2680,8 @@ pub fn optimize<St: ExpressionState>(
     fold_not_in_ancestors(&expression).unwrap_or(expression)
 }
 
+/// Evaluates the commits that are ancestors of `wanted` but not ancestors of
+/// `unwanted`.
 // TODO: find better place to host this function (or add compile-time revset
 // parsing and resolution like
 // `revset!("{unwanted}..{wanted}").evaluate(repo)`?)
@@ -2712,17 +2695,17 @@ pub fn walk_revs(
         .evaluate(repo)
 }
 
-fn reload_repo_at_operation(
+async fn reload_repo_at_operation(
     repo: &dyn Repo,
     op_str: &str,
 ) -> Result<Arc<ReadonlyRepo>, RevsetResolutionError> {
     let base_repo = repo.base_repo();
     let operation = op_walk::resolve_op_with_repo(base_repo, op_str)
-        .block_on()
+        .await
         .map_err(|err| RevsetResolutionError::Other(err.into()))?;
     base_repo
         .reload_at(&operation)
-        .block_on()
+        .await
         .map_err(|err| match err {
             RepoLoaderError::Backend(err) => RevsetResolutionError::Backend(err),
             RepoLoaderError::Index(_)
@@ -2741,11 +2724,16 @@ fn resolve_remote_symbol(
     if let Some(id) = to_resolved_ref("remote_tag", symbol, &remote_ref.target)? {
         return Ok(id);
     }
+    try_resolve_remote_bookmark(repo, symbol)?
+        .ok_or_else(|| make_no_such_symbol_error(repo, symbol.to_string()))
+}
+
+fn try_resolve_remote_bookmark(
+    repo: &dyn Repo,
+    symbol: RemoteRefSymbol<'_>,
+) -> Result<Option<CommitId>, RevsetResolutionError> {
     let remote_ref = repo.view().get_remote_bookmark(symbol);
-    if let Some(id) = to_resolved_ref("remote_bookmark", symbol, &remote_ref.target)? {
-        return Ok(id);
-    }
-    Err(make_no_such_symbol_error(repo, symbol.to_string()))
+    to_resolved_ref("remote_bookmark", symbol, &remote_ref.target)
 }
 
 fn to_resolved_ref(
@@ -2798,8 +2786,11 @@ fn make_no_such_symbol_error(repo: &dyn Repo, name: String) -> RevsetResolutionE
 /// A symbol resolver for a specific namespace of labels.
 ///
 /// Returns None if it cannot handle the symbol.
+#[async_trait(?Send)]
 pub trait PartialSymbolResolver {
-    fn resolve_symbol(
+    /// Resolves the `symbol` to a commit, or returns `None` if this resolver
+    /// doesn't handle it.
+    async fn resolve_symbol(
         &self,
         repo: &dyn Repo,
         symbol: &str,
@@ -2808,8 +2799,9 @@ pub trait PartialSymbolResolver {
 
 struct TagResolver;
 
+#[async_trait(?Send)]
 impl PartialSymbolResolver for TagResolver {
-    fn resolve_symbol(
+    async fn resolve_symbol(
         &self,
         repo: &dyn Repo,
         symbol: &str,
@@ -2821,8 +2813,9 @@ impl PartialSymbolResolver for TagResolver {
 
 struct BookmarkResolver;
 
+#[async_trait(?Send)]
 impl PartialSymbolResolver for BookmarkResolver {
-    fn resolve_symbol(
+    async fn resolve_symbol(
         &self,
         repo: &dyn Repo,
         symbol: &str,
@@ -2840,19 +2833,21 @@ struct CommitPrefixResolver<'a> {
 }
 
 impl CommitPrefixResolver<'_> {
-    fn try_resolve(
+    async fn try_resolve(
         &self,
         repo: &dyn Repo,
         prefix: &HexPrefix,
     ) -> Result<Option<CommitId>, RevsetResolutionError> {
-        let index = self
-            .context
-            .map(|ctx| ctx.populate(self.context_repo))
-            .transpose()
-            .map_err(|err| RevsetResolutionError::Other(err.into()))?
-            .unwrap_or(IdPrefixIndex::empty());
+        let index = match self.context {
+            Some(ctx) => ctx
+                .populate(self.context_repo)
+                .await
+                .map_err(|err| RevsetResolutionError::Other(err.into()))?,
+            None => IdPrefixIndex::empty(),
+        };
         match index
             .resolve_commit_prefix(repo, prefix)
+            .await
             .map_err(|err| RevsetResolutionError::Other(err.into()))?
         {
             PrefixResolution::AmbiguousMatch => {
@@ -2864,14 +2859,15 @@ impl CommitPrefixResolver<'_> {
     }
 }
 
+#[async_trait(?Send)]
 impl PartialSymbolResolver for CommitPrefixResolver<'_> {
-    fn resolve_symbol(
+    async fn resolve_symbol(
         &self,
         repo: &dyn Repo,
         symbol: &str,
     ) -> Result<Option<CommitId>, RevsetResolutionError> {
         if let Some(prefix) = HexPrefix::try_from_hex(symbol) {
-            self.try_resolve(repo, &prefix)
+            self.try_resolve(repo, &prefix).await
         } else {
             Ok(None)
         }
@@ -2884,20 +2880,21 @@ struct ChangePrefixResolver<'a> {
 }
 
 impl ChangePrefixResolver<'_> {
-    fn try_resolve(
+    async fn try_resolve(
         &self,
         repo: &dyn Repo,
         prefix: &HexPrefix,
     ) -> Result<Option<ResolvedChangeTargets>, RevsetResolutionError> {
-        let index = self
-            .context
-            .map(|ctx| ctx.populate(self.context_repo))
-            .transpose()
-            .map_err(|err| RevsetResolutionError::Other(err.into()))?
-            .unwrap_or(IdPrefixIndex::empty());
+        let index = match self.context {
+            Some(ctx) => ctx
+                .populate(self.context_repo)
+                .await
+                .map_err(|err| RevsetResolutionError::Other(err.into()))?,
+            None => IdPrefixIndex::empty(),
+        };
         match index
             .resolve_change_prefix(repo, prefix)
-            .block_on()
+            .await
             .map_err(|err| RevsetResolutionError::Other(err.into()))?
         {
             PrefixResolution::AmbiguousMatch => Err(
@@ -2909,27 +2906,17 @@ impl ChangePrefixResolver<'_> {
     }
 }
 
+#[async_trait(?Send)]
 impl PartialSymbolResolver for ChangePrefixResolver<'_> {
-    fn resolve_symbol(
+    async fn resolve_symbol(
         &self,
         repo: &dyn Repo,
         symbol: &str,
     ) -> Result<Option<CommitId>, RevsetResolutionError> {
-        let (change_id, offset) = if let Some((prefix, suffix)) = symbol.split_once('/') {
-            if prefix.is_empty() || suffix.is_empty() {
-                return Ok(None);
-            }
-            let Ok(offset) = suffix.parse() else {
-                return Ok(None);
-            };
-            (prefix, Some(offset))
-        } else {
-            (symbol, None)
-        };
-        let Some(prefix) = HexPrefix::try_from_reverse_hex(change_id) else {
+        let Some((change_id, prefix, offset)) = parse_change_symbol(symbol) else {
             return Ok(None);
         };
-        let Some(targets) = self.try_resolve(repo, &prefix)? else {
+        let Some(targets) = self.try_resolve(repo, &prefix).await? else {
             return Ok(None);
         };
         if let Some(offset) = offset {
@@ -2945,6 +2932,21 @@ impl PartialSymbolResolver for ChangePrefixResolver<'_> {
             }),
         }
     }
+}
+
+/// Splits a change symbol such as `xyz` or `xyz/1` into its change ID part,
+/// the prefix that part decodes to, and the offset.
+fn parse_change_symbol(symbol: &str) -> Option<(&str, HexPrefix, Option<usize>)> {
+    let (change_id, offset) = if let Some((prefix, suffix)) = symbol.split_once('/') {
+        if prefix.is_empty() || suffix.is_empty() {
+            return None;
+        }
+        (prefix, Some(suffix.parse().ok()?))
+    } else {
+        (symbol, None)
+    };
+    let prefix = HexPrefix::try_from_reverse_hex(change_id)?;
+    Some((change_id, prefix, offset))
 }
 
 /// An extension of the [`SymbolResolver`].
@@ -2995,6 +2997,8 @@ impl<'a> SymbolResolver<'a> {
         }
     }
 
+    /// Sets the context used to disambiguate short commit and change ID
+    /// prefixes.
     pub fn with_id_prefix_context(mut self, id_prefix_context: &'a IdPrefixContext) -> Self {
         self.commit_id_resolver.context = Some(id_prefix_context);
         self.change_id_resolver.context = Some(id_prefix_context);
@@ -3012,7 +3016,7 @@ impl<'a> SymbolResolver<'a> {
     }
 
     /// Looks up `symbol` in the given `repo`.
-    pub fn resolve_symbol(
+    pub async fn resolve_symbol(
         &self,
         repo: &dyn Repo,
         symbol: &str,
@@ -3022,7 +3026,7 @@ impl<'a> SymbolResolver<'a> {
         }
 
         for partial_resolver in self.partial_resolvers() {
-            if let Some(id) = partial_resolver.resolve_symbol(repo, symbol)? {
+            if let Some(id) = partial_resolver.resolve_symbol(repo, symbol).await? {
                 return Ok(id);
             }
         }
@@ -3031,18 +3035,103 @@ impl<'a> SymbolResolver<'a> {
     }
 }
 
+/// Commit ref that's resolved by [`SymbolResolver`].
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum SymbolKey {
+    Symbol(String),
+    ChangeId(HexPrefix),
+    CommitId(HexPrefix),
+}
+
+impl SymbolKey {
+    fn from_commit_ref(commit_ref: &RevsetCommitRef) -> Option<Self> {
+        match commit_ref {
+            RevsetCommitRef::Symbol(symbol) => Some(Self::Symbol(symbol.clone())),
+            RevsetCommitRef::ChangeId(prefix) => Some(Self::ChangeId(prefix.clone())),
+            RevsetCommitRef::CommitId(prefix) => Some(Self::CommitId(prefix.clone())),
+            RevsetCommitRef::WorkingCopy(_)
+            | RevsetCommitRef::WorkingCopies
+            | RevsetCommitRef::RemoteSymbol(_)
+            | RevsetCommitRef::RemoteBookmark(_)
+            | RevsetCommitRef::Bookmarks(_)
+            | RevsetCommitRef::RemoteBookmarks { .. }
+            | RevsetCommitRef::Tags(_)
+            | RevsetCommitRef::RemoteTags { .. } => None,
+        }
+    }
+
+    /// Returns the commit ID prefix that resolving this key looks up, if any.
+    fn commit_id_prefix(&self) -> Option<HexPrefix> {
+        match self {
+            Self::Symbol(symbol) if symbol.is_empty() => None,
+            Self::Symbol(symbol) => HexPrefix::try_from_hex(symbol),
+            Self::ChangeId(_) => None,
+            Self::CommitId(prefix) => Some(prefix.clone()),
+        }
+    }
+
+    /// Returns the change ID prefix that resolving this key looks up, if any.
+    fn change_id_prefix(&self) -> Option<HexPrefix> {
+        match self {
+            Self::Symbol(symbol) if symbol.is_empty() => None,
+            Self::Symbol(symbol) => parse_change_symbol(symbol).map(|(_, prefix, _)| prefix),
+            Self::ChangeId(prefix) => Some(prefix.clone()),
+            Self::CommitId(_) => None,
+        }
+    }
+
+    async fn resolve(
+        &self,
+        repo: &dyn Repo,
+        symbol_resolver: &SymbolResolver<'_>,
+    ) -> Result<Vec<CommitId>, RevsetResolutionError> {
+        match self {
+            Self::Symbol(symbol) => {
+                let commit_id = symbol_resolver.resolve_symbol(repo, symbol).await?;
+                Ok(vec![commit_id])
+            }
+            Self::ChangeId(prefix) => {
+                let resolver = &symbol_resolver.change_id_resolver;
+                Ok(resolver
+                    .try_resolve(repo, prefix)
+                    .await?
+                    .and_then(ResolvedChangeTargets::into_visible)
+                    .unwrap_or_else(Vec::new))
+            }
+            Self::CommitId(prefix) => {
+                let resolver = &symbol_resolver.commit_id_resolver;
+                Ok(resolver
+                    .try_resolve(repo, prefix)
+                    .await?
+                    .into_iter()
+                    .collect())
+            }
+        }
+    }
+}
+
 fn resolve_commit_ref(
     repo: &dyn Repo,
     commit_ref: &RevsetCommitRef,
-    symbol_resolver: &SymbolResolver,
 ) -> Result<Vec<CommitId>, RevsetResolutionError> {
     match commit_ref {
-        RevsetCommitRef::Symbol(symbol) => {
-            let commit_id = symbol_resolver.resolve_symbol(repo, symbol)?;
-            Ok(vec![commit_id])
+        RevsetCommitRef::Symbol(_)
+        | RevsetCommitRef::ChangeId(_)
+        | RevsetCommitRef::CommitId(_) => {
+            unreachable!("symbols should have been resolved by SymbolResolver")
         }
         RevsetCommitRef::RemoteSymbol(symbol) => {
             let commit_id = resolve_remote_symbol(repo, symbol.as_ref())?;
+            Ok(vec![commit_id])
+        }
+        RevsetCommitRef::RemoteBookmark(symbol) => {
+            let commit_id =
+                try_resolve_remote_bookmark(repo, symbol.as_ref())?.ok_or_else(|| {
+                    RevsetResolutionError::NoSuchRevision {
+                        name: symbol.to_string(),
+                        candidates: vec![],
+                    }
+                })?;
             Ok(vec![commit_id])
         }
         RevsetCommitRef::WorkingCopy(name) => {
@@ -3055,17 +3144,6 @@ fn resolve_commit_ref(
         RevsetCommitRef::WorkingCopies => {
             let wc_commits = repo.view().wc_commit_ids().values().cloned().collect_vec();
             Ok(wc_commits)
-        }
-        RevsetCommitRef::ChangeId(prefix) => {
-            let resolver = &symbol_resolver.change_id_resolver;
-            Ok(resolver
-                .try_resolve(repo, prefix)?
-                .and_then(ResolvedChangeTargets::into_visible)
-                .unwrap_or_else(Vec::new))
-        }
-        RevsetCommitRef::CommitId(prefix) => {
-            let resolver = &symbol_resolver.commit_id_resolver;
-            Ok(resolver.try_resolve(repo, prefix)?.into_iter().collect())
         }
         RevsetCommitRef::Bookmarks(expression) => {
             let commit_ids = repo
@@ -3122,39 +3200,245 @@ fn resolve_commit_ref(
     }
 }
 
-/// Resolves symbols and commit refs recursively.
-struct ExpressionSymbolResolver<'a, 'b> {
+/// Result of resolving a symbol or an operation, which may be referenced
+/// multiple times.
+///
+/// The error is `None` once it has been returned and couldn't be cloned.
+type Resolution<T> = Result<T, Option<RevsetResolutionError>>;
+
+/// Returns the resolved value or error for another reference.
+fn take_resolution<T: Clone>(resolution: &mut Resolution<T>) -> Result<T, RevsetResolutionError> {
+    match resolution {
+        Ok(value) => Ok(value.clone()),
+        Err(err) => {
+            // An error that `present()` can suppress may have to be returned
+            // for another reference too. Other errors fail the whole
+            // resolution.
+            let suppressible = err.as_ref().and_then(clone_suppressible_error);
+            Err(suppressible.unwrap_or_else(|| {
+                err.take()
+                    .expect("unsuppressible error should have failed the resolution")
+            }))
+        }
+    }
+}
+
+/// Returns a copy of `err` if it's suppressed by `present()`.
+///
+/// This also decides which errors `present()` suppresses, so that every
+/// suppressed error can be returned again for another reference to the same
+/// symbol.
+fn clone_suppressible_error(err: &RevsetResolutionError) -> Option<RevsetResolutionError> {
+    match err {
+        RevsetResolutionError::NoSuchRevision { name, candidates } => {
+            Some(RevsetResolutionError::NoSuchRevision {
+                name: name.clone(),
+                candidates: candidates.clone(),
+            })
+        }
+        RevsetResolutionError::WorkspaceMissingWorkingCopy { name } => {
+            Some(RevsetResolutionError::WorkspaceMissingWorkingCopy { name: name.clone() })
+        }
+        RevsetResolutionError::EmptyString
+        | RevsetResolutionError::AmbiguousCommitIdPrefix(_)
+        | RevsetResolutionError::AmbiguousChangeIdPrefix(_)
+        | RevsetResolutionError::DivergentChangeId { .. }
+        | RevsetResolutionError::ConflictedRef { .. }
+        | RevsetResolutionError::Backend(_)
+        | RevsetResolutionError::Other(_) => None,
+    }
+}
+
+/// Symbols and operations referenced by an expression, grouped by
+/// `at_operation()` scope.
+///
+/// They are resolved all at once before the expression is folded, so the
+/// folding doesn't have to resolve them recursively.
+struct ReferencedSymbols {
+    /// The first scope is the root scope, which is resolved in the base repo.
+    /// Nested scopes come after the scope they are nested in.
+    scopes: Vec<ReferencedScope>,
+}
+
+#[derive(Default)]
+struct ReferencedScope {
+    /// Indices of the scopes of `at_operation()` expressions within this
+    /// scope, keyed by operation.
+    operations: HashMap<String, usize>,
+    symbols: HashSet<SymbolKey>,
+}
+
+impl ReferencedSymbols {
+    fn collect(expression: &Arc<UserRevsetExpression>) -> Self {
+        let mut symbols = Self {
+            scopes: vec![ReferencedScope::default()],
+        };
+        symbols.collect_in_scope(0, expression);
+        symbols
+    }
+
+    fn collect_in_scope(&mut self, scope_index: usize, expression: &Arc<UserRevsetExpression>) {
+        transform_expression(
+            expression,
+            |expression| {
+                match expression.as_ref() {
+                    RevsetExpression::CommitRef(commit_ref) => {
+                        if let Some(key) = SymbolKey::from_commit_ref(commit_ref) {
+                            self.scopes[scope_index].symbols.insert(key);
+                        }
+                    }
+                    RevsetExpression::AtOperation {
+                        operation,
+                        candidates,
+                    } => {
+                        let new_index = self.scopes.len();
+                        let nested_index = *self.scopes[scope_index]
+                            .operations
+                            .entry(operation.clone())
+                            .or_insert(new_index);
+                        if nested_index == new_index {
+                            self.scopes.push(ReferencedScope::default());
+                        }
+                        self.collect_in_scope(nested_index, candidates);
+                        return ControlFlow::Break(None);
+                    }
+                    _ => {}
+                }
+                ControlFlow::Continue(())
+            },
+            |_| None,
+        );
+    }
+
+    async fn resolve(
+        self,
+        base_repo: &dyn Repo,
+        symbol_resolver: &SymbolResolver<'_>,
+    ) -> Result<ResolvedSymbols, RevsetResolutionError> {
+        let mut nested_repos: Vec<Option<Arc<ReadonlyRepo>>> = vec![None; self.scopes.len()];
+        let mut scopes = Vec::with_capacity(self.scopes.len());
+        for (index, scope) in self.scopes.into_iter().enumerate() {
+            let repo = nested_repos[index].take();
+            let scope_repo: &dyn Repo = if index == 0 {
+                base_repo
+            } else if let Some(repo) = &repo {
+                repo.as_ref()
+            } else {
+                scopes.push(ResolvedScope::default());
+                continue;
+            };
+            let commit_prefixes = scope
+                .symbols
+                .iter()
+                .filter_map(SymbolKey::commit_id_prefix)
+                .unique()
+                .collect_vec();
+            let change_prefixes = scope
+                .symbols
+                .iter()
+                .filter_map(SymbolKey::change_id_prefix)
+                .unique()
+                .collect_vec();
+            // Lets an index whose lookups are remote fetch them in one request.
+            if !commit_prefixes.is_empty() || !change_prefixes.is_empty() {
+                scope_repo
+                    .index()
+                    .prefetch_prefixes(&commit_prefixes, &change_prefixes)
+                    .await
+                    .map_err(|err| RevsetResolutionError::Other(err.into()))?;
+            }
+            let symbol_resolutions = scope.symbols.into_iter().map(async |key| {
+                let resolution = key.resolve(scope_repo, symbol_resolver).await.map_err(Some);
+                (key, resolution)
+            });
+            let operation_resolutions =
+                scope
+                    .operations
+                    .into_iter()
+                    .map(async |(operation, nested_index)| {
+                        let result = reload_repo_at_operation(scope_repo, &operation).await;
+                        (operation, nested_index, result)
+                    });
+            let (symbols, operation_results) = future::join(
+                future::join_all(symbol_resolutions),
+                future::join_all(operation_resolutions),
+            )
+            .await;
+            let operations = operation_results
+                .into_iter()
+                .map(|(operation, nested_index, result)| {
+                    if let Ok(nested_repo) = &result {
+                        nested_repos[nested_index] = Some(nested_repo.clone());
+                    }
+                    (operation, (nested_index, result.map_err(Some)))
+                })
+                .collect();
+            scopes.push(ResolvedScope {
+                operations,
+                symbols: symbols.into_iter().collect(),
+            });
+        }
+        Ok(ResolvedSymbols { scopes })
+    }
+}
+
+/// Symbols and operations referenced by an expression, resolved in the repo
+/// of their `at_operation()` scope.
+struct ResolvedSymbols {
+    /// Scopes in the same order as in [`ReferencedSymbols`].
+    scopes: Vec<ResolvedScope>,
+}
+
+/// Resolved [`ReferencedScope`]. Scopes whose repo couldn't be loaded are
+/// empty.
+#[derive(Default)]
+struct ResolvedScope {
+    /// Scopes of `at_operation()` expressions within this scope, keyed by
+    /// operation.
+    operations: HashMap<String, (usize, Resolution<Arc<ReadonlyRepo>>)>,
+    symbols: HashMap<SymbolKey, Resolution<Vec<CommitId>>>,
+}
+
+/// Replaces symbols and commit refs recursively with their resolved commits.
+struct ExpressionSymbolResolver<'a> {
     // The repo the expression will be evaluated against.
     base_repo: &'a dyn Repo,
-    symbol_resolver: &'a SymbolResolver<'b>,
-    // Other repos brought into context via `at_operation()`.
-    repo_stack: Vec<Arc<ReadonlyRepo>>,
-    // This is the cumulative set of repos that were ever added to repo_stack.
+    symbols: ResolvedSymbols,
+    // Indices and repos of the scopes brought into context via
+    // `at_operation()`.
+    scope_stack: Vec<(usize, Arc<ReadonlyRepo>)>,
+    // This is the cumulative set of repos of the scopes that were ever added
+    // to scope_stack.
     other_repos: Vec<Arc<ReadonlyRepo>>,
     // The set of operations brought into context via `at_operation()`.
     other_operations: HashSet<OperationId>,
 }
 
-impl<'a, 'b> ExpressionSymbolResolver<'a, 'b> {
-    fn new(base_repo: &'a dyn Repo, symbol_resolver: &'a SymbolResolver<'b>) -> Self {
+impl<'a> ExpressionSymbolResolver<'a> {
+    fn new(base_repo: &'a dyn Repo, symbols: ResolvedSymbols) -> Self {
         Self {
             base_repo,
-            symbol_resolver,
-            repo_stack: vec![],
+            symbols,
+            scope_stack: vec![],
             other_repos: vec![],
             other_operations: HashSet::new(),
         }
     }
 
     fn repo(&self) -> &dyn Repo {
-        self.repo_stack
+        self.scope_stack
             .last()
-            .map_or(self.base_repo, |repo| repo.as_ref())
+            .map_or(self.base_repo, |(_, repo)| repo.as_ref())
+    }
+
+    fn scope_mut(&mut self) -> &mut ResolvedScope {
+        let index = self.scope_stack.last().map_or(0, |&(index, _)| index);
+        &mut self.symbols.scopes[index]
     }
 }
 
 impl ExpressionStateFolder<UserExpressionState, ResolvedExpressionState>
-    for ExpressionSymbolResolver<'_, '_>
+    for ExpressionSymbolResolver<'_>
 {
     type Error = RevsetResolutionError;
 
@@ -3165,18 +3449,12 @@ impl ExpressionStateFolder<UserExpressionState, ResolvedExpressionState>
         match expression {
             // 'present(x)' opens new symbol resolution scope to map error to 'none()'
             RevsetExpression::Present(candidates) => {
-                self.fold_expression(candidates).or_else(|err| match err {
-                    RevsetResolutionError::NoSuchRevision { .. }
-                    | RevsetResolutionError::WorkspaceMissingWorkingCopy { .. } => {
+                self.fold_expression(candidates).or_else(|err| {
+                    if clone_suppressible_error(&err).is_some() {
                         Ok(RevsetExpression::none())
+                    } else {
+                        Err(err)
                     }
-                    RevsetResolutionError::EmptyString
-                    | RevsetResolutionError::AmbiguousCommitIdPrefix(_)
-                    | RevsetResolutionError::AmbiguousChangeIdPrefix(_)
-                    | RevsetResolutionError::DivergentChangeId { .. }
-                    | RevsetResolutionError::ConflictedRef { .. }
-                    | RevsetResolutionError::Backend(_)
-                    | RevsetResolutionError::Other(_) => Err(err),
                 })
             }
             _ => fold_child_expression_state(self, expression),
@@ -3187,7 +3465,16 @@ impl ExpressionStateFolder<UserExpressionState, ResolvedExpressionState>
         &mut self,
         commit_ref: &RevsetCommitRef,
     ) -> Result<Arc<ResolvedRevsetExpression>, Self::Error> {
-        let commit_ids = resolve_commit_ref(self.repo(), commit_ref, self.symbol_resolver)?;
+        let commit_ids = if let Some(key) = SymbolKey::from_commit_ref(commit_ref) {
+            let resolution = self
+                .scope_mut()
+                .symbols
+                .get_mut(&key)
+                .expect("symbol should have been collected");
+            take_resolution(resolution)?
+        } else {
+            resolve_commit_ref(self.repo(), commit_ref)?
+        };
         Ok(RevsetExpression::commits(commit_ids))
     }
 
@@ -3196,18 +3483,26 @@ impl ExpressionStateFolder<UserExpressionState, ResolvedExpressionState>
         operation: &String,
         candidates: &UserRevsetExpression,
     ) -> Result<Arc<ResolvedRevsetExpression>, Self::Error> {
-        let at_op_repo = reload_repo_at_operation(self.repo(), operation)?;
+        let (scope_index, resolution) = self
+            .scope_mut()
+            .operations
+            .get_mut(operation)
+            .expect("operation should have been collected");
+        let scope_index = *scope_index;
+        let at_op_repo = take_resolution(resolution)?;
         let at_op_operation = at_op_repo.op_id().clone();
         if self.other_operations.insert(at_op_operation) {
             // TODO: if we can test if at_op_operation is an ancestor of self.repo().op_id(), we can
             // skip adding those repos to other_repos.
             self.other_repos.push(at_op_repo.clone());
         }
-        self.repo_stack.push(at_op_repo);
-        let candidates = self.fold_expression(candidates)?;
-        let expression = candidates.within_visibility(self.repo());
-        self.repo_stack.pop();
-        Ok(expression)
+        self.scope_stack.push((scope_index, at_op_repo));
+        // Pop the scope even on error, which may be suppressed by `present()`.
+        let result = self
+            .fold_expression(candidates)
+            .map(|candidates| candidates.within_visibility(self.repo()));
+        self.scope_stack.pop();
+        result
     }
 }
 
@@ -3510,75 +3805,6 @@ impl VisibilityResolutionContext<'_> {
     }
 }
 
-pub trait Revset: fmt::Debug {
-    /// Streams in topological order with children before parents.
-    // TODO: Relax to BoxStream?
-    fn stream<'a>(&self) -> LocalBoxStream<'a, Result<CommitId, RevsetEvaluationError>>
-    where
-        Self: 'a;
-
-    /// Iterates commit/change id pairs in topological order.
-    fn commit_change_ids<'a>(
-        &self,
-    ) -> LocalBoxStream<'a, Result<(CommitId, ChangeId), RevsetEvaluationError>>
-    where
-        Self: 'a;
-
-    /// Streams graphs nodes (commit ID and edges) in topological order with
-    /// children before parents.
-    fn stream_graph<'a>(
-        &self,
-    ) -> LocalBoxStream<'a, Result<GraphNode<CommitId>, RevsetEvaluationError>>
-    where
-        Self: 'a;
-
-    /// Returns true if iterator will emit no commit.
-    fn is_empty(&self) -> Result<bool, RevsetEvaluationError>;
-
-    /// Inclusive lower bound and, optionally, inclusive upper bound of how many
-    /// commits are in the revset. The implementation can use its discretion as
-    /// to how much effort should be put into the estimation, and how accurate
-    /// the resulting estimate should be.
-    fn count_estimate(&self) -> Result<(usize, Option<usize>), RevsetEvaluationError>;
-
-    /// Returns a closure that checks if a commit is contained within the
-    /// revset.
-    ///
-    /// The implementation may construct and maintain any necessary internal
-    /// context to optimize the performance of the check.
-    fn containing_fn<'a>(&self) -> Box<RevsetContainingFn<'a>>
-    where
-        Self: 'a;
-}
-
-/// Function that checks if a commit is contained within the revset.
-pub type RevsetContainingFn<'a> =
-    dyn Fn(&CommitId) -> LocalBoxFuture<'a, Result<bool, RevsetEvaluationError>> + 'a;
-
-pub trait RevsetStreamExt {
-    fn commits(
-        self,
-        store: &Arc<Store>,
-    ) -> impl Stream<Item = Result<Commit, RevsetEvaluationError>> + use<'_, Self>;
-}
-
-impl<S: Stream<Item = Result<CommitId, RevsetEvaluationError>>> RevsetStreamExt for S {
-    fn commits(
-        self,
-        store: &Arc<Store>,
-    ) -> impl Stream<Item = Result<Commit, RevsetEvaluationError>> + use<'_, S> {
-        self.map(async move |result| {
-            let commit_id = result?;
-            let commit = store
-                .get_commit_async(&commit_id)
-                .await
-                .map_err(RevsetEvaluationError::Backend)?;
-            Ok(commit)
-        })
-        .buffered(store.concurrency())
-    }
-}
-
 /// A set of extensions for revset evaluation.
 pub struct RevsetExtensions {
     symbol_resolvers: Vec<Box<dyn SymbolResolverExtension>>,
@@ -3592,6 +3818,7 @@ impl Default for RevsetExtensions {
 }
 
 impl RevsetExtensions {
+    /// Creates extensions with only the built-in revset functions.
     pub fn new() -> Self {
         Self {
             symbol_resolvers: vec![],
@@ -3599,14 +3826,19 @@ impl RevsetExtensions {
         }
     }
 
+    /// Returns the registered symbol resolver extensions.
     pub fn symbol_resolvers(&self) -> &[Box<dyn SymbolResolverExtension>] {
         &self.symbol_resolvers
     }
 
+    /// Registers a symbol resolver extension.
     pub fn add_symbol_resolver(&mut self, symbol_resolver: Box<dyn SymbolResolverExtension>) {
         self.symbol_resolvers.push(symbol_resolver);
     }
 
+    /// Registers a custom revset function.
+    ///
+    /// Panics if a function with the same `name` is already registered.
     pub fn add_custom_function(&mut self, name: &'static str, func: RevsetFunction) {
         match self.function_map.entry(name) {
             hash_map::Entry::Occupied(_) => {
@@ -3620,14 +3852,21 @@ impl RevsetExtensions {
 /// Information needed to parse revset expression.
 #[derive(Clone)]
 pub struct RevsetParseContext<'a> {
+    /// Revset aliases to expand.
     pub aliases_map: &'a RevsetAliasesMap,
+    /// Local variables to substitute, keyed by name.
     pub local_variables: HashMap<&'a str, ExpressionNode<'a>>,
+    /// Email address of the current user, used by e.g. `mine()`.
     pub user_email: &'a str,
-    pub date_pattern_context: DatePatternContext,
+    /// Current time, used to resolve relative date patterns.
+    pub current_time: ZonedDateTime,
     /// Special remote that should be ignored by default. (e.g. "git")
     pub default_ignored_remote: Option<&'a RemoteName>,
+    /// Fileset aliases to expand in file arguments.
     pub fileset_aliases_map: &'a FilesetAliasesMap,
+    /// Custom functions and symbol resolvers.
     pub extensions: &'a RevsetExtensions,
+    /// Workspace information, if the revset is evaluated within a workspace.
     pub workspace: Option<RevsetWorkspaceContext<'a>>,
 }
 
@@ -3637,19 +3876,19 @@ impl<'a> RevsetParseContext<'a> {
             aliases_map: _,
             local_variables: _,
             user_email,
-            date_pattern_context,
+            current_time,
             default_ignored_remote,
             fileset_aliases_map,
             extensions,
             workspace,
-        } = *self;
+        } = self;
         LoweringContext {
             user_email,
-            date_pattern_context,
-            default_ignored_remote,
+            current_time: current_time.clone(),
+            default_ignored_remote: *default_ignored_remote,
             fileset_aliases_map,
             extensions,
-            workspace,
+            workspace: *workspace,
         }
     }
 }
@@ -3658,7 +3897,7 @@ impl<'a> RevsetParseContext<'a> {
 #[derive(Clone)]
 pub struct LoweringContext<'a> {
     user_email: &'a str,
-    date_pattern_context: DatePatternContext,
+    current_time: ZonedDateTime,
     default_ignored_remote: Option<&'a RemoteName>,
     fileset_aliases_map: &'a FilesetAliasesMap,
     extensions: &'a RevsetExtensions,
@@ -3666,14 +3905,18 @@ pub struct LoweringContext<'a> {
 }
 
 impl<'a> LoweringContext<'a> {
+    /// Returns the email address of the current user.
     pub fn user_email(&self) -> &'a str {
         self.user_email
     }
 
-    pub fn date_pattern_context(&self) -> &DatePatternContext {
-        &self.date_pattern_context
+    /// Returns the current time, used to resolve relative date patterns.
+    pub fn current_time(&self) -> &ZonedDateTime {
+        &self.current_time
     }
 
+    /// Returns the context for parsing fileset arguments, or `None` if not in a
+    /// workspace.
     pub fn fileset_parse_context(&self) -> Option<FilesetParseContext<'_>> {
         Some(FilesetParseContext {
             aliases_map: self.fileset_aliases_map,
@@ -3681,6 +3924,7 @@ impl<'a> LoweringContext<'a> {
         })
     }
 
+    /// Returns the registered symbol resolver extensions.
     pub fn symbol_resolvers(&self) -> &'a [impl AsRef<dyn SymbolResolverExtension> + use<>] {
         self.extensions.symbol_resolvers()
     }
@@ -3689,7 +3933,9 @@ impl<'a> LoweringContext<'a> {
 /// Workspace information needed to parse revset expression.
 #[derive(Clone, Copy, Debug)]
 pub struct RevsetWorkspaceContext<'a> {
+    /// Converts user-provided paths to repo paths.
     pub path_converter: &'a RepoPathUiConverter,
+    /// Name of the current workspace.
     pub workspace_name: &'a WorkspaceName,
 }
 
@@ -3728,7 +3974,7 @@ mod tests {
             aliases_map: &aliases_map,
             local_variables: HashMap::new(),
             user_email: "test.user@example.com",
-            date_pattern_context: chrono::Utc::now().fixed_offset().into(),
+            current_time: jiff::Timestamp::UNIX_EPOCH.to_zoned_datetime(jiff::tz::TimeZone::UTC),
             default_ignored_remote: Some("ignored".as_ref()),
             fileset_aliases_map: &FilesetAliasesMap::new(),
             extensions: &RevsetExtensions::default(),
@@ -3759,7 +4005,7 @@ mod tests {
             aliases_map: &aliases_map,
             local_variables: HashMap::new(),
             user_email: "test.user@example.com",
-            date_pattern_context: chrono::Utc::now().fixed_offset().into(),
+            current_time: jiff::Timestamp::UNIX_EPOCH.to_zoned_datetime(jiff::tz::TimeZone::UTC),
             default_ignored_remote: Some("ignored".as_ref()),
             fileset_aliases_map: &FilesetAliasesMap::new(),
             extensions: &RevsetExtensions::default(),

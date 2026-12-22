@@ -26,7 +26,6 @@ harness = false
 async-trait = { workspace = true }
 blake2 = { workspace = true }
 bstr = { workspace = true }
-chrono = { workspace = true }
 clru = { workspace = true }
 digest = { workspace = true }
 either = { workspace = true }
@@ -34,28 +33,26 @@ futures = { workspace = true }
 globset = { workspace = true }
 hashbrown = { workspace = true }
 indexmap = { workspace = true }
+interim = { workspace = true }
 itertools = { workspace = true }
+jiff = { workspace = true }
 jj-core-proc-macros = { workspace = true }
+pollster = { workspace = true }
 ref-cast = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
 smallvec = { workspace = true }
-tempfile = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
 eyre = { workspace = true }
+indoc = { workspace = true }
 insta = { workspace = true }
 maplit = { workspace = true }
-pollster = { workspace = true }
 sapling-renderdag = { workspace = true }
 test-case = { workspace = true }
-
-[target.'cfg(windows)'.dependencies]
-same-file = { workspace = true }
-winreg = { workspace = true }
 
 [lints]
 workspace = true

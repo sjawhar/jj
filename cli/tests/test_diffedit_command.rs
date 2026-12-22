@@ -32,7 +32,7 @@ fn test_diffedit() -> TestResult {
     work_dir.run_jj(["new"]).success();
     work_dir.remove_file("file1");
     work_dir.write_file("file2", "b\n");
-    work_dir.run_jj(["debug", "snapshot"]).success();
+    work_dir.run_jj(["util", "snapshot"]).success();
     let setup_opid = work_dir.current_operation_id();
 
     // Test the setup; nothing happens if we make no changes
@@ -253,7 +253,7 @@ fn test_diffedit_file_by_file() -> TestResult {
     work_dir.remove_file("file1");
     work_dir.write_file("file2", "b\n");
     work_dir.write_file("file3", "c\n");
-    work_dir.run_jj(["debug", "snapshot"]).success();
+    work_dir.run_jj(["util", "snapshot"]).success();
 
     // The editor should be invoked once per changed file, with file paths
     // rather than directory paths. The fake editor prints the file basenames
@@ -304,7 +304,7 @@ fn test_diffedit_new_file() -> TestResult {
     work_dir.run_jj(["new"]).success();
     work_dir.remove_file("file1");
     work_dir.write_file("file2", "b\n");
-    work_dir.run_jj(["debug", "snapshot"]).success();
+    work_dir.run_jj(["util", "snapshot"]).success();
     let setup_opid = work_dir.current_operation_id();
 
     // Test the setup; nothing happens if we make no changes
@@ -585,7 +585,7 @@ fn test_diffedit_3pane() -> TestResult {
     work_dir.run_jj(["new"]).success();
     work_dir.remove_file("file1");
     work_dir.write_file("file2", "b\n");
-    work_dir.run_jj(["debug", "snapshot"]).success();
+    work_dir.run_jj(["util", "snapshot"]).success();
     let setup_opid = work_dir.current_operation_id();
 
     // 2 configs for a 3-pane setup. In the first, "$right" is passed to what the
@@ -765,7 +765,7 @@ fn test_diffedit_old_restore_interactive_tests() -> TestResult {
     work_dir.remove_file("file1");
     work_dir.write_file("file2", "b\n");
     work_dir.write_file("file3", "b\n");
-    work_dir.run_jj(["debug", "snapshot"]).success();
+    work_dir.run_jj(["util", "snapshot"]).success();
     let setup_opid = work_dir.current_operation_id();
 
     // Nothing happens if we make no changes
@@ -835,13 +835,13 @@ fn test_diffedit_old_restore_interactive_tests() -> TestResult {
     index 7898192261..0000000000
     --- a/file1
     +++ /dev/null
-    @@ -1,1 +0,0 @@
+    @@ -1,1 +0,0 @@ a
     -a
     diff --git a/file2 b/file2
     index 7898192261..6178079822 100644
     --- a/file2
     +++ b/file2
-    @@ -1,1 +1,1 @@
+    @@ -1,1 +1,1 @@ b
     -a
     +b
     diff --git a/file3 b/file3
@@ -849,7 +849,7 @@ fn test_diffedit_old_restore_interactive_tests() -> TestResult {
     index 0000000000..c21c9352f7
     --- /dev/null
     +++ b/file3
-    @@ -0,0 +1,1 @@
+    @@ -0,0 +1,1 @@ unrelated
     +unrelated
     [EOF]
     ");
@@ -885,7 +885,7 @@ fn test_diffedit_restore_descendants() -> TestResult {
     index 1a598a8fc9..7b6a85ab5a 100644
     --- a/file
     +++ b/file
-    @@ -1,1 +1,1 @@
+    @@ -1,1 +1,1 @@ println!("baz");
     -println!("bar");
     +println!("baz");
     [EOF]

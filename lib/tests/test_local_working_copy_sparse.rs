@@ -14,12 +14,12 @@
 
 use futures::StreamExt as _;
 use itertools::Itertools as _;
-use jj_lib::local_working_copy::LocalWorkingCopy;
-use jj_lib::matchers::EverythingMatcher;
+use jj_core::matchers::EverythingMatcher;
+use jj_core::repo_path::RepoPath;
+use jj_core::repo_path::RepoPathBuf;
 use jj_lib::repo::Repo as _;
-use jj_lib::repo_path::RepoPath;
-use jj_lib::repo_path::RepoPathBuf;
-use jj_lib::working_copy::WorkingCopy as _;
+use jj_local_working_copy::local_working_copy::LocalWorkingCopy;
+use jj_working_copy::working_copy::WorkingCopy as _;
 use pollster::FutureExt as _;
 use testutils::TestResult;
 use testutils::TestWorkspace;
@@ -243,7 +243,7 @@ fn test_sparse_commit() -> TestResult {
     // tree.
     let modified_tree = test_workspace.snapshot()?;
     let diff: Vec<_> = tree
-        .diff_stream(&modified_tree, &EverythingMatcher)
+        .diff(&modified_tree, &EverythingMatcher)
         .collect()
         .block_on();
     assert_eq!(diff.len(), 1);
@@ -265,7 +265,7 @@ fn test_sparse_commit() -> TestResult {
     // updated in the tree.
     let modified_tree = test_workspace.snapshot()?;
     let diff: Vec<_> = tree
-        .diff_stream(&modified_tree, &EverythingMatcher)
+        .diff(&modified_tree, &EverythingMatcher)
         .collect()
         .block_on();
     assert_eq!(diff.len(), 2);
@@ -312,7 +312,7 @@ fn test_sparse_commit_gitignore() -> TestResult {
     // Create a tree from the working copy. Only dir1/file2 should be updated in the
     // tree because dir1/file1 is ignored.
     let modified_tree = test_workspace.snapshot()?;
-    let entries = modified_tree.entries().collect_vec();
+    let entries = modified_tree.entries().collect::<Vec<_>>().block_on();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].0.as_ref(), dir1_file2_path);
     Ok(())
@@ -382,7 +382,11 @@ fn test_sparse_commit_gitignore_sparsed_away() -> TestResult {
     // file1 is ignored by the root .gitignore and file2 by dir1/.gitignore, so
     // only file3 should be tracked (in addition to the sparsed-away files.)
     let modified_tree = test_workspace.snapshot()?;
-    let entries = modified_tree.entries().map(|(path, _)| path).collect_vec();
+    let entries = modified_tree
+        .entries()
+        .map(|(path, _)| path)
+        .collect::<Vec<_>>()
+        .block_on();
     assert_eq!(
         entries.iter().map(AsRef::as_ref).collect_vec(),
         vec![
@@ -448,7 +452,11 @@ fn test_sparse_commit_gitignore_symlink_not_followed() -> TestResult {
 
     // The symlink contributes no patterns, so the new file is tracked.
     let modified_tree = test_workspace.snapshot()?;
-    let entries = modified_tree.entries().map(|(path, _)| path).collect_vec();
+    let entries = modified_tree
+        .entries()
+        .map(|(path, _)| path)
+        .collect::<Vec<_>>()
+        .block_on();
     assert_eq!(
         entries.iter().map(|path| path.as_ref()).collect_vec(),
         vec![

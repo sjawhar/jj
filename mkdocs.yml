@@ -124,8 +124,6 @@ nav: # This lists all the files that become part of the documentation
 
   - FAQ: 'FAQ.md'
 
-  - CLI reference: 'cli-reference.md'
-
   - Testimonials: 'testimonials.md'
 
   - Community-built tools: 'community_tools.md'
@@ -147,6 +145,7 @@ nav: # This lists all the files that become part of the documentation
       - Fileset language: 'filesets.md'
       - Revset language: 'revsets.md'
       - Templating language: 'templates.md'
+      - CLI reference: 'cli-reference.md'
 
   - Comparisons:
       - Git comparison: 'git-comparison.md'
@@ -167,6 +166,7 @@ nav: # This lists all the files that become part of the documentation
       - Guidelines and "How to...?": 'contributing.md'
       - Code of conduct: 'code-of-conduct.md'
       - Style guide: 'style_guide.md'
+      - Project decisions: 'project-decisions.md'
       - Design docs: 'design_docs.md'
       - Design doc blueprint: 'design_doc_blueprint.md'
       - Releasing: 'releasing.md'
@@ -176,13 +176,12 @@ nav: # This lists all the files that become part of the documentation
   - Design docs:
       - git-submodules: 'design/git-submodules.md'
       - git-submodule-storage: 'design/git-submodule-storage.md'
-      - JJ run: 'design/run.md'
+      - jj run: 'design/run.md'
       - Sparse patterns v2: 'design/sparse-v2.md'
-      - Tracking branches: 'design/tracking-branches.md'
       - Copy tracking and tracing: 'design/copy-tracking.md'
       - Secure config: 'design/secure-config.md'
       - Managed config: 'design/managed-config.md'
-      - JJ converge (aka resolve-divergence): 'design/jj-converge-command.md'
+      - jj converge (aka resolve-divergence): 'design/jj-converge-command.md'
 
   - Development roadmap: 'roadmap.md'
   - Changelog: 'changelog.md'

@@ -104,7 +104,8 @@ pub(crate) async fn cmd_revert(
     let mut workspace_command = command.workspace_helper(ui).await?;
     let to_revert: Vec<_> = workspace_command
         .parse_union_revsets(ui, &args.revisions)?
-        .evaluate_to_commits()?
+        .evaluate_to_commits()
+        .await?
         .try_collect()
         .await?; // in reverse topological order
     if to_revert.is_empty() {
@@ -160,7 +161,7 @@ pub(crate) async fn cmd_revert(
         &commits_to_revert_with_new_commit_descriptions
     {
         let old_parents = commit_to_revert.parents().await?;
-        let old_base_tree = commit_to_revert.parent_tree(tx.repo()).await?;
+        let old_base_tree = commit_to_revert.parent_tree(tx.repo().index()).await?;
         let old_tree = commit_to_revert.tree();
         let new_tree = MergedTree::merge(Merge::from_vec(vec![
             (
