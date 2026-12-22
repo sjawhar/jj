@@ -31,6 +31,7 @@ pub mod git_util;
 pub mod graphlog;
 pub mod merge_tools;
 pub mod movement_util;
+pub mod op_view_trim;
 pub mod operation_templater;
 mod progress;
 pub mod revset_util;

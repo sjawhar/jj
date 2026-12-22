@@ -1214,6 +1214,107 @@ fn test_git_colocated_external_checkout() -> TestResult {
 }
 
 #[test]
+fn test_git_colocated_import_after_recorded_head_lost() -> TestResult {
+    let test_env = TestEnvironment::default();
+    test_env
+        .run_jj_in(".", ["git", "init", "--colocate", "repo"])
+        .success();
+    let work_dir = test_env.work_dir("repo");
+    work_dir.write_file("file", "contents");
+    work_dir.run_jj(["commit", "-m=A"]).success();
+    work_dir.write_file("file2", "more");
+    work_dir
+        .run_jj(["describe", "-m=work in progress"])
+        .success();
+    let before = work_dir
+        .run_jj(["log", "-r@", "--no-graph", "-T", "change_id"])
+        .success();
+
+    // The state left behind when the recorded target is lost while the
+    // workspace and its working-copy commit survive: an operation written by a
+    // client too old to know per-workspace Git HEADs drops every workspace's
+    // entry but the default one, whose target survives through the deprecated
+    // single `git_head` field. On-disk HEAD stays where our own export left
+    // it: at the working-copy commit's parent.
+    testutils::strip_git_heads_from_head_view(&work_dir.root().join(".jj/repo"));
+
+    // Nothing moved, so the import must re-record the target without replacing
+    // the working-copy commit (and without the "Reset the working copy parent"
+    // message a real external checkout prints).
+    let output = work_dir.run_jj(["status"]);
+    insta::assert_snapshot!(output, @"
+    Working copy changes:
+    A file2
+    Working copy  (@) : rlvkpnrz a8691208 work in progress
+    Parent commit (@-): qpvuntsm ff26c357 A
+    [EOF]
+    ");
+    let after = work_dir
+        .run_jj(["log", "-r@", "--no-graph", "-T", "change_id"])
+        .success();
+    assert_eq!(after.stdout.raw(), before.stdout.raw());
+
+    // The recorded target is restored: the next command has nothing to import.
+    let output = work_dir.run_jj(["log", "-r@", "--no-graph", "-T", "description"]);
+    insta::assert_snapshot!(output, @"
+    work in progress
+    [EOF]
+    ");
+    Ok(())
+}
+
+#[test]
+fn test_git_colocated_import_after_recorded_head_lost_keeps_git_merge() -> TestResult {
+    let test_env = TestEnvironment::default();
+    test_env
+        .run_jj_in(".", ["git", "init", "--colocate", "repo"])
+        .success();
+    let work_dir = test_env.work_dir("repo");
+    work_dir.write_file("file", "1");
+    work_dir.run_jj(["describe", "-m1"]).success();
+    work_dir.run_jj(["new"]).success();
+    work_dir.write_file("file", "2");
+    work_dir.run_jj(["describe", "-m2"]).success();
+    work_dir
+        .run_jj(["bookmark", "create", "-r@", "main"])
+        .success();
+    work_dir.run_jj(["new", "root()+"]).success();
+    work_dir.write_file("file", "3");
+    work_dir.run_jj(["describe", "-m3"]).success();
+    work_dir.run_jj(["new"]).success();
+
+    // Start a merge in Git and expect a conflict. HEAD stays at the
+    // working-copy commit's parent.
+    let output = std::process::Command::new("git")
+        .current_dir(work_dir.root())
+        .args([
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=Test user",
+            "merge",
+            "main",
+        ])
+        .output()?;
+    assert!(!output.status.success());
+    let merge_head = work_dir.root().join(".git").join("MERGE_HEAD");
+    assert!(std::fs::exists(&merge_head)?);
+
+    testutils::strip_git_heads_from_head_view(&work_dir.root().join(".jj/repo"));
+
+    // Re-recording the target must leave the merge in progress alone.
+    work_dir.run_jj(["status"]).success();
+    assert!(std::fs::exists(&merge_head)?);
+    let output = std::process::Command::new("git")
+        .current_dir(work_dir.root())
+        .args(["status", "--porcelain=v1"])
+        .output()?;
+    assert!(output.status.success());
+    insta::assert_snapshot!(String::from_utf8(output.stdout)?, @"UU file");
+    Ok(())
+}
+
+#[test]
 #[cfg_attr(windows, ignore = "uses POSIX sh")]
 fn test_git_colocated_concurrent_checkout() -> TestResult {
     let test_env = TestEnvironment::default();
@@ -1817,7 +1918,7 @@ fn test_git_colocated_update_index_3_sided_conflict() -> TestResult {
         .success();
 
     insta::assert_snapshot!(get_log_output(&work_dir), @"
-    @      2d396332267d4158d0554a636343498ad74b1555
+    @      bfe028d0db0886220e76dfbb4d43e955e8db73f9
     ├─┬─╮
     │ │ ○  5008c8807feaa955d02e96cb1b0dcf51536fefb8 side-3
     │ ○ │  da6e0a03f8b72f6868a9ea33836123fe965c0cb4 side-2
@@ -1834,7 +1935,7 @@ fn test_git_colocated_update_index_3_sided_conflict() -> TestResult {
     insta::assert_snapshot!(get_index_state(work_dir.root()), @"
     Ours         Mode(FILE) eb8299123d2a ctime=0:0 mtime=0:0 size=0 flags=2000 .jj-do-not-resolve-this-conflict
     Unconflicted Mode(FILE) df967b96a579 ctime=[nonzero] mtime=[nonzero] size=5 flags=0 base.txt
-    Unconflicted Mode(FILE) dd8f930010b3 ctime=0:0 mtime=0:0 size=0 flags=0 conflict.txt
+    Unconflicted Mode(FILE) 42f37a71bf20 ctime=0:0 mtime=0:0 size=0 flags=0 conflict.txt
     Unconflicted Mode(FILE) dd8f930010b3 ctime=0:0 mtime=0:0 size=0 flags=0 side-1.txt
     Unconflicted Mode(FILE) 7b44e11df720 ctime=0:0 mtime=0:0 size=0 flags=0 side-2.txt
     Unconflicted Mode(FILE) 42f37a71bf20 ctime=0:0 mtime=0:0 size=0 flags=0 side-3.txt
@@ -1843,8 +1944,8 @@ fn test_git_colocated_update_index_3_sided_conflict() -> TestResult {
     work_dir.run_jj(["new"]).success();
 
     insta::assert_snapshot!(get_log_output(&work_dir), @"
-    @  05c0d46f4f8e6fee4b1ee268242bc11a71745739
-    ×      2d396332267d4158d0554a636343498ad74b1555
+    @  f6c34b4d9f68fdce506bd0ac417f2a5cc4ae3418
+    ×      bfe028d0db0886220e76dfbb4d43e955e8db73f9
     ├─┬─╮
     │ │ ○  5008c8807feaa955d02e96cb1b0dcf51536fefb8 side-3
     │ ○ │  da6e0a03f8b72f6868a9ea33836123fe965c0cb4 side-2
@@ -1860,7 +1961,7 @@ fn test_git_colocated_update_index_3_sided_conflict() -> TestResult {
     insta::assert_snapshot!(get_index_state(work_dir.root()), @"
     Ours         Mode(FILE) eb8299123d2a ctime=0:0 mtime=0:0 size=0 flags=2000 .jj-do-not-resolve-this-conflict
     Unconflicted Mode(FILE) df967b96a579 ctime=[nonzero] mtime=[nonzero] size=5 flags=0 base.txt
-    Unconflicted Mode(FILE) dd8f930010b3 ctime=0:0 mtime=0:0 size=0 flags=0 conflict.txt
+    Unconflicted Mode(FILE) 42f37a71bf20 ctime=0:0 mtime=0:0 size=0 flags=0 conflict.txt
     Unconflicted Mode(FILE) dd8f930010b3 ctime=0:0 mtime=0:0 size=0 flags=0 side-1.txt
     Unconflicted Mode(FILE) 7b44e11df720 ctime=0:0 mtime=0:0 size=0 flags=0 side-2.txt
     Unconflicted Mode(FILE) 42f37a71bf20 ctime=0:0 mtime=0:0 size=0 flags=0 side-3.txt
@@ -1873,7 +1974,7 @@ fn test_git_colocated_update_index_3_sided_conflict() -> TestResult {
     insta::assert_snapshot!(get_index_state(work_dir.root()), @"
     Unconflicted Mode(FILE) f73f3093ff86 ctime=0:0 mtime=0:0 size=0 flags=0 .jj-do-not-resolve-this-conflict
     Unconflicted Mode(FILE) df967b96a579 ctime=[nonzero] mtime=[nonzero] size=5 flags=0 base.txt
-    Unconflicted Mode(FILE) dd8f930010b3 ctime=0:0 mtime=0:0 size=0 flags=0 conflict.txt
+    Unconflicted Mode(FILE) 42f37a71bf20 ctime=0:0 mtime=0:0 size=0 flags=0 conflict.txt
     Unconflicted Mode(FILE) dd8f930010b3 ctime=0:0 mtime=0:0 size=0 flags=0 side-1.txt
     Unconflicted Mode(FILE) 7b44e11df720 ctime=0:0 mtime=0:0 size=0 flags=0 side-2.txt
     Unconflicted Mode(FILE) 42f37a71bf20 ctime=0:0 mtime=0:0 size=0 flags=0 side-3.txt
@@ -2130,6 +2231,55 @@ fn test_git_colocated_operation_cleanup() -> TestResult {
     assert!(output.status.success());
     insta::assert_snapshot!(String::from_utf8(output.stdout)?, @"");
 
+    Ok(())
+}
+
+#[test]
+fn test_git_colocated_sparse_paths_are_skip_worktree() -> TestResult {
+    let test_env = TestEnvironment::default();
+    test_env
+        .run_jj_in(".", ["git", "init", "--colocate", "repo"])
+        .success();
+    let work_dir = test_env.work_dir("repo");
+    let git_status = |work_dir: &TestWorkDir| -> TestResult<String> {
+        let output = std::process::Command::new("git")
+            .current_dir(work_dir.root())
+            .args(["status", "--porcelain=v1"])
+            .output()?;
+        assert!(output.status.success());
+        Ok(String::from_utf8(output.stdout)?)
+    };
+
+    work_dir.write_file("kept/file", "kept\n");
+    work_dir.write_file("left-out/file", "left out\n");
+    work_dir.run_jj(["commit", "-m", "base"]).success();
+
+    // Git skips the path the working copy leaves out instead of reporting it
+    // deleted, once the patterns change and after every later HEAD reset.
+    work_dir
+        .run_jj(["sparse", "set", "--clear", "--add", "kept"])
+        .success();
+    assert!(!work_dir.root().join("left-out").exists());
+    insta::assert_snapshot!(git_status(&work_dir)?, @"");
+    work_dir.run_jj(["describe", "-m", "wip"]).success();
+    insta::assert_snapshot!(git_status(&work_dir)?, @"");
+    work_dir.run_jj(["new"]).success();
+    insta::assert_snapshot!(git_status(&work_dir)?, @"");
+
+    // A change inside the patterns is still Git's to see.
+    work_dir.write_file("kept/file", "edited\n");
+    work_dir.run_jj(["status"]).success();
+    insta::assert_snapshot!(git_status(&work_dir)?, @" M kept/file");
+
+    // A path added back to the patterns is Git's to see again at once.
+    work_dir
+        .run_jj(["sparse", "set", "--add", "left-out"])
+        .success();
+    work_dir.write_file("left-out/file", "edited\n");
+    insta::assert_snapshot!(git_status(&work_dir)?, @"
+     M kept/file
+     M left-out/file
+    ");
     Ok(())
 }
 

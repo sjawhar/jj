@@ -37,6 +37,7 @@ use jj_core::repo_path::RepoPathBuf;
 use jj_core::store::Store;
 use thiserror::Error;
 
+pub use crate::filter::IgnoreReason as FilterIgnoreReason;
 use crate::gitignore::GitIgnoreError;
 use crate::gitignore::GitIgnoreFile;
 
@@ -50,6 +51,12 @@ pub trait WorkingCopy: Any + Send {
     /// The working copy's workspace name (or identifier.)
     fn workspace_name(&self) -> &WorkspaceName;
 
+    /// Whether this working copy can share its workspace directory with Git.
+    /// If false, skip Git repository discovery in the workspace directory.
+    fn supports_git_colocation(&self) -> bool {
+        true
+    }
+
     /// The operation this working copy was most recently updated to.
     fn operation_id(&self) -> &OperationId;
 
@@ -61,6 +68,17 @@ pub trait WorkingCopy: Any + Send {
     /// checked out in the working copy. A single `RepoPath::root()` entry means
     /// that all files should be checked out.
     fn sparse_patterns(&self) -> Result<&[RepoPathBuf], WorkingCopyStateError>;
+
+    /// Optionally prepares checkout while holding the working-copy mutation lock.
+    /// Called before a command publishes an operation that would update this working copy.
+    /// Return `None` to use ordinary checkout after publication. On success, the caller
+    /// either checks out `commit` using the returned lock or drops the lock without checkout.
+    async fn prepare_checkout(
+        &self,
+        _commit: &Commit,
+    ) -> Result<Option<Box<dyn LockedWorkingCopy>>, CheckoutError> {
+        Ok(None)
+    }
 
     /// Locks the working copy and returns an instance with methods for updating
     /// the working copy files and state.
@@ -230,6 +248,8 @@ pub struct SnapshotStats {
     /// as (directory, file name) pairs. These paths cannot be represented as
     /// `RepoPath`s.
     pub invalid_utf8_paths: BTreeSet<(RepoPathBuf, OsString)>,
+    /// List of files not converted by the filter.
+    pub unconverted_paths: BTreeMap<RepoPathBuf, FilterIgnoreReason>,
 }
 
 /// Reason why the new path isn't tracked.
@@ -248,7 +268,7 @@ pub enum UntrackedReason {
 
 /// Stats about a checkout operation on a working copy. All "files" mentioned
 /// below may also be symlinks or materialized conflicts.
-#[derive(Debug, PartialEq, Eq, Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct CheckoutStats {
     /// The number of files that were updated in the working copy.
     /// These files existed before and after the checkout.
@@ -261,6 +281,8 @@ pub struct CheckoutStats {
     /// working copy but were skipped because there was an untracked (probably
     /// ignored) file in its place.
     pub skipped_files: u32,
+    /// List of files not converted by the filter.
+    pub unconverted_paths: BTreeMap<RepoPathBuf, FilterIgnoreReason>,
 }
 
 /// The working-copy checkout failed.

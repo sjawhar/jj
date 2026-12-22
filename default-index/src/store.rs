@@ -266,15 +266,40 @@ impl DefaultIndexStore {
             "collecting head commits to index"
         );
         let mut historical_heads: HashMap<CommitId, OperationId> = HashMap::new();
+        let mut ops_without_view: Vec<&OperationId> = Vec::new();
         for op in &ops_to_visit {
+            // The view of an old operation may have been deleted to save space.
+            // The operation itself still records the commits it wrote and
+            // their predecessors, so index those.
+            let view = match op.view().await {
+                Ok(view) => Some(view),
+                Err(OpStoreError::ObjectNotFound { .. }) => {
+                    ops_without_view.push(op.id());
+                    None
+                }
+                Err(err) => return Err(err.into()),
+            };
             for commit_id in itertools::chain(
                 op.all_referenced_commit_ids(),
-                op.view().await?.all_referenced_commit_ids(),
+                view.iter()
+                    .flat_map(|view| view.all_referenced_commit_ids()),
             ) {
                 if !historical_heads.contains_key(commit_id) {
                     historical_heads.insert(commit_id.clone(), op.id().clone());
                 }
             }
+        }
+        if let Some(op_id) = ops_without_view.first() {
+            tracing::warn!(
+                ops_count = ops_without_view.len(),
+                "skipped operations whose views are missing"
+            );
+            eprintln!(
+                "Warning: The views of {count} operations are missing, such as the view of \
+                 operation {op_id}. Commits that only those views referenced are not indexed.",
+                count = ops_without_view.len(),
+                op_id = &op_id.hex()[..12],
+            );
         }
         let mut mutable_index;
         let maybe_parent_index;

@@ -21,6 +21,9 @@ use jj_lib::workspace::Workspace;
 /// Returns whether the working copy of `workspace` is shared with a Git
 /// repository.
 pub fn is_colocated_git_workspace(workspace: &Workspace) -> Result<bool, GitRepoAtWorkdirError> {
+    if !workspace.working_copy().supports_git_colocation() {
+        return Ok(false);
+    }
     let Ok(git_backend) = git::get_git_backend(workspace.repo_loader().store()) else {
         return Ok(false);
     };

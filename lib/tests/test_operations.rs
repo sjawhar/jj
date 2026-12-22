@@ -13,9 +13,11 @@
 // limitations under the License.
 
 use std::assert_matches;
+use std::fs;
 use std::path::Path;
 use std::slice;
 use std::sync::Arc;
+use std::time::Duration;
 use std::time::SystemTime;
 
 use futures::TryStreamExt as _;
@@ -37,6 +39,7 @@ use jj_lib::op_walk::OpsetEvaluationError;
 use jj_lib::op_walk::OpsetResolutionError;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo;
+use jj_lib::simple_op_store::SimpleOpStore;
 use pollster::FutureExt as _;
 use testutils::CommitBuilderExt as _;
 use testutils::TestRepo;
@@ -1090,6 +1093,208 @@ fn test_gc() -> TestResult {
     // Sanity check for the last state
     assert_eq!(expected_op_entries.len(), 1);
     assert_eq!(expected_view_entries.len(), 1);
+    Ok(())
+}
+
+/// Sets the modification time of the operation file and the view file of each
+/// operation.
+fn set_op_store_mtime(repo_path: &Path, ops: &[&Operation], time: SystemTime) -> TestResult {
+    let op_store_dir = repo_path.join("op_store");
+    for op in ops {
+        for path in [
+            op_store_dir.join("operations").join(op.id().hex()),
+            op_store_dir.join("views").join(op.view_id().hex()),
+        ] {
+            fs::File::options()
+                .write(true)
+                .open(path)?
+                .set_modified(time)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_trim_views() -> TestResult {
+    let settings = stable_op_id_settings();
+    let test_repo = TestRepo::init_with_settings(&settings);
+    let repo_path = test_repo.repo_path().to_owned();
+    let op_dir = repo_path.join("op_store").join("operations");
+    let view_dir = repo_path.join("op_store").join("views");
+    let repo_0 = test_repo.repo;
+    let op_store: &SimpleOpStore = repo_0.op_store().downcast_ref().unwrap();
+
+    // Set up operation graph:
+    //
+    //   F
+    //   E
+    // D |
+    // C |
+    // |/
+    // B
+    // A
+    // 0 (root)
+    let random_tx = |repo: &Arc<ReadonlyRepo>| {
+        let mut tx = repo.start_transaction();
+        write_random_commit(tx.repo_mut());
+        tx
+    };
+    let repo_a = random_tx(&repo_0).commit("op A").block_on()?;
+    let repo_b = random_tx(&repo_a).commit("op B").block_on()?;
+    let repo_c = random_tx(&repo_b).commit("op C").block_on()?;
+    let repo_d = random_tx(&repo_c).commit("op D").block_on()?;
+    let repo_e = random_tx(&repo_b).commit("op E").block_on()?;
+    let repo_f = random_tx(&repo_e).commit("op F").block_on()?;
+    let view_of = |repo: &Arc<ReadonlyRepo>| repo.operation().view_id().hex();
+    let op_entries = list_dir(&op_dir);
+    let all_views = list_dir(&view_dir);
+    assert_eq!(op_entries.len(), 6);
+    assert_eq!(all_views.len(), 6);
+
+    // A, B and C are two days old. D, E and F are new.
+    let now = SystemTime::now();
+    let two_days_ago = now - Duration::from_secs(2 * 86400);
+    let one_day_ago = now - Duration::from_secs(86400);
+    set_op_store_mtime(
+        &repo_path,
+        &[repo_a.operation(), repo_b.operation(), repo_c.operation()],
+        two_days_ago,
+    )?;
+
+    // Nothing is older than the threshold.
+    let three_days_ago = now - Duration::from_secs(3 * 86400);
+    let stats = op_store.trim_views(&[], three_days_ago, false)?;
+    assert_eq!(stats.removed_views, 0);
+    assert_eq!(list_dir(&view_dir), all_views);
+
+    // The new operations D, E and F keep their own views and the views of
+    // their parents C and B. Only A's view is old and unreferenced. A dry run
+    // removes nothing.
+    let stats = op_store.trim_views(&[], one_day_ago, true)?;
+    assert_eq!(stats.removed_views, 1);
+    assert_eq!(list_dir(&view_dir), all_views);
+    let stats = op_store.trim_views(&[], one_day_ago, false)?;
+    assert_eq!(stats.operations, 6);
+    assert_eq!(stats.views, 6);
+    assert_eq!(stats.removed_views, 1);
+    assert!(stats.removed_bytes > 0);
+    let mut expected_views = all_views.clone();
+    expected_views.retain(|name| *name != view_of(&repo_a));
+    assert_eq!(list_dir(&view_dir), expected_views);
+    // Every operation is kept.
+    assert_eq!(list_dir(&op_dir), op_entries);
+
+    // A new view that no operation refers to yet, such as the view of an
+    // operation that another process is writing, is kept.
+    let unreferenced_view = view_dir.join("ab".repeat(64));
+    fs::write(&unreferenced_view, b"")?;
+    let stats = op_store.trim_views(&[], one_day_ago, false)?;
+    assert_eq!(stats.removed_views, 0);
+    assert!(unreferenced_view.exists());
+    fs::remove_file(&unreferenced_view)?;
+
+    // Only the kept operations and their parents are read, not the whole
+    // history: the trim does not read A, an old operation that it doesn't
+    // need.
+    let op_a_path = op_dir.join(repo_a.op_id().hex());
+    let op_a_data = fs::read(&op_a_path)?;
+    let set_op_a_mtime = || {
+        fs::File::options()
+            .write(true)
+            .open(&op_a_path)?
+            .set_modified(two_days_ago)
+    };
+    fs::write(&op_a_path, b"not an operation")?;
+    set_op_a_mtime()?;
+    let stats = op_store.trim_views(&[], one_day_ago, false)?;
+    assert_eq!(stats.removed_views, 0);
+    fs::write(&op_a_path, op_a_data)?;
+    set_op_a_mtime()?;
+
+    // Now everything is old. The listed operation D keeps its view and C's.
+    // An operation that doesn't exist is ignored.
+    set_op_store_mtime(
+        &repo_path,
+        &[repo_d.operation(), repo_e.operation(), repo_f.operation()],
+        two_days_ago,
+    )?;
+    let missing_op_id = OperationId::from_bytes(&[1; 64]);
+    let stats =
+        op_store.trim_views(&[repo_d.op_id().clone(), missing_op_id], one_day_ago, false)?;
+    assert_eq!(stats.removed_views, 3);
+    assert_eq!(
+        list_dir(&view_dir),
+        [view_of(&repo_c), view_of(&repo_d)]
+            .into_iter()
+            .sorted()
+            .collect_vec()
+    );
+    assert_eq!(list_dir(&op_dir), op_entries);
+
+    // Operations without views can still be walked.
+    let ancestors: Vec<Operation> = walk_ancestors(slice::from_ref(repo_f.operation()))
+        .try_collect()
+        .block_on()?;
+    let ancestor_ids = ancestors.iter().map(|op| op.id().clone()).collect_vec();
+    assert_eq!(
+        &ancestor_ids[..4],
+        [
+            repo_f.op_id().clone(),
+            repo_e.op_id().clone(),
+            repo_b.op_id().clone(),
+            repo_a.op_id().clone(),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn test_trim_views_in_flight_transaction() -> TestResult {
+    let settings = stable_op_id_settings();
+    let test_repo = TestRepo::init_with_settings(&settings);
+    let view_dir = test_repo.repo_path().join("op_store").join("views");
+    let repo_0 = test_repo.repo;
+    let op_store: &SimpleOpStore = repo_0.op_store().downcast_ref().unwrap();
+    let random_tx = |repo: &Arc<ReadonlyRepo>| {
+        let mut tx = repo.start_transaction();
+        write_random_commit(tx.repo_mut());
+        tx
+    };
+
+    // A command loads the repo at A, and runs while B and C are published.
+    let repo_a = random_tx(&repo_0).commit("op A").block_on()?;
+    let tx_from_a = random_tx(&repo_a);
+    let repo_b = random_tx(&repo_a).commit("op B").block_on()?;
+    let repo_c = random_tx(&repo_b).commit("op C").block_on()?;
+
+    // A trim with no minimum age keeps the views of the head C and of its
+    // parent B, and removes A's view.
+    let view_a = view_dir.join(repo_a.operation().view_id().hex());
+    let stats = op_store.trim_views(slice::from_ref(repo_c.op_id()), SystemTime::now(), false)?;
+    assert_eq!(stats.removed_views, 1);
+    assert!(!view_a.exists());
+
+    // The command commits D on top of A. Publishing D restores A's view, which
+    // the merge of the concurrent operations C and D reads as their base.
+    let repo_d = tx_from_a.commit("op D").block_on()?;
+    assert!(view_a.exists());
+    let repo_head = repo_d.reload_at_head(None).block_on()?;
+    let mut merged_parents = repo_head.operation().parent_ids().to_vec();
+    merged_parents.sort();
+    let mut expected_parents = vec![repo_c.op_id().clone(), repo_d.op_id().clone()];
+    expected_parents.sort();
+    assert_eq!(merged_parents, expected_parents);
+
+    // A trim can also remove the view that a transaction wrote, before the
+    // transaction publishes it: for example a view identical to an old one.
+    // Publishing restores it.
+    let unpublished = random_tx(&repo_head).write("op E").block_on()?;
+    let view_e = view_dir.join(unpublished.operation().view_id().hex());
+    fs::remove_file(&view_e)?;
+    let repo_e = unpublished.publish().block_on()?;
+    assert!(view_e.exists());
+    let repo_head = repo_e.reload_at_head(None).block_on()?;
+    assert_eq!(repo_head.op_id(), repo_e.op_id());
     Ok(())
 }
 

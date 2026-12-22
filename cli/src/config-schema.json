@@ -491,6 +491,21 @@
                 ]
             }
         },
+        "gc": {
+            "type": "object",
+            "description": "Garbage collection settings",
+            "properties": {
+                "auto-trim-op-views": {
+                    "type": "string",
+                    "description": "Minimum age (such as \"24h\") of the operation views that jj deletes automatically after a command finishes a transaction. Must be at least 1 hour, and at least gc.auto-trim-op-views-interval. Unset disables the automatic trim. See `jj util gc --views-only`."
+                },
+                "auto-trim-op-views-interval": {
+                    "type": "string",
+                    "default": "1h",
+                    "description": "Minimum time between two automatic trims of operation views in a repo"
+                }
+            }
+        },
         "git": {
             "type": "object",
             "description": "Settings for git behavior (when using git backend)",
@@ -569,6 +584,48 @@
                     "enum": ["always", "never", "on-multiple"],
                     "description": "When to prompt user before pushing changes to remote",
                     "default": "never"
+                },
+                "filter": {
+                    "type": "object",
+                    "description": "Settings for gitattributes filter drivers (clean/smudge)",
+                    "properties": {
+                        "enabled": {
+                            "type": "boolean",
+                            "description": "Whether gitattributes filter support is enabled",
+                            "default": false
+                        },
+                        "drivers": {
+                            "type": "object",
+                            "description": "Filter driver definitions keyed by driver name",
+                            "additionalProperties": {
+                                "type": "object",
+                                "description": "A filter driver definition",
+                                "properties": {
+                                    "clean": {
+                                        "description": "Command to run on snapshot (working copy → store). Supports string, array, or {env, command} form. $path is substituted with the repo-relative file path.",
+                                        "oneOf": [
+                                            {"type": "string"},
+                                            {"type": "array", "items": {"type": "string"}},
+                                            {"type": "object", "properties": {"env": {"type": "object", "additionalProperties": {"type": "string"}}, "command": {"type": "array", "items": {"type": "string"}}}, "required": ["command"]}
+                                        ]
+                                    },
+                                    "smudge": {
+                                        "description": "Command to run on update (store → working copy). Supports string, array, or {env, command} form. $path is substituted with the repo-relative file path.",
+                                        "oneOf": [
+                                            {"type": "string"},
+                                            {"type": "array", "items": {"type": "string"}},
+                                            {"type": "object", "properties": {"env": {"type": "object", "additionalProperties": {"type": "string"}}, "command": {"type": "array", "items": {"type": "string"}}}, "required": ["command"]}
+                                        ]
+                                    },
+                                    "required": {
+                                        "type": "boolean",
+                                        "description": "If true, jj fails when the filter command fails. If false, filter failure is a no-op.",
+                                        "default": false
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         },
@@ -1181,6 +1238,11 @@
             "type": "object",
             "description": "Working copy settings",
             "properties": {
+                "checkout-threads": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Number of threads used to read blobs and write files when updating the working copy. Defaults to the number of CPUs available to the process."
+                },
                 "eol-conversion": {
                     "type": "string",
                     "description": "Configuring auto-converting CRLF line endings into LF when you add a file to the backend, and vice versa when it checks out code onto your filesystem.",
