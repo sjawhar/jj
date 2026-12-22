@@ -96,9 +96,13 @@ use jj_working_copy::working_copy::SnapshotStats;
 use pollster::FutureExt as _;
 use tempfile::TempDir;
 
+use crate::recording_index::FreshChangeIds;
+use crate::recording_index::RecordingIndexStore;
 use crate::test_backend::TestBackendFactory;
 
 pub mod git;
+pub mod prefetch_recording;
+pub mod recording_index;
 pub mod test_backend;
 pub mod working_copy;
 mod wrapping_index;
@@ -382,6 +386,19 @@ impl TestRepo {
                 Ok(Box::new(WrappingIndexStore::<false> { inner }))
             }
         })
+    }
+
+    /// Initializes a repository whose index answers from jj's default index
+    /// and records the change ids passed to
+    /// [`Index::note_fresh_change_id()`](jj_core::index::Index::note_fresh_change_id).
+    pub fn init_recording_fresh_change_ids(settings: &UserSettings) -> (Self, FreshChangeIds) {
+        let noted = FreshChangeIds::default();
+        let test_repo =
+            Self::init_with_index_store(TestRepoBackend::Test, settings, &|_, store_path| {
+                let inner = DefaultIndexStore::init(store_path)?;
+                Ok(Box::new(RecordingIndexStore::new(inner, noted.clone())))
+            });
+        (test_repo, noted)
     }
 
     fn init_with_index_store(

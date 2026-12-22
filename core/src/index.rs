@@ -71,6 +71,21 @@ pub trait Index: Send + Sync {
         prefix: &HexPrefix,
     ) -> IndexResult<PrefixResolution<CommitId>>;
 
+    /// Called by revset symbol resolution with every commit-id and change-id
+    /// prefix an expression names, before any of them is resolved, so an index
+    /// whose lookups are remote can fetch them together. The default does
+    /// nothing.
+    ///
+    /// A later lookup of any of these prefixes must return what it would have
+    /// returned without this call.
+    async fn prefetch_prefixes(
+        &self,
+        _commit_prefixes: &[HexPrefix],
+        _change_prefixes: &[HexPrefix],
+    ) -> IndexResult<()> {
+        Ok(())
+    }
+
     /// Returns true if `commit_id` is present in the index. An index whose
     /// [`Index::supports_exact_queries()`] is false may also return true for
     /// a commit that it does not have.
@@ -88,6 +103,14 @@ pub trait Index: Send + Sync {
     fn supports_exact_queries(&self) -> bool {
         false
     }
+
+    /// Called before jj writes a new commit whose change id it drew at random
+    /// for that commit, rather than taking it from another commit. Unless the
+    /// random source was seeded, no commit outside this process carries that
+    /// change id, so an index whose lookups are remote can answer questions
+    /// about the new commit and its change without asking. The default does
+    /// nothing.
+    fn note_fresh_change_id(&self, _change_id: &ChangeId) {}
 
     /// Returns true if `ancestor_id` commit is an ancestor of the
     /// `descendant_id` commit, or if `ancestor_id` equals `descendant_id`.
