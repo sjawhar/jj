@@ -736,6 +736,10 @@ impl Index for DefaultReadonlyIndex {
         Ok(self.has_id_impl(commit_id))
     }
 
+    fn supports_exact_queries(&self) -> bool {
+        true
+    }
+
     async fn is_ancestor(
         &self,
         ancestor_id: &CommitId,
