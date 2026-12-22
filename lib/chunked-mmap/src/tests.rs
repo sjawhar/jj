@@ -140,6 +140,41 @@ fn budget_from_env_child() {
 }
 
 #[test]
+fn pressure_does_not_rescan_unread_mappings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pack");
+    File::create(&path)
+        .unwrap()
+        .set_len(u64::try_from(3 * CHUNK_SIZE).unwrap())
+        .unwrap();
+    run_child(
+        "tests::pressure_does_not_rescan_unread_mappings_child",
+        &path,
+        Some("8m"),
+    );
+}
+
+#[test]
+#[ignore = "run with a private mapping registry"]
+fn pressure_does_not_rescan_unread_mappings_child() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    use crate::registry::RELEASE_CALLS;
+
+    let path = child_file();
+    let unread: Vec<_> = (0..32).map(|_| Mmap::open(&path).unwrap()).collect();
+    let active = Mmap::open(&path).unwrap();
+    let before = RELEASE_CALLS.load(Relaxed);
+    for offset in [0, CHUNK_SIZE, 2 * CHUNK_SIZE, 0] {
+        assert_eq!(active.slice(offset..offset + 1), &[0]);
+        assert!(testing::marked_bytes() <= CHUNK_SIZE);
+    }
+    let calls = RELEASE_CALLS.load(Relaxed) - before;
+    assert!(calls <= 9, "three evictions caused {calls} release calls");
+    drop(unread);
+}
+
+#[test]
 fn rename_between_opens_reads_first_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pack");
