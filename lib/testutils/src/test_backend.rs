@@ -126,6 +126,7 @@ pub struct TestBackend {
     empty_tree_id: TreeId,
     data: Arc<Mutex<TestBackendData>>,
     runtime: Runtime,
+    file_reads_by_file: Mutex<HashMap<(RepoPathBuf, FileId), usize>>,
 }
 
 impl TestBackend {
@@ -141,7 +142,22 @@ impl TestBackend {
             empty_tree_id,
             data,
             runtime,
+            file_reads_by_file: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The number of files read from this backend so far, each read counted,
+    /// so that a test can bound the work an operation does.
+    pub fn file_reads(&self) -> usize {
+        self.file_reads_by_file.lock().unwrap().values().sum()
+    }
+
+    /// Returns how many times each file, by path and id, was read so far.
+    ///
+    /// It counts the reads from this backend, each as [`Self::file_reads`]
+    /// counts it.
+    pub fn file_reads_by_file(&self) -> HashMap<(RepoPathBuf, FileId), usize> {
+        self.file_reads_by_file.lock().unwrap().clone()
     }
 
     fn locked_data(&self) -> MutexGuard<'_, TestBackendData> {
@@ -218,6 +234,12 @@ impl Backend for TestBackend {
         path: &RepoPath,
         id: &FileId,
     ) -> BackendResult<Pin<Box<dyn AsyncRead + Send>>> {
+        *self
+            .file_reads_by_file
+            .lock()
+            .unwrap()
+            .entry((path.to_owned(), id.clone()))
+            .or_default() += 1;
         let path = path.to_owned();
         let id = id.clone();
         self.run_async(move |mut data| {
@@ -239,6 +261,22 @@ impl Backend for TestBackend {
                 }
             }
         })
+        .await
+    }
+
+    async fn file_size(&self, path: &RepoPath, id: &FileId) -> BackendResult<Option<u64>> {
+        let path = path.to_owned();
+        let id = id.clone();
+        self.run_async(
+            move |data| match data.files.get(&path).and_then(|items| items.get(&id)) {
+                None => Err(BackendError::ObjectNotFound {
+                    object_type: "file".to_string(),
+                    hash: id.hex(),
+                    source: Some(format!("at path {path:?}").into()),
+                }),
+                Some(contents) => Ok(Some(contents.len() as u64)),
+            },
+        )
         .await
     }
 
