@@ -1990,14 +1990,12 @@ impl WorkspaceOperationRunner {
         // failures can be ignored. snapshot_working_copy() ensures that the
         // working-copy commit is mutable.
         let maybe_new_wc_commit = if let Some(wc_commit) = &maybe_new_wc_commit
-            && let Ok(immutable_expr) = self
+            && let Ok(immutable_heads) = self
                 .env
-                .resolve_immutable_expression(tx.repo(), self.options.ignore_immutable)
+                .resolve_immutable_heads_expression(tx.repo(), self.options.ignore_immutable)
                 .await
-            && !immutable_expr
-                .intersection(&RevsetExpression::commit(wc_commit.id().clone()))
-                .evaluate(tx.repo())?
-                .is_empty()
+            && immutable_heads
+                .contains_descendant_of(tx.repo(), wc_commit.id())
                 .await?
         {
             let new_wc_commit = tx

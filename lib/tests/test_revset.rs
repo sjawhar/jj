@@ -191,6 +191,90 @@ fn test_rebase_without_roots_does_not_read_immutable_heads() -> TestResult {
 }
 
 #[test]
+fn test_contains_descendant_of_only_filters_descendants() -> TestResult {
+    #[derive(Debug)]
+    struct RecordFilter {
+        unrelated: CommitId,
+        matched: CommitId,
+        unrelated_reads: AtomicUsize,
+    }
+
+    impl RevsetFilterExtension for RecordFilter {
+        fn matches_commit(&self, commit: &Commit) -> bool {
+            if commit.id() == &self.unrelated {
+                self.unrelated_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            commit.id() == &self.matched
+        }
+    }
+
+    let test_repo = TestRepo::init();
+    let mut tx = test_repo.repo.start_transaction();
+    let target = write_random_commit(tx.repo_mut());
+    let descendant = write_random_commit_with_parents(tx.repo_mut(), &[&target]);
+    let unrelated = write_random_commit(tx.repo_mut());
+    let filter = Arc::new(RecordFilter {
+        unrelated: unrelated.id().clone(),
+        matched: descendant.id().clone(),
+        unrelated_reads: AtomicUsize::new(0),
+    });
+    let heads = RevsetExpression::filter(RevsetFilterPredicate::Extension(filter.clone()));
+    assert!(
+        !heads
+            .ancestors()
+            .intersection(&RevsetExpression::commit(target.id().clone()))
+            .evaluate(tx.repo())?
+            .is_empty()
+            .block_on()?
+    );
+    assert!(filter.unrelated_reads.swap(0, Ordering::Relaxed) > 0);
+    assert!(
+        heads
+            .contains_descendant_of(tx.repo(), target.id())
+            .block_on()?
+    );
+    assert_eq!(filter.unrelated_reads.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[test]
+fn test_contains_descendant_of_includes_hidden_heads() -> TestResult {
+    let test_repo = TestRepo::init();
+    let mut tx = test_repo.repo.start_transaction();
+    let target = write_random_commit(tx.repo_mut());
+    let descendant = write_random_commit_with_parents(tx.repo_mut(), &[&target]);
+    tx.repo_mut().remove_head(descendant.id());
+    assert!(!tx.repo().view().heads().contains(descendant.id()));
+
+    let heads = RevsetExpression::commit(descendant.id().clone());
+    assert!(
+        heads
+            .contains_descendant_of(tx.repo(), target.id())
+            .block_on()?
+    );
+    assert!(
+        heads
+            .contains_descendant_of(tx.repo(), descendant.id())
+            .block_on()?
+    );
+    let unrelated = write_random_commit(tx.repo_mut());
+    assert!(
+        !heads
+            .contains_descendant_of(tx.repo(), unrelated.id())
+            .block_on()?
+    );
+    // This predicate would match the hidden commit if the search candidates
+    // incorrectly made that commit visible to the heads expression.
+    let visible_children = RevsetExpression::filter(RevsetFilterPredicate::ParentCount(1..2));
+    assert!(
+        !visible_children
+            .contains_descendant_of(tx.repo(), descendant.id())
+            .block_on()?
+    );
+    Ok(())
+}
+
+#[test]
 fn test_resolve_symbol_empty_string() -> TestResult {
     let test_repo = TestRepo::init();
     let repo = &test_repo.repo;

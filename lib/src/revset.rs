@@ -31,6 +31,7 @@ use jiff::ZonedDateTime;
 use jj_core::backend::BackendError;
 use jj_core::backend::CommitId;
 use jj_core::fileset_backend::FilesetExpression;
+use jj_core::index::IndexError;
 use jj_core::index::MutableIndex;
 use jj_core::index::ResolvedChangeTargets;
 use jj_core::object_id::HexPrefix;
@@ -821,6 +822,31 @@ impl ResolvedRevsetExpression {
     ) -> Result<Box<dyn Revset>, RevsetEvaluationError> {
         let expr = optimize(self).to_backend_expression(repo);
         repo.index().evaluate_revset(&expr, repo.store())
+    }
+
+    /// Tests whether the set contains `commit` or one of its descendants.
+    ///
+    /// The candidate range includes hidden commits, so restricting the
+    /// expensive predicates to this range does not change the answer.
+    pub async fn contains_descendant_of(
+        self: &Arc<Self>,
+        repo: &dyn Repo,
+        commit: &CommitId,
+    ) -> Result<bool, RevsetEvaluationError> {
+        let candidate = Self::commit(commit.clone());
+        // Search candidates are not references from the heads expression.
+        // Keep them from making hidden commits visible inside its filters.
+        let scoped = self.within_visibility(repo);
+        let expression = match repo.index().all_heads_for_gc() {
+            Ok(heads) => candidate
+                .dag_range_to(&Self::commits(heads.collect()))
+                .intersection(&Arc::new(Self::AsFilter(scoped))),
+            Err(IndexError::AllHeadsForGcUnsupported) => {
+                scoped.ancestors().intersection(&candidate)
+            }
+            Err(err) => return Err(RevsetEvaluationError::Other(Box::new(err))),
+        };
+        Ok(!expression.evaluate(repo)?.is_empty().await?)
     }
 
     /// Evaluates this expression without optimizing it.
