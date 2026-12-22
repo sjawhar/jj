@@ -36,13 +36,11 @@ use jj_core::backend;
 use jj_core::backend::Backend;
 use jj_core::backend::BackendInitError;
 use jj_core::backend::BackendLoadError;
-use jj_core::backend::BackendResult;
 use jj_core::backend::ChangeId;
 use jj_core::backend::CommitId;
 use jj_core::backend::CopyHistory;
 use jj_core::backend::CopyId;
 use jj_core::backend::FileId;
-use jj_core::backend::MergedTreeValue;
 use jj_core::backend::MillisSinceEpoch;
 use jj_core::backend::Signature;
 use jj_core::backend::Timestamp;
@@ -66,14 +64,10 @@ use jj_git_backend::git_backend::GitBackend;
 use jj_git_backend::secret_backend::SecretBackend;
 use jj_lib::commit_builder::CommitBuilder;
 use jj_lib::default_backend_factories::default_backend_factories;
-use jj_lib::default_backend_factories::default_index_store_initializer;
 use jj_lib::default_backend_factories::default_store_initializers;
 use jj_lib::default_backend_factories::default_working_copy_factories;
 use jj_lib::default_backend_factories::default_workspace_loader_factory;
 use jj_lib::default_backend_factories::git_backend_settings;
-use jj_lib::default_index::DefaultIndexStore;
-use jj_lib::merge::SameChange;
-use jj_lib::op_store::RefTarget;
 use jj_lib::repo::MutableRepo;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo;
@@ -82,7 +76,6 @@ use jj_lib::revset::RevsetExpression;
 use jj_lib::rewrite::RebaseOptions;
 use jj_lib::rewrite::RebasedCommit;
 use jj_lib::signing_factory::signer_from_settings;
-use jj_lib::store_factories::IndexStoreInitializer;
 use jj_lib::store_factories::StoreFactories;
 use jj_lib::store_factories::StoreInitializers;
 use jj_lib::transaction::Transaction;
@@ -99,9 +92,9 @@ use tempfile::TempDir;
 use crate::test_backend::TestBackendFactory;
 
 pub mod git;
+pub mod prefetch_recording;
 pub mod test_backend;
 pub mod working_copy;
-mod wrapping_index;
 
 /// Convenient return type for test functions.
 pub type TestResult<T = ()> = eyre::Result<T>;
@@ -192,22 +185,6 @@ pub fn user_settings() -> UserSettings {
 /// Creates new immutable settings object from the given config.
 pub fn user_settings_from_config(config: StackedConfig) -> UserSettings {
     UserSettings::from_config_and_home_dir(config, None).unwrap()
-}
-
-/// Returns settings like [`user_settings()`] with `merge.same-change` set to
-/// `same_change`.
-pub fn settings_with_same_change(same_change: SameChange) -> UserSettings {
-    let mut config = base_user_config();
-    let mut layer = ConfigLayer::empty(ConfigSource::User);
-    let same_change_str = match same_change {
-        SameChange::Keep => "keep",
-        SameChange::Accept => "accept",
-    };
-    layer
-        .set_value("merge.same-change", same_change_str)
-        .unwrap();
-    config.add_layer(layer);
-    user_settings_from_config(config)
 }
 
 /// Creates [`SnapshotOptions`] for use in tests.
@@ -365,30 +342,6 @@ impl TestRepo {
         backend: TestRepoBackend,
         settings: &UserSettings,
     ) -> Self {
-        Self::init_with_index_store(backend, settings, default_index_store_initializer())
-    }
-
-    /// Initializes a repository whose index is of a type other than jj's
-    /// default one. It answers from the default index. It declares exact
-    /// queries (`Index::supports_exact_queries()`) when `exact` is set, and
-    /// otherwise keeps the trait's default answer.
-    pub fn init_with_wrapping_index(settings: &UserSettings, exact: bool) -> Self {
-        use wrapping_index::WrappingIndexStore;
-        Self::init_with_index_store(TestRepoBackend::Test, settings, &|_, store_path| {
-            let inner = DefaultIndexStore::init(store_path)?;
-            if exact {
-                Ok(Box::new(WrappingIndexStore::<true> { inner }))
-            } else {
-                Ok(Box::new(WrappingIndexStore::<false> { inner }))
-            }
-        })
-    }
-
-    fn init_with_index_store(
-        backend: TestRepoBackend,
-        settings: &UserSettings,
-        index_store_initializer: &IndexStoreInitializer<'_>,
-    ) -> Self {
         let env = TestEnvironment::init();
 
         let repo_dir = env.root().join("repo");
@@ -396,7 +349,6 @@ impl TestRepo {
 
         let store_initializers = StoreInitializers {
             backend: &|settings, store_path| backend.init_backend(&env, settings, store_path),
-            index_store: index_store_initializer,
             ..default_store_initializers()
         };
         let repo = store_initializers
@@ -527,29 +479,6 @@ impl TestWorkspace {
         let (tree, _stats) = self.snapshot_with_options(&empty_snapshot_options())?;
         Ok(tree)
     }
-}
-
-/// Commits an operation whose view has no per-workspace Git HEADs, modeling
-/// the loss a jj-lib too old to know the view's `git_heads` field inflicts:
-/// every workspace it cannot round-trip through the deprecated single
-/// `git_head` field (i.e. every workspace but the default one) loses its
-/// recorded target, while `wc_commit_ids` survives.
-///
-/// `repo_path` is the workspace's `.jj/repo` directory.
-pub fn strip_git_heads_from_head_view(repo_path: &Path) {
-    let settings = user_settings();
-    let loader = default_backend_factories()
-        .load_repo(&settings, repo_path)
-        .unwrap();
-    let repo = loader.load_at_head(None).block_on().unwrap();
-    let workspaces = repo.view().wc_commit_ids().keys().cloned().collect_vec();
-    let mut tx = repo.start_transaction();
-    for name in &workspaces {
-        tx.repo_mut().set_git_head_target(name, RefTarget::absent());
-    }
-    tx.commit("strip git heads (simulated old client)")
-        .block_on()
-        .unwrap();
 }
 
 pub fn commit_transactions(txs: Vec<Transaction>) -> Arc<ReadonlyRepo> {
@@ -848,7 +777,7 @@ pub fn commit_with_tree(store: &Arc<Store>, tree: MergedTree) -> Commit {
         predecessors: vec![],
         root_tree,
         conflict_labels: conflict_labels.into_merge(),
-        change_id: ChangeId::from_hex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        change_id: ChangeId::from_hex("abcd"),
         description: "description".to_string(),
         author: signature.clone(),
         committer: signature,
@@ -1146,75 +1075,4 @@ pub fn check_strict_utf8_fs(dir: &Path) -> bool {
         .prefix(OsStr::from_bytes(b"strict-utf8-\xe0-"))
         .tempfile_in(dir);
     test_file_invalid.is_err()
-}
-
-/// Writes overrides over a base tree as jj 0.46's `MergedTreeBuilder` did,
-/// which the merge-rule tests were written against. An override with more
-/// sides than the base tree pads the base tree's terms with the empty tree,
-/// and a conflicted override with fewer sides with absent terms, to as many
-/// sides; jj 0.48's builder refuses such an override instead. `write_tree()`
-/// resolves the whole result, where jj 0.48's resolves only the overrides.
-pub struct PaddedTreeBuilder {
-    base_tree: MergedTree,
-    overrides: Vec<(RepoPathBuf, MergedTreeValue)>,
-}
-
-impl PaddedTreeBuilder {
-    /// A builder over `base_tree`.
-    pub fn new(base_tree: MergedTree) -> Self {
-        Self {
-            base_tree,
-            overrides: vec![],
-        }
-    }
-
-    /// Sets `path` to `value`, or removes it where `value` is `None`.
-    pub fn set_or_remove(&mut self, path: RepoPathBuf, value: Option<TreeValue>) {
-        self.overrides.push((path, Merge::resolved(value)));
-    }
-
-    /// Sets `path` to `values`, a conflict of any number of sides.
-    pub fn set_or_remove_merge(&mut self, path: RepoPathBuf, values: MergedTreeValue) {
-        self.overrides.push((path, values));
-    }
-
-    /// Writes the trees, then resolves the result's conflicts.
-    pub async fn write_tree(self) -> BackendResult<MergedTree> {
-        let tree = self.write_tree_no_resolve().await?;
-        if tree.has_conflict() {
-            tree.resolve().await
-        } else {
-            Ok(tree)
-        }
-    }
-
-    /// Writes the trees without resolving any conflict.
-    pub async fn write_tree_no_resolve(self) -> BackendResult<MergedTree> {
-        let store = self.base_tree.store().clone();
-        let base_sides = self.base_tree.tree_ids().num_sides();
-        let num_sides = self
-            .overrides
-            .iter()
-            .map(|(_, values)| values.num_sides())
-            .chain([base_sides])
-            .max()
-            .unwrap();
-        let labels = if num_sides == base_sides {
-            self.base_tree.labels().clone()
-        } else {
-            ConflictLabels::unlabeled()
-        };
-        let mut tree_ids = self.base_tree.tree_ids().clone();
-        tree_ids.pad_to(num_sides, store.empty_tree_id());
-        let mut builder = MergedTreeBuilder::new(MergedTree::new(store, tree_ids, labels));
-        for (path, mut values) in self.overrides {
-            if !values.is_resolved() {
-                values.pad_to(num_sides, &None);
-            }
-            builder
-                .set_or_remove_merge(path, values)
-                .expect("the base and the overrides have the same number of sides");
-        }
-        builder.write_tree_no_resolve().await
-    }
 }
