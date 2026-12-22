@@ -5760,3 +5760,88 @@ fn test_revset_containing_fn() -> TestResult {
     assert!(revset_has_commit(commit_d.id()).block_on()?);
     Ok(())
 }
+
+#[test]
+fn test_rebase_checks_only_immutable_heads_reachable_from_roots() -> TestResult {
+    #[derive(Debug)]
+    struct Policy {
+        protected: CommitId,
+        unrelated: CommitId,
+        unrelated_reads: AtomicUsize,
+    }
+
+    impl jj_core::revset_backend::RevsetFilterExtension for Policy {
+        fn matches_commit(&self, commit: &Commit) -> bool {
+            if commit.id() == &self.unrelated {
+                self.unrelated_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            commit.id() == &self.protected
+        }
+    }
+
+    let test_repo = TestRepo::init();
+    let mut tx = test_repo.repo.start_transaction();
+    let root = write_random_commit(tx.repo_mut());
+    let protected = write_random_commit_with_parents(tx.repo_mut(), &[&root]);
+    let head = write_random_commit_with_parents(tx.repo_mut(), &[&protected]);
+    let mutable = write_random_commit_with_parents(tx.repo_mut(), &[&root]);
+    let unrelated = write_random_commit(tx.repo_mut());
+    let policy = Arc::new(Policy {
+        protected: head.id().clone(),
+        unrelated: unrelated.id().clone(),
+        unrelated_reads: AtomicUsize::new(0),
+    });
+    let immutable =
+        RevsetExpression::filter(RevsetFilterPredicate::Extension(policy.clone())).ancestors();
+    let selected = tx
+        .repo()
+        .find_descendants_for_rebase(vec![root.id().clone()], &immutable)
+        .block_on()?;
+    assert_eq!(
+        selected.iter().map(Commit::id).collect_vec(),
+        [mutable.id()]
+    );
+    assert_eq!(
+        policy.unrelated_reads.load(Ordering::Relaxed),
+        0,
+        "rebase evaluated the immutable policy outside its possible descendants"
+    );
+
+    // A hidden descendant is not visible to a content predicate unless the
+    // policy names it. When named, it still protects its ancestors.
+    let hidden = write_random_commit_with_parents(tx.repo_mut(), &[&mutable]);
+    tx.repo_mut().remove_head(hidden.id());
+    tx.repo_mut()
+        .add_heads(std::slice::from_ref(&mutable))
+        .block_on()?;
+    assert!(!tx.repo().view().heads().contains(hidden.id()));
+    let hidden_policy = Arc::new(Policy {
+        protected: hidden.id().clone(),
+        unrelated: unrelated.id().clone(),
+        unrelated_reads: AtomicUsize::new(0),
+    });
+    let hidden_predicate =
+        RevsetExpression::filter(RevsetFilterPredicate::Extension(hidden_policy));
+    let selected = tx
+        .repo()
+        .find_descendants_for_rebase(
+            vec![root.id().clone()],
+            &RevsetExpression::commit(head.id().clone())
+                .union(&hidden_predicate)
+                .ancestors(),
+        )
+        .block_on()?;
+    assert_eq!(
+        selected.iter().map(Commit::id).collect_vec(),
+        [mutable.id()]
+    );
+    let selected = tx
+        .repo()
+        .find_descendants_for_rebase(
+            vec![root.id().clone()],
+            &RevsetExpression::commits(vec![head.id().clone(), hidden.id().clone()]).ancestors(),
+        )
+        .block_on()?;
+    assert!(selected.is_empty());
+    Ok(())
+}
