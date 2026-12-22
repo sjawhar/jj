@@ -2680,6 +2680,8 @@ mod tests {
     use jj_lib::template_parser::TemplateAliasesMap;
     use testutils::TestRepoBackend;
     use testutils::TestWorkspace;
+    use testutils::prefetch_recording::Prefetch;
+    use testutils::prefetch_recording::PrefetchRecordingRepo;
     use testutils::repo_path_buf;
 
     use super::*;
@@ -2743,6 +2745,10 @@ mod tests {
         }
 
         fn new_language(&self) -> CommitTemplateLanguage<'_> {
+            self.new_language_with_repo(self.test_workspace.repo.as_ref())
+        }
+
+        fn new_language_with_repo<'a>(&'a self, repo: &'a dyn Repo) -> CommitTemplateLanguage<'a> {
             let revset_parse_context = RevsetParseContext {
                 aliases_map: &self.revset_aliases_map,
                 local_variables: HashMap::new(),
@@ -2757,7 +2763,7 @@ mod tests {
                 }),
             };
             let mut language = CommitTemplateLanguage::new(
-                self.test_workspace.repo.as_ref(),
+                repo,
                 &self.path_converter,
                 self.test_workspace.workspace.workspace_name(),
                 revset_parse_context,
@@ -3011,6 +3017,42 @@ mod tests {
             env.render_ok("json(self)", &repo_path_buf("dir/file")), @r#""dir/file""#);
         insta::assert_snapshot!(
             env.render_ok("json(self)", &None::<RepoPathBuf>), @"null");
+    }
+
+    #[test]
+    fn test_commit_contained_in_prefetches_prefixes() {
+        let env = CommitTemplateTestEnv::init();
+        let repo = env.test_workspace.repo.as_ref();
+        let workspace_name = env.test_workspace.workspace.workspace_name();
+        let wc_commit_id = repo.view().get_wc_commit_id(workspace_name).unwrap();
+        let wc_commit = repo.store().get_commit(wc_commit_id).unwrap();
+        let recording_repo = PrefetchRecordingRepo::new(repo);
+
+        let commit_prefix = wc_commit.id().hex()[..12].to_owned();
+        let change_prefix = wc_commit.change_id().reverse_hex()[..12].to_owned();
+        let root_prefix = repo.store().root_commit_id().hex()[..12].to_owned();
+        let text = format!(
+            r#"self.contained_in("{commit_prefix} | {change_prefix} | commit_id({root_prefix})")"#
+        );
+        let language = env.new_language_with_repo(&recording_repo);
+        let template: TemplateRenderer<'_, Commit> = template_builder::parse(
+            &language,
+            &mut TemplateDiagnostics::new(),
+            &text,
+            &env.template_aliases_map,
+        )
+        .unwrap();
+
+        // A literal revset is resolved when the template is built.
+        assert_eq!(
+            recording_repo.take_prefetches(),
+            vec![Prefetch {
+                commit_prefixes: [commit_prefix, root_prefix].into_iter().sorted().collect(),
+                change_prefixes: vec![change_prefix],
+            }]
+        );
+        insta::assert_snapshot!(
+            BString::from(template.format_plain_text(&wc_commit)), @"true");
     }
 
     #[test]
