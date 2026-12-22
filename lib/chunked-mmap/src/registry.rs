@@ -33,6 +33,7 @@ use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::Relaxed;
@@ -63,6 +64,9 @@ static LIMIT_FOR_TESTS: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// range that is no longer mapped can do.
 static FAILED_RELEASES: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+pub(crate) static RELEASE_CALLS: AtomicU64 = AtomicU64::new(0);
+
 /// One file's mapping, as the registry sees it.
 pub(crate) struct Mapping {
     pub(crate) ptr: NonNull<u8>,
@@ -72,6 +76,8 @@ pub(crate) struct Mapping {
     file: (u64, u64),
     /// For each chunk, the epoch of its latest mark, or 0.
     marks: Box<[AtomicU64]>,
+    /// A read may have faulted in pages outside the marked range.
+    needs_unmarked_sweep: AtomicBool,
 }
 
 // SAFETY: the mapping is read-only memory that stays mapped while the mapping
@@ -89,6 +95,10 @@ impl Mapping {
     }
 
     pub(crate) fn mark(&self, range: Range<usize>) {
+        // Record even a read_from() callback that consumed nothing after
+        // looking at bytes. A pressure sweep clears the flag before releasing
+        // pages so a concurrent read can request the next sweep.
+        self.needs_unmarked_sweep.store(true, Relaxed);
         let end = range.end.min(self.len);
         if range.start >= end {
             return;
@@ -157,17 +167,19 @@ impl Registry {
         if mapping.marks[chunk].swap(epoch, Relaxed) == 0 {
             self.marked_bytes += mapping.chunk_len(chunk);
             if self.marked_bytes > limit() {
-                self.release();
+                self.release(false);
             }
         }
     }
 
-    /// Releases every chunk that no read has marked since it was mapped or
-    /// last released, then the least recently marked chunks until the marked
-    /// bytes are within the budget.
-    fn release(&mut self) {
+    /// Releases unmarked ranges in mappings read since the last sweep, then
+    /// the least recently marked chunks until marked bytes are within budget.
+    fn release(&mut self, sweep_all: bool) {
         for mapping in &self.mappings {
-            mapping.release_unmarked();
+            if sweep_all || mapping.needs_unmarked_sweep.load(Relaxed) {
+                mapping.needs_unmarked_sweep.store(false, Relaxed);
+                mapping.release_unmarked();
+            }
         }
         let limit = limit();
         while self.marked_bytes > limit {
@@ -212,6 +224,8 @@ fn lock() -> MutexGuard<'static, Registry> {
 /// Drops the resident pages of `len` bytes from `ptr`, inside a registered
 /// mapping. The next read faults them back in from the file.
 fn release((ptr, len): (*mut u8, usize)) {
+    #[cfg(test)]
+    RELEASE_CALLS.fetch_add(1, Relaxed);
     // SAFETY: the range is part of a registered mapping, which stays mapped
     // while the caller holds the registry's lock. Its pages are clean pages of
     // a private read-only file mapping, so dropping them changes no byte that
@@ -234,6 +248,7 @@ pub(crate) fn register(
         len,
         chunk_size,
         file,
+        needs_unmarked_sweep: AtomicBool::new(false),
         marks: (0..len.div_ceil(chunk_size))
             .map(|_| AtomicU64::new(0))
             .collect(),
@@ -314,7 +329,7 @@ pub(crate) fn marked_bytes() -> usize {
 }
 
 pub(crate) fn release_now() {
-    lock().release();
+    lock().release(true);
 }
 
 /// Forgets every mark without releasing a chunk, as if no read had marked
