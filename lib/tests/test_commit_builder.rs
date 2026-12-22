@@ -416,6 +416,115 @@ fn test_rewrite_to_identical_commit(backend: TestRepoBackend) -> TestResult {
     Ok(())
 }
 
+#[test_case(true ; "index declares exact queries")]
+#[test_case(false ; "index does not declare exact queries")]
+fn test_rewrite_to_identical_commit_with_custom_index(exact: bool) -> TestResult {
+    let timestamp = "2001-02-03T04:05:06+07:00";
+    let settings = testutils::user_settings_from_config(config_with_commit_timestamp(timestamp));
+    let test_repo = TestRepo::init_with_wrapping_index(&settings, exact);
+    let repo = test_repo.repo;
+    let store = repo.store();
+
+    let mut tx = repo.start_transaction();
+    let commit1 = tx
+        .repo_mut()
+        .new_commit(
+            vec![store.root_commit_id().clone()],
+            store.empty_merged_tree(),
+        )
+        .write_unwrap();
+    let repo = tx.commit("test").block_on()?;
+
+    let mut tx = repo.start_transaction();
+    let mut builder = tx.repo_mut().rewrite_commit(&commit1).block_on().detach();
+    builder.set_predecessors(vec![]);
+    let result = builder.write(tx.repo_mut()).block_on();
+    if exact {
+        // The index can say that the commit exists, so writing it as new is
+        // refused, as it is with jj's default index.
+        assert_matches!(
+            result,
+            Err(BackendError::Other(err)) if err.to_string().contains("already exists")
+        );
+    } else {
+        // The index does not declare exact queries, so write() does not check.
+        assert_eq!(result?, commit1);
+    }
+    Ok(())
+}
+
+#[test_case(TestRepoBackend::Simple ; "simple backend")]
+#[test_case(TestRepoBackend::Git ; "git backend")]
+fn test_rewrite_to_identical_commit_after_undo(backend: TestRepoBackend) -> TestResult {
+    // The commit timestamp is fixed, so redoing a rewrite re-creates the same
+    // commit. That also happens in practice if a rewrite is undone and retried
+    // within the same second, since the Git backend stores commit timestamps
+    // with one-second resolution.
+    let timestamp = "2001-02-03T04:05:06+07:00";
+    let settings = testutils::user_settings_from_config(config_with_commit_timestamp(timestamp));
+    let test_repo = TestRepo::init_with_backend_and_settings(backend, &settings);
+    let repo = test_repo.repo;
+    let store = repo.store();
+
+    let mut tx = repo.start_transaction();
+    let commit1 = tx
+        .repo_mut()
+        .new_commit(
+            vec![store.root_commit_id().clone()],
+            store.empty_merged_tree(),
+        )
+        .write_unwrap();
+    let repo = tx.commit("test").block_on()?;
+    let base_view = repo.operation().view().block_on()?.store_view().clone();
+
+    let mut tx = repo.start_transaction();
+    let rewritten1 = tx
+        .repo_mut()
+        .rewrite_commit(&commit1)
+        .block_on()
+        .set_description("rewritten")
+        .write_unwrap();
+    tx.repo_mut().rebase_descendants().block_on()?;
+    let repo = tx.commit("test").block_on()?;
+
+    // Undo the rewrite. The rewritten commit is no longer visible, but it is
+    // still known to the index.
+    let mut tx = repo.start_transaction();
+    tx.repo_mut().set_view(base_view);
+    let repo = tx.commit("test").block_on()?;
+    assert!(!repo.view().heads().contains(rewritten1.id()));
+    assert!(repo.index().has_id(rewritten1.id()).block_on().unwrap());
+
+    // Redoing the rewrite re-creates the same commit. That should be allowed
+    // because the operation history already records the same rewrite, so no
+    // edge is added to the predecessors graph.
+    let mut tx = repo.start_transaction();
+    let rewritten2 = tx
+        .repo_mut()
+        .rewrite_commit(&commit1)
+        .block_on()
+        .set_description("rewritten")
+        .write_unwrap();
+    assert_eq!(rewritten2.id(), rewritten1.id());
+    tx.repo_mut().rebase_descendants().block_on()?;
+    let duplicate = tx
+        .repo_mut()
+        .rewrite_commit(&commit1)
+        .block_on()
+        .set_description("rewritten")
+        .write()
+        .block_on();
+    assert_matches!(duplicate, Err(BackendError::Other(_)));
+    let repo = tx.commit("test").block_on()?;
+    assert!(repo.view().heads().contains(rewritten1.id()));
+    assert!(
+        repo.operation()
+            .predecessors_for_commit(rewritten1.id())
+            .is_none()
+    );
+    Ok(())
+}
+
 #[test_case(TestRepoBackend::Simple ; "simple backend")]
 // #[test_case(TestRepoBackend::Git ; "git backend")]
 fn test_commit_builder_descendants(backend: TestRepoBackend) -> TestResult {
@@ -464,5 +573,87 @@ fn test_commit_builder_descendants(backend: TestRepoBackend) -> TestResult {
     let rebase_map =
         rebase_descendants_with_options_return_map(tx.repo_mut(), &RebaseOptions::default());
     assert!(rebase_map.is_empty());
+    Ok(())
+}
+
+#[test]
+fn test_write_notes_fresh_change_id() -> TestResult {
+    // The test settings seed the random source (`debug.randomness-seed`); jj
+    // notes a drawn change id all the same, and the index decides what a
+    // seeded draw is worth.
+    let (test_repo, noted) = TestRepo::init_recording_fresh_change_ids(&testutils::user_settings());
+    let repo = &test_repo.repo;
+    let root_commit_id = repo.store().root_commit_id().clone();
+    let take_noted = || std::mem::take(&mut *noted.lock().unwrap());
+
+    // A new commit's change id is drawn for it.
+    let mut tx = repo.start_transaction();
+    let commit1 = tx
+        .repo_mut()
+        .new_commit(
+            vec![root_commit_id.clone()],
+            repo.store().empty_merged_tree(),
+        )
+        .write_unwrap();
+    assert_eq!(take_noted(), vec![commit1.change_id().clone()]);
+
+    // A rewrite keeps the change id it was given.
+    let commit2 = tx
+        .repo_mut()
+        .rewrite_commit(&commit1)
+        .block_on()
+        .set_description("rewritten")
+        .write_unwrap();
+    assert_eq!(commit2.change_id(), commit1.change_id());
+    assert_eq!(take_noted(), vec![]);
+
+    // A rewrite that draws a new change id, attached and detached.
+    let commit3 = tx
+        .repo_mut()
+        .rewrite_commit(&commit2)
+        .block_on()
+        .clear_rewrite_source()
+        .generate_new_change_id()
+        .write_unwrap();
+    assert_ne!(commit3.change_id(), commit2.change_id());
+    assert_eq!(take_noted(), vec![commit3.change_id().clone()]);
+    let mut detached = tx.repo_mut().rewrite_commit(&commit3).block_on().detach();
+    detached.clear_rewrite_source();
+    detached.generate_new_change_id();
+    let commit4 = detached.write(tx.repo_mut()).block_on()?;
+    assert_ne!(commit4.change_id(), commit3.change_id());
+    assert_eq!(take_noted(), vec![commit4.change_id().clone()]);
+
+    // A change id set by the caller was not drawn, nor is a drawn one the
+    // caller replaced, but one drawn after it is.
+    let given = ChangeId::new(vec![7; 16]);
+    let commit5 = tx
+        .repo_mut()
+        .new_commit(
+            vec![root_commit_id.clone()],
+            repo.store().empty_merged_tree(),
+        )
+        .set_change_id(given.clone())
+        .write_unwrap();
+    assert_eq!(commit5.change_id(), &given);
+    assert_eq!(take_noted(), vec![]);
+    let commit6 = tx
+        .repo_mut()
+        .new_commit(vec![root_commit_id], repo.store().empty_merged_tree())
+        .set_change_id(given.clone())
+        .generate_new_change_id()
+        .write_unwrap();
+    assert_ne!(commit6.change_id(), &given);
+    assert_eq!(take_noted(), vec![commit6.change_id().clone()]);
+
+    // A commit written without being made visible is not noted.
+    tx.repo_mut()
+        .new_commit(vec![commit6.id().clone()], repo.store().empty_merged_tree())
+        .detach()
+        .write_hidden()
+        .block_on()?;
+    assert_eq!(take_noted(), vec![]);
+    tx.repo_mut().rebase_descendants().block_on()?;
+    tx.commit("test").block_on()?;
     Ok(())
 }
