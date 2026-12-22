@@ -2894,8 +2894,9 @@ fn test_export_refs_worktree_head_changed() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn test_export_refs_worktree_no_detach() -> TestResult {
+#[test_case(false; "available object")]
+#[test_case(true; "missing object")]
+fn test_export_refs_worktree_no_detach(missing_object: bool) -> TestResult {
     let test_workspace = TestWorkspace::init_colocated_git();
     let repo = &test_workspace.repo;
     let git_repo = get_git_repo(repo);
@@ -2929,6 +2930,14 @@ fn test_export_refs_worktree_no_detach() -> TestResult {
         "other-branch".as_ref(),
         RefTarget::normal(new_commit.id().clone()),
     );
+    if missing_object {
+        // A change to another branch does not require peeling this HEAD's
+        // target. Leave the symbolic HEAD and the ref itself in place.
+        std::fs::write(
+            git_repo.common_dir().join("refs/heads/wt-branch"),
+            format!("{}\n", "1".repeat(commit1.as_bytes().len() * 2)),
+        )?;
+    }
     let stats = git::export_refs(mut_repo)?;
     assert!(stats.failed_bookmarks.is_empty());
     assert!(stats.failed_tags.is_empty());
