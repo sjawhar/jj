@@ -19,6 +19,20 @@ pub use jj_core_proc_macros::ContentHash;
 pub trait ContentHash {
     /// Update the hasher state with this object's content
     fn hash(&self, state: &mut impl DigestUpdate);
+
+    /// Updates the hasher state with the content of each of `values` in order.
+    ///
+    /// The state is updated as [`Self::hash`] of each value updates it. A type
+    /// whose content is its bytes, as `u8`'s is, gives the state all of them at
+    /// once.
+    fn hash_slice(values: &[Self], state: &mut impl DigestUpdate)
+    where
+        Self: Sized,
+    {
+        for value in values {
+            value.hash(state);
+        }
+    }
 }
 
 /// The 512-bit BLAKE2b content hash
@@ -62,6 +76,10 @@ impl ContentHash for u8 {
     fn hash(&self, state: &mut impl DigestUpdate) {
         state.update(&[*self]);
     }
+
+    fn hash_slice(values: &[Self], state: &mut impl DigestUpdate) {
+        state.update(values);
+    }
 }
 
 impl ContentHash for u32 {
@@ -88,13 +106,10 @@ impl ContentHash for i64 {
     }
 }
 
-// TODO: Specialize for [u8] once specialization exists
 impl<T: ContentHash> ContentHash for [T] {
     fn hash(&self, state: &mut impl DigestUpdate) {
         state.update(&(self.len() as u64).to_le_bytes());
-        for x in self {
-            x.hash(state);
-        }
+        T::hash_slice(self, state);
     }
 }
 

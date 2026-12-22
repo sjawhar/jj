@@ -343,7 +343,29 @@ impl WorkspaceEnvironment {
         } else {
             self.immutable_expression()
         };
+        self.resolve_immutable_revset(repo, &immutable_expression)
+            .await
+    }
 
+    /// Resolves the heads of the effective immutable set.
+    pub async fn resolve_immutable_heads_expression(
+        &self,
+        repo: &dyn Repo,
+        ignore_immutable: bool,
+    ) -> Result<Arc<ResolvedRevsetExpression>, RunnerError> {
+        let heads = if ignore_immutable {
+            UserRevsetExpression::root()
+        } else {
+            self.immutable_heads_expression().clone()
+        };
+        self.resolve_immutable_revset(repo, &heads).await
+    }
+
+    async fn resolve_immutable_revset(
+        &self,
+        repo: &dyn Repo,
+        immutable_expression: &Arc<UserRevsetExpression>,
+    ) -> Result<Arc<ResolvedRevsetExpression>, RunnerError> {
         // Not using self.id_prefix_context() because the disambiguation data
         // must not be calculated and cached against arbitrary repo. It's also
         // unlikely that the immutable expression contains short hashes.

@@ -1,0 +1,291 @@
+name: Build sami branch
+# `legion gh` finds a dispatch's run by the request_id in its title after a lost answer.
+run-name: ${{ inputs.request_id && format('{0} · {1}', github.workflow, inputs.request_id) || '' }}
+
+on:
+  push:
+    branches:
+      - sami
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: The id `legion gh` gives a dispatch, which this run's title carries; leave it empty
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  version:
+    name: Compute version
+    if: github.repository == 'sjawhar/jj'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      timestamp: ${{ steps.version.outputs.timestamp }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: sjawhar/.github/.github/actions/sami-version@5fdb5896f557e98655dd1d11d16d6bb776e4df74 # v1
+        id: version
+        with:
+          source: cargo
+
+  build-linux:
+    name: Build ${{ matrix.build }}
+    if: github.repository == 'sjawhar/jj'
+    needs: version
+    # Replaces the workflow-level permissions for this job.
+    permissions:
+      contents: read # checkout
+      id-token: write # sign the attestation with a Sigstore certificate
+      attestations: write # store the attestation for `gh attestation verify`
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [linux-x86_64, linux-aarch64]
+        include:
+          - build: linux-x86_64
+            target: x86_64-unknown-linux-musl
+          - build: linux-aarch64
+            target: aarch64-unknown-linux-musl
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Patch version
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          TIMESTAMP: ${{ needs.version.outputs.timestamp }}
+        run: |
+          SAMI="${VERSION}-sami.${TIMESTAMP}"
+          # Patch the workspace package version (start-of-line)
+          sed -i "s/^version = \".*\"/version = \"${SAMI}\"/" Cargo.toml
+          # Patch the inline path-dep version constraints so cargo accepts them
+          sed -i "s/version = \"${VERSION}\"/version = \"${SAMI}\"/g" Cargo.toml
+
+      - name: Install packages
+        run: |
+          # The runner image ships a Google Chrome apt source that nothing here
+          # installs from; its mirror intermittently serves a Hash Sum mismatch
+          # that fails `apt-get update` outright (2026-09-09, both Linux jobs).
+          sudo rm -f /etc/apt/sources.list.d/google-chrome*
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          target: ${{ matrix.target }}
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: "0.14.0"
+
+      - name: Install cargo-zigbuild
+        run: pip install cargo-zigbuild
+
+      - name: Build release binary
+        run: cargo zigbuild --target ${{ matrix.target }} --release -p jj-cli
+
+      - name: Package binary
+        id: package
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          staging="jj-${TAG}-${{ matrix.target }}"
+          mkdir "$staging"
+          cp "target/${{ matrix.target }}/release/jj" "$staging/"
+          tar czf "$staging.tar.gz" -C "$staging" .
+          echo "asset=${staging}.tar.gz" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ steps.package.outputs.asset }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: jj-${{ matrix.target }}
+          path: ${{ steps.package.outputs.asset }}
+
+  build-macos:
+    name: Build ${{ matrix.build }}
+    if: github.repository == 'sjawhar/jj'
+    needs: version
+    # Replaces the workflow-level permissions for this job.
+    permissions:
+      contents: read # checkout
+      id-token: write # sign the attestation with a Sigstore certificate
+      attestations: write # store the attestation for `gh attestation verify`
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [macos-x86_64, macos-aarch64]
+        include:
+          - build: macos-x86_64
+            target: x86_64-apple-darwin
+          - build: macos-aarch64
+            target: aarch64-apple-darwin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Patch version
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          TIMESTAMP: ${{ needs.version.outputs.timestamp }}
+        run: |
+          SAMI="${VERSION}-sami.${TIMESTAMP}"
+          sed -i "s/^version = \".*\"/version = \"${SAMI}\"/" Cargo.toml
+          sed -i "s/version = \"${VERSION}\"/version = \"${SAMI}\"/g" Cargo.toml
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          target: ${{ matrix.target }}
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: "0.14.0"
+
+      - name: Install cargo-zigbuild
+        run: pip install cargo-zigbuild
+
+      - name: Download macOS SDK
+        run: |
+          curl -sqL https://github.com/phracker/MacOSX-SDKs/releases/download/11.3/MacOSX11.3.sdk.tar.xz | tar -Jx
+          echo "SDKROOT=$PWD/MacOSX11.3.sdk" >> "$GITHUB_ENV"
+
+      - name: Build release binary
+        run: cargo zigbuild --target ${{ matrix.target }} --release -p jj-cli
+
+      - name: Package binary
+        id: package
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          staging="jj-${TAG}-${{ matrix.target }}"
+          mkdir "$staging"
+          cp "target/${{ matrix.target }}/release/jj" "$staging/"
+          tar czf "$staging.tar.gz" -C "$staging" .
+          echo "asset=${staging}.tar.gz" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ steps.package.outputs.asset }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: jj-${{ matrix.target }}
+          path: ${{ steps.package.outputs.asset }}
+
+  build-windows:
+    name: Build ${{ matrix.build }}
+    if: github.repository == 'sjawhar/jj'
+    needs: version
+    # Replaces the workflow-level permissions for this job.
+    permissions:
+      contents: read # checkout
+      id-token: write # sign the attestation with a Sigstore certificate
+      attestations: write # store the attestation for `gh attestation verify`
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build: win-x86_64
+            os: windows-2022
+            target: x86_64-pc-windows-msvc
+          - build: win-aarch64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Patch version
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          TIMESTAMP: ${{ needs.version.outputs.timestamp }}
+        run: |
+          SAMI="${VERSION}-sami.${TIMESTAMP}"
+          sed -i "s/^version = \".*\"/version = \"${SAMI}\"/" Cargo.toml
+          sed -i "s/version = \"${VERSION}\"/version = \"${SAMI}\"/g" Cargo.toml
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          target: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --target ${{ matrix.target }} --release -p jj-cli
+
+      - name: Package binary
+        id: package
+        shell: bash
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          staging="jj-${TAG}-${{ matrix.target }}"
+          mkdir "$staging"
+          cp "target/${{ matrix.target }}/release/jj.exe" "$staging/"
+          cd "$staging"
+          7z a "../$staging.zip" .
+          echo "asset=${staging}.zip" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ steps.package.outputs.asset }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: jj-${{ matrix.target }}
+          path: ${{ steps.package.outputs.asset }}
+
+  release:
+    name: Create release
+    if: github.repository == 'sjawhar/jj'
+    needs: [version, build-linux, build-macos, build-windows]
+    # Replaces the workflow-level permissions for this job.
+    permissions:
+      contents: write # publish the release and upload its archives
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: artifacts
+
+      # A dispatch at a branch other than sami still releases its build, as a prerelease, which GitHub
+      # never marks Latest: whoever installs the latest release gets a build of sami.
+      - uses: sjawhar/.github/.github/actions/sami-release@5fdb5896f557e98655dd1d11d16d6bb776e4df74 # v1
+        with:
+          tag: ${{ needs.version.outputs.tag }}
+          files: artifacts/**/*
+          prerelease: ${{ github.ref != 'refs/heads/sami' }}
