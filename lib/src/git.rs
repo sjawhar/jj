@@ -36,16 +36,19 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bstr::BStr;
 use bstr::BString;
 use futures::StreamExt as _;
 use futures::TryStreamExt as _;
 use futures::stream;
+use gix::error::ResultExt as _;
 use gix::refspec::Instruction;
 use itertools::Itertools as _;
 use jj_config::config::ConfigGetError;
 use jj_config::settings::UserSettings;
+use jj_core::backend::Backend as _;
 use jj_core::backend::BackendError;
 use jj_core::backend::ChangeId;
 use jj_core::backend::CommitId;
@@ -53,6 +56,8 @@ use jj_core::backend::TreeValue;
 use jj_core::commit::Commit;
 use jj_core::index::IndexError;
 use jj_core::matchers::EverythingMatcher;
+use jj_core::matchers::Matcher as _;
+use jj_core::matchers::PrefixMatcher;
 use jj_core::merge::Diff;
 use jj_core::merged_tree::MergedTree;
 use jj_core::merged_tree::TreeDiffEntry;
@@ -74,6 +79,7 @@ use jj_core::ref_name::RemoteRefSymbol;
 use jj_core::ref_name::RemoteRefSymbolBuf;
 use jj_core::ref_name::WorkspaceName;
 use jj_core::repo_path::RepoPath;
+use jj_core::repo_path::RepoPathBuf;
 use jj_core::revset_backend::RevsetEvaluationError;
 use jj_core::revset_backend::RevsetStreamExt as _;
 use jj_core::store::Store;
@@ -1409,12 +1415,6 @@ pub fn export_some_refs(
             && let Ok(target_name_str) = str::from_utf8(target_name.as_bstr())
             && let Some((kind, symbol)) = parse_git_ref(target_name_str.as_ref())
         {
-            // Unborn ref is mapped to None (= absent)
-            let maybe_target_ref = git_repo.try_find_reference(target_name)?;
-            let current_oid = maybe_target_ref
-                .map(|target_ref| target_ref.into_fully_peeled_id())
-                .transpose()?
-                .map(|id| id.detach());
             let refs = match kind {
                 GitRefKind::Bookmark => &bookmarks,
                 GitRefKind::Tag => &tags,
@@ -1424,8 +1424,14 @@ pub fn export_some_refs(
             } else if get(&refs.to_delete, symbol).is_some() {
                 None
             } else {
-                current_oid.as_ref()
+                return Ok(());
             };
+            // Unborn ref is mapped to None (= absent)
+            let maybe_target_ref = git_repo.try_find_reference(target_name)?;
+            let current_oid = maybe_target_ref
+                .map(|target_ref| target_ref.into_fully_peeled_id())
+                .transpose()?
+                .map(|id| id.detach());
             if new_oid != current_oid.as_ref() {
                 update_git_head(
                     git_repo,
@@ -1439,10 +1445,16 @@ pub fn export_some_refs(
 
     let git_repo = get_git_repo(mut_repo.store())?;
 
-    check_and_detach_head(&git_repo)?;
-    for worktree in git_repo.worktrees()? {
-        if let Ok(worktree_repo) = worktree.into_repo_with_possibly_inaccessible_worktree() {
-            check_and_detach_head(&worktree_repo)?;
+    if !bookmarks.to_update.is_empty()
+        || !bookmarks.to_delete.is_empty()
+        || !tags.to_update.is_empty()
+        || !tags.to_delete.is_empty()
+    {
+        check_and_detach_head(&git_repo)?;
+        for worktree in git_repo.worktrees()? {
+            if let Ok(worktree_repo) = worktree.into_repo_with_possibly_inaccessible_worktree() {
+                check_and_detach_head(&worktree_repo)?;
+            }
         }
     }
 
@@ -1886,6 +1898,45 @@ fn update_git_head(
     expected_ref: gix::refs::transaction::PreviousValue,
     new_oid: Option<gix::ObjectId>,
 ) -> gix::Result<()> {
+    git_repo.edit_references(git_head_edits(expected_ref, new_oid))?;
+    Ok(())
+}
+
+/// Like [`update_git_head()`], but only locks HEAD and checks it against
+/// `expected_ref`. HEAD is written by `commit_git_head_update()`; dropping the
+/// transaction instead releases the lock and leaves HEAD alone.
+fn prepare_git_head_update(
+    git_repo: &gix::Repository,
+    expected_ref: gix::refs::transaction::PreviousValue,
+    new_oid: Option<gix::ObjectId>,
+) -> gix::Result<gix::refs::file::Transaction<'_, '_>> {
+    let (ref_lock_fail, packed_refs_lock_fail) = ref_lock_timeouts(git_repo)?;
+    let transaction = git_repo
+        .refs
+        .transaction()
+        .prepare(
+            git_head_edits(expected_ref, new_oid),
+            ref_lock_fail,
+            packed_refs_lock_fail,
+        )
+        .or_erased()?;
+    Ok(transaction)
+}
+
+fn commit_git_head_update(
+    git_repo: &gix::Repository,
+    head_update: gix::refs::file::Transaction<'_, '_>,
+) -> gix::Result<()> {
+    head_update
+        .commit(git_repo.committer().transpose()?)
+        .or_erased()?;
+    Ok(())
+}
+
+fn git_head_edits(
+    expected_ref: gix::refs::transaction::PreviousValue,
+    new_oid: Option<gix::ObjectId>,
+) -> Vec<gix::refs::transaction::RefEdit> {
     let mut ref_edits = Vec::new();
     let new_target = if let Some(oid) = new_oid {
         gix::refs::Target::Object(oid)
@@ -1916,8 +1967,33 @@ fn update_git_head(
         name: "HEAD".try_into().unwrap(),
         deref: false,
     });
-    git_repo.edit_references(ref_edits)?;
-    Ok(())
+    ref_edits
+}
+
+// TODO: Use gix's own reader once it's public.
+/// Reads `core.filesRefLockTimeout` and `core.packedRefsTimeout` the way
+/// `gix::Repository::edit_references()` does for a repository opened with
+/// strict config, as jj opens every repository: from trusted config sections
+/// only, using the defaults when a key is unset and failing when a value is
+/// invalid.
+fn ref_lock_timeouts(
+    git_repo: &gix::Repository,
+) -> gix::Result<(gix::lock::acquire::Fail, gix::lock::acquire::Fail)> {
+    use gix::config::tree::Core;
+    use gix::lock::acquire::Fail;
+    let config = git_repo.config_snapshot();
+    let timeout =
+        |key: &'static gix::config::tree::keys::LockTimeout, default_ms| -> gix::Result<Fail> {
+            let value = config
+                .plumbing()
+                .integer_filter(key, gix::config::section::is_trusted);
+            let default = Fail::AfterDurationWithBackoff(Duration::from_millis(default_ms));
+            Ok(key.try_into_lock_timeout(value)?.unwrap_or(default))
+        };
+    Ok((
+        timeout(&Core::FILES_REF_LOCK_TIMEOUT, 100)?,
+        timeout(&Core::PACKED_REFS_TIMEOUT, 1000)?,
+    ))
 }
 
 /// Error from [`create_worktree()`].
@@ -2034,12 +2110,27 @@ fn add_worktree_to_populated_dir(
 /// Error from [`unlink_worktree()`].
 #[derive(Debug, Error)]
 pub enum GitUnlinkWorktreeError {
+    /// Failed to read the `.git` gitlink file.
+    #[error("Failed to read .git gitlink file")]
+    ReadGitLink(#[source] PathError),
     /// Failed to remove the `.git` gitlink file.
     #[error("Failed to remove .git gitlink file")]
     RemoveGitLink(#[source] PathError),
-    /// Error from the Git subprocess.
+    /// Failed to remove a `.git` gitlink file whose Git directory is gone.
+    #[error("Failed to remove .git gitlink file whose Git directory no longer exists")]
+    RemoveStaleGitLink(#[source] PathError),
+    /// Failed to read the worktree's metadata under `.git/worktrees/`.
+    #[error("Failed to read Git worktree metadata")]
+    ReadMetadata(#[source] PathError),
+    /// Failed to remove the worktree's metadata under `.git/worktrees/`.
+    #[error("Failed to remove Git worktree metadata")]
+    RemoveMetadata(#[source] PathError),
+    /// The `.git` file names something other than this worktree's metadata.
+    #[error("{0} is not a linked worktree of this repository")]
+    NotALinkedWorktree(PathBuf),
+    /// Error from the Git repo.
     #[error(transparent)]
-    Subprocess(#[from] GitSubprocessError),
+    Git(Box<dyn std::error::Error + Send + Sync>),
     /// The repo is not backed by a [`GitBackend`].
     #[error(transparent)]
     UnexpectedBackend(#[from] UnexpectedGitBackendError),
@@ -2050,34 +2141,143 @@ pub enum GitUnlinkWorktreeError {
 /// Returns `false` if there was no Git worktree to disconnect.
 ///
 /// The worktree directory and its contents are left in place: only the `.git`
-/// gitlink and Git's bookkeeping under `.git/worktrees/` are removed. This is
-/// the inverse of [`create_worktree()`], which likewise only sets those up.
+/// gitlink and Git's bookkeeping under `.git/worktrees/<name>` are removed.
+/// This is the inverse of [`create_worktree()`], which likewise only sets those
+/// up.
 ///
-/// The gitlink is removed before the bookkeeping is pruned, so an error means
-/// either that nothing was done, or that the worktree is already disconnected
-/// and only stale metadata remains. Neither is worth failing a command over,
-/// so callers may treat all errors as non-fatal.
+/// Only this worktree's bookkeeping is touched. `git worktree prune` would
+/// remove the metadata of every worktree whose directory happens to be
+/// unreadable at that moment — on a network mount, mid-`chmod`, or being
+/// moved — and those worktrees then silently lose their Git colocation while
+/// jj keeps using them. The metadata directory the gitlink names is removed
+/// only if its `gitdir` file points back at this worktree's `.git`: a gitlink
+/// copied from another worktree, or a symlink to another worktree's gitlink,
+/// names that worktree's metadata.
+///
+/// The gitlink is removed before the bookkeeping, so an error means either
+/// that nothing was done, or that the worktree is already disconnected and
+/// only stale metadata remains. Git still has the worktree registered in both
+/// cases, so callers must surface the failure rather than report a clean
+/// disconnect. The exceptions are [`GitUnlinkWorktreeError::NotALinkedWorktree`]:
+/// the `.git` file names something other than this worktree's metadata in
+/// this repository, and it is left alone; and
+/// [`GitUnlinkWorktreeError::RemoveStaleGitLink`]: the gitlink's Git directory
+/// no longer exists, so Git has nothing registered for it, but the gitlink
+/// could not be removed. A gitlink whose Git directory no longer exists is
+/// otherwise removed and counts as disconnected.
 pub fn unlink_worktree(
     store: &Store,
-    subprocess_options: GitSubprocessOptions,
     worktree_path: &Path,
 ) -> Result<bool, GitUnlinkWorktreeError> {
     let dot_git = worktree_path.join(".git");
-    if !dot_git.is_file() {
-        return Ok(false);
+    // A missing gitlink means there is no Git worktree to disconnect; any other
+    // failure to look at it (unreadable directory) must surface, not read as
+    // "nothing to do". A symlinked gitlink is followed, as Git does.
+    match std::fs::metadata(&dot_git) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(GitUnlinkWorktreeError::ReadGitLink(PathError {
+                path: dot_git,
+                source,
+            }));
+        }
     }
     let git_backend = get_git_backend(store)?;
+    let worktree_repo = match git_backend.open_git_repo_at_workdir(worktree_path) {
+        Ok(repo) => repo,
+        // The gitlink names a Git directory that no longer exists, as a
+        // repository-wide `git worktree prune` or `git gc` leaves behind. Git
+        // has nothing registered for it; only the dangling gitlink is left.
+        Err(GitRepoAtWorkdirError::NotFound { .. }) => {
+            std::fs::remove_file(&dot_git)
+                .context(&dot_git)
+                .map_err(GitUnlinkWorktreeError::RemoveStaleGitLink)?;
+            return Ok(true);
+        }
+        // The gitlink belongs to another repository: not ours to disconnect.
+        Err(GitRepoAtWorkdirError::Unrelated { .. }) => {
+            return Err(GitUnlinkWorktreeError::NotALinkedWorktree(
+                worktree_path.to_owned(),
+            ));
+        }
+        Err(err @ GitRepoAtWorkdirError::Other(_)) => {
+            return Err(GitUnlinkWorktreeError::Git(err.into()));
+        }
+    };
+    // For a linked worktree, gix's `git_dir()` is the admin directory the
+    // gitlink names, `<common_dir>/worktrees/<name>`. Anything else — the main
+    // worktree, a submodule's gitlink — is not ours to disconnect. gix reports
+    // `common_dir()` relative to the admin dir (`worktrees/<name>/../..`), so
+    // both sides are canonicalized before comparing.
+    let metadata_dir = worktree_repo.git_dir().to_owned();
+    let worktrees_dir = worktree_repo.common_dir().join("worktrees");
+    drop(worktree_repo);
+    let is_linked = match (
+        metadata_dir.parent().map(dunce::canonicalize),
+        dunce::canonicalize(&worktrees_dir),
+    ) {
+        (Some(Ok(parent)), Ok(worktrees_dir)) => parent == worktrees_dir,
+        _ => false,
+    };
+    if !is_linked || !is_own_worktree_metadata(worktree_path, &metadata_dir)? {
+        return Err(GitUnlinkWorktreeError::NotALinkedWorktree(
+            worktree_path.to_owned(),
+        ));
+    }
     // `git worktree remove` isn't used because it deletes the directory
     // contents, and forgetting a workspace should preserve its files.
     std::fs::remove_file(&dot_git)
         .context(&dot_git)
         .map_err(GitUnlinkWorktreeError::RemoveGitLink)?;
-    // TODO: `git worktree prune` removes metadata for all worktrees whose
-    // working directories are missing, not just the one we removed. Ideally
-    // we'd target only the specific worktree.
-    let git_ctx = GitSubprocessContext::from_git_backend(git_backend, subprocess_options);
-    git_ctx.spawn_worktree_prune()?;
+    std::fs::remove_dir_all(&metadata_dir)
+        .context(&metadata_dir)
+        .map_err(GitUnlinkWorktreeError::RemoveMetadata)?;
     Ok(true)
+}
+
+/// Whether the linked worktree metadata directory `metadata_dir` belongs to
+/// the worktree at `worktree_path`.
+///
+/// Git records the path of the worktree's `.git` in `<metadata_dir>/gitdir`:
+/// absolute, or relative to `metadata_dir` with `worktree.useRelativePaths`.
+/// Only the directories are canonicalized, not the `.git` entry itself, so a
+/// `.git` that is a symlink to another worktree's gitlink does not match that
+/// worktree's record. A missing record, or one naming a directory that cannot
+/// be resolved, is not this worktree's.
+fn is_own_worktree_metadata(
+    worktree_path: &Path,
+    metadata_dir: &Path,
+) -> Result<bool, GitUnlinkWorktreeError> {
+    let gitdir_file = metadata_dir.join("gitdir");
+    let recorded = match std::fs::read(&gitdir_file) {
+        Ok(recorded) => recorded,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(GitUnlinkWorktreeError::ReadMetadata(PathError {
+                path: gitdir_file,
+                source,
+            }));
+        }
+    };
+    let Ok(recorded) = crate::file_util::path_from_bytes(recorded.trim_ascii_end()) else {
+        return Ok(false);
+    };
+    let recorded = metadata_dir.join(recorded);
+    let (Some(recorded_dir), Some(recorded_name)) = (recorded.parent(), recorded.file_name())
+    else {
+        return Ok(false);
+    };
+    match (
+        dunce::canonicalize(recorded_dir),
+        dunce::canonicalize(worktree_path),
+    ) {
+        (Ok(recorded_dir), Ok(worktree_dir)) => {
+            Ok(recorded_name == ".git" && recorded_dir == worktree_dir)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Error from resetting Git HEAD and index.
@@ -2112,11 +2312,30 @@ pub enum GitResetHeadError {
 ///
 /// Pass `None` for `old_wc_commit` to force a reset when the previous commit is
 /// unknown.
+///
+/// `sparse_patterns` are the workspace's sparse patterns: when the index is
+/// reset, every entry outside them is marked skip-worktree, so Git skips the
+/// files the working copy doesn't check out instead of reporting them as
+/// deleted.
+///
+/// If HEAD has to move, it is locked before anything else is written, and the
+/// new value is written last, after the fallible index update. Writing the ref
+/// is an immediate on-disk side effect that the caller's transaction cannot
+/// roll back, whereas `mut_repo` is only updated in memory: if HEAD moved and
+/// the index reset then failed, the command would abort with the view still
+/// naming the old HEAD, and the next command in that workspace would import
+/// the new HEAD and replace the working-copy commit with a fresh one. A
+/// detached HEAD is also checked against the target recorded in the view
+/// while it is locked, so if another process has moved it, the reset fails
+/// with [`GitResetHeadError::UpdateHeadRef`] before the index or the
+/// operation state is touched. None of this makes the Git side effects atomic
+/// with the caller's transaction.
 pub async fn reset_head(
     mut_repo: &mut MutableRepo,
     workspace_name: &WorkspaceName,
     workspace_root: &Path,
     (old_wc_commit, new_wc_commit): (Option<&Commit>, &Commit),
+    sparse_patterns: &[RepoPathBuf],
 ) -> Result<(), GitResetHeadError> {
     let git_backend = get_git_backend(mut_repo.store())?;
     let git_repo = git_backend.open_git_repo_at_workdir(workspace_root)?;
@@ -2127,11 +2346,11 @@ pub async fn reset_head(
     } else {
         RefTarget::absent()
     };
-
-    // If the first parent of the working copy has changed, reset the Git HEAD.
     let old_head_target = mut_repo.git_head(workspace_name);
     let head_changed = *old_head_target != new_head_target;
-    if head_changed {
+    let head_update = if !head_changed {
+        None
+    } else {
         let expected_ref = if let Some(id) = old_head_target.as_normal() {
             // We have to check the actual HEAD state because we don't record a
             // symbolic ref as such.
@@ -2149,10 +2368,10 @@ pub async fn reset_head(
             gix::refs::transaction::PreviousValue::MustExist
         };
         let new_oid = new_head_target.as_normal().map(owned_oid_from_commit_id);
-        update_git_head(&git_repo, expected_ref, new_oid)
+        let head_update = prepare_git_head_update(&git_repo, expected_ref, new_oid)
             .map_err(GitResetHeadError::UpdateHeadRef)?;
-        mut_repo.set_git_head_target(workspace_name, new_head_target);
-    }
+        Some(head_update)
+    };
 
     let wc_changed = old_wc_commit.is_none_or(|old| {
         let parents_changed = old.parent_ids() != new_wc_commit.parent_ids();
@@ -2163,7 +2382,7 @@ pub async fn reset_head(
         if git_repo.state().is_some() {
             clear_operation_state(&git_repo)?;
         }
-        reset_index(mut_repo, &git_repo, new_wc_commit).await?;
+        reset_index(mut_repo, &git_repo, new_wc_commit, sparse_patterns).await?;
     } else if let Some(old) = old_wc_commit
         && old.tree_ids() != new_wc_commit.tree_ids()
     {
@@ -2173,6 +2392,11 @@ pub async fn reset_head(
             .await?;
         debug_assert!(index.verify_entries().is_ok());
         write_locked_index(&index, lock)?;
+    }
+
+    if let Some(head_update) = head_update {
+        commit_git_head_update(&git_repo, head_update).map_err(GitResetHeadError::UpdateHeadRef)?;
+        mut_repo.set_git_head_target(workspace_name, new_head_target);
     }
     Ok(())
 }
@@ -2214,6 +2438,7 @@ async fn reset_index(
     repo: &dyn Repo,
     git_repo: &gix::Repository,
     wc_commit: &Commit,
+    sparse_patterns: &[RepoPathBuf],
 ) -> Result<(), GitResetHeadError> {
     let parent_tree = wc_commit.parent_tree(repo.index()).await?;
     // Use the merged parent tree as the Git index, allowing `git diff` to show the
@@ -2231,7 +2456,19 @@ async fn reset_index(
         } else {
             // If the parent tree is resolved, we can use gix's `index_from_tree` method.
             // This is more efficient than iterating over the tree and adding each entry.
-            git_repo.index_from_tree(&gix::ObjectId::from_bytes_or_panic(tree_id.as_bytes()))?
+            let oid = gix::ObjectId::from_bytes_or_panic(tree_id.as_bytes());
+            match git_repo.index_from_tree(&oid) {
+                Ok(index) => index,
+                Err(err) => {
+                    let backend = get_git_backend(repo.store())?;
+                    if backend.supports_object_recovery() {
+                        backend.prepare_tree_metadata(std::slice::from_ref(tree_id))?;
+                        git_repo.index_from_tree(&oid)?
+                    } else {
+                        return Err(err.into());
+                    }
+                }
+            }
         }
     } else {
         build_index_from_merged_tree(git_repo, &parent_tree).await?
@@ -2239,6 +2476,7 @@ async fn reset_index(
 
     let wc_tree = wc_commit.tree();
     update_intent_to_add_impl(git_repo, &mut index, &parent_tree, &wc_tree).await?;
+    set_skip_worktree(&mut index, sparse_patterns);
 
     // Match entries in the new index with entries in the old index, and copy stat
     // information if the entry didn't change. The lock is held from here so the
@@ -2259,6 +2497,57 @@ async fn reset_index(
     debug_assert!(index.verify_entries().is_ok());
 
     write_locked_index(&index, lock)
+}
+
+/// Updates the Git index of the colocated workspace at `workspace_root` after
+/// its sparse patterns change: every entry outside `sparse_patterns` is marked
+/// skip-worktree and every entry inside them is cleared of the mark, as
+/// [`reset_head()`] does. The index is written only if an entry changed.
+pub fn update_index_sparse_patterns(
+    store: &Store,
+    workspace_root: &Path,
+    sparse_patterns: &[RepoPathBuf],
+) -> Result<(), GitResetHeadError> {
+    let git_backend = get_git_backend(store)?;
+    let git_repo = git_backend.open_git_repo_at_workdir(workspace_root)?;
+    let lock = lock_index(&git_repo)?;
+    let mut index = open_index_or_empty(&git_repo)?;
+    if set_skip_worktree(&mut index, sparse_patterns) {
+        debug_assert!(index.verify_entries().is_ok());
+        write_locked_index(&index, lock)?;
+    }
+    Ok(())
+}
+
+/// Marks each entry of `index` outside `sparse_patterns` skip-worktree and
+/// clears the mark from each entry inside them, the state Git's own sparse
+/// checkout leaves: Git then neither reports a file the working copy leaves
+/// out as deleted nor stages its deletion. Returns whether any entry changed.
+fn set_skip_worktree(index: &mut gix::index::File, sparse_patterns: &[RepoPathBuf]) -> bool {
+    use gix::index::entry::Flags;
+    let everything = sparse_patterns.iter().any(|pattern| pattern.is_root());
+    let matcher = PrefixMatcher::new(sparse_patterns);
+    let mut changed = false;
+    for (entry, path) in index.entries_mut_with_paths() {
+        // A path jj can't represent was never checked out by jj either way;
+        // leave it as Git sees it.
+        let skip = !everything
+            && std::str::from_utf8(path)
+                .ok()
+                .and_then(|path| RepoPath::from_internal_string(path).ok())
+                .is_some_and(|path| !matcher.matches(path));
+        if entry.flags.contains(Flags::SKIP_WORKTREE) == skip {
+            continue;
+        }
+        changed = true;
+        entry.flags.set(Flags::SKIP_WORKTREE, skip);
+        // The extended flags are written only when `EXTENDED` is set.
+        let extended = entry
+            .flags
+            .intersects(Flags::SKIP_WORKTREE | Flags::INTENT_TO_ADD);
+        entry.flags.set(Flags::EXTENDED, extended);
+    }
+    changed
 }
 
 async fn build_index_from_merged_tree(

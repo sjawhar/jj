@@ -205,6 +205,8 @@ pub struct DetachedCommitBuilder {
     sign_key_override: Option<String>,
     sign_settings: SignSettings,
     record_predecessors_in_commit: bool,
+    /// Whether `commit.change_id` was drawn at random for this commit.
+    drawn_change_id: bool,
 }
 
 impl DetachedCommitBuilder {
@@ -244,6 +246,7 @@ impl DetachedCommitBuilder {
             sign_key_override: None,
             sign_settings: settings.sign_settings(),
             record_predecessors_in_commit,
+            drawn_change_id: true,
         }
     }
 
@@ -292,6 +295,7 @@ impl DetachedCommitBuilder {
             sign_key_override: None,
             sign_settings: settings.sign_settings(),
             record_predecessors_in_commit,
+            drawn_change_id: false,
         }
     }
 
@@ -370,12 +374,14 @@ impl DetachedCommitBuilder {
     /// Sets the change id of the new commit.
     pub fn set_change_id(&mut self, change_id: ChangeId) -> &mut Self {
         self.commit.change_id = change_id;
+        self.drawn_change_id = false;
         self
     }
 
     /// Assigns a new random change id to the new commit.
     pub fn generate_new_change_id(&mut self) -> &mut Self {
         self.commit.change_id = self.rng.new_change_id(self.store.change_id_length());
+        self.drawn_change_id = true;
         self
     }
 
@@ -445,6 +451,14 @@ impl DetachedCommitBuilder {
         if self.record_predecessors_in_commit {
             self.commit.predecessors = self.predecessors.clone();
         }
+        // Before the backend writes the commit and jj adds it to the index, so
+        // that an index whose lookups are remote knows that no one else holds
+        // it when either asks.
+        if self.drawn_change_id {
+            mut_repo
+                .index()
+                .note_fresh_change_id(&self.commit.change_id);
+        }
         let commit = write_to_store(
             &self.store,
             self.commit,
@@ -452,8 +466,8 @@ impl DetachedCommitBuilder {
             &self.sign_settings,
         )
         .await?;
-        // FIXME: Google's index.has_id() always returns true.
-        if mut_repo.is_backed_by_default_index()
+        // Only an index with exact queries can say that the commit is new.
+        let reused = if mut_repo.index_supports_exact_queries()
             && mut_repo
                 .index()
                 .has_id(commit.id())
@@ -464,12 +478,41 @@ impl DetachedCommitBuilder {
             // Recording existing commit as new would create cycle in
             // predecessors/parent mappings within the current transaction, and
             // in predecessors graph globally.
-            return Err(BackendError::Other(
-                format!("Newly-created commit {id} already exists", id = commit.id()).into(),
-            ));
-        }
+            //
+            // Reusing a recorded rewrite makes the commit visible again without
+            // claiming that this operation created it.
+            let new_id = commit.id();
+            let is_self_predecessor = self.predecessors.contains(new_id)
+                || self
+                    .rewrite_source
+                    .as_ref()
+                    .is_some_and(|source| source.id() == new_id);
+            let is_recorded_rewrite = if self.rewrite_source.is_none()
+                || self.predecessors.is_empty()
+                || is_self_predecessor
+            {
+                false
+            } else {
+                mut_repo
+                    .is_recorded_rewrite(new_id, &self.predecessors)
+                    .await
+                    .map_err(|err| BackendError::Other(err.into()))?
+            };
+            if !is_recorded_rewrite {
+                return Err(BackendError::Other(
+                    format!("Newly-created commit {id} already exists", id = commit.id()).into(),
+                ));
+            }
+            true
+        } else {
+            false
+        };
         mut_repo.add_head(&commit).await?;
-        mut_repo.set_predecessors(commit.id().clone(), self.predecessors);
+        if reused {
+            mut_repo.note_reused_commit(commit.id().clone());
+        } else {
+            mut_repo.set_predecessors(commit.id().clone(), self.predecessors);
+        }
         if let Some(rewrite_source) = self.rewrite_source {
             mut_repo.set_rewritten_commit(rewrite_source.id().clone(), commit.id().clone());
         }
