@@ -453,7 +453,7 @@ impl DetachedCommitBuilder {
         )
         .await?;
         // FIXME: Google's index.has_id() always returns true.
-        if mut_repo.is_backed_by_default_index()
+        let reused = if mut_repo.is_backed_by_default_index()
             && mut_repo
                 .index()
                 .has_id(commit.id())
@@ -465,11 +465,8 @@ impl DetachedCommitBuilder {
             // predecessors/parent mappings within the current transaction, and
             // in predecessors graph globally.
             //
-            // The exception is a rewrite that the operation history already
-            // records. Recording it again adds no edge to the predecessors
-            // graph, so it cannot create a cycle there. That happens if a
-            // rewriting operation is undone and then redone, which
-            // deterministically re-creates the same commits.
+            // Reusing a recorded rewrite makes the commit visible again without
+            // claiming that this operation created it.
             let new_id = commit.id();
             let is_self_predecessor = self.predecessors.contains(new_id)
                 || self
@@ -492,9 +489,16 @@ impl DetachedCommitBuilder {
                     format!("Newly-created commit {id} already exists", id = commit.id()).into(),
                 ));
             }
-        }
+            true
+        } else {
+            false
+        };
         mut_repo.add_head(&commit).await?;
-        mut_repo.set_predecessors(commit.id().clone(), self.predecessors);
+        if reused {
+            mut_repo.note_reused_commit(commit.id().clone());
+        } else {
+            mut_repo.set_predecessors(commit.id().clone(), self.predecessors);
+        }
         if let Some(rewrite_source) = self.rewrite_source {
             mut_repo.set_rewritten_commit(rewrite_source.id().clone(), commit.id().clone());
         }
