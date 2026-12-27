@@ -235,6 +235,32 @@ pub async fn accumulate_predecessors(
         .map_err(|id| WalkPredecessorsError::CycleDetected(id.clone()))
 }
 
+/// Finds the nearest operation, starting at `op`, whose predecessor records
+/// include any of `commit_ids`.
+///
+/// The walk reads each operation's own records, then goes on to its parent
+/// only if it has exactly one: past a merge operation, the nearest operation
+/// would depend on which parent is read first. It also stops at an operation
+/// that didn't store predecessors.
+pub async fn find_recording_operation(
+    op: &Operation,
+    commit_ids: &[CommitId],
+) -> OpStoreResult<Option<Operation>> {
+    let mut op = op.clone();
+    loop {
+        let Some(map) = &op.store_operation().commit_predecessors else {
+            return Ok(None);
+        };
+        if commit_ids.iter().any(|id| map.contains_key(id)) {
+            return Ok(Some(op));
+        }
+        if op.parent_ids().len() != 1 {
+            return Ok(None);
+        }
+        op = op.parents().await?.pop().unwrap();
+    }
+}
+
 async fn try_collect_predecessors_into(
     collected: &mut BTreeMap<CommitId, Vec<CommitId>>,
     ops: impl Stream<Item = OpStoreResult<Operation>>,

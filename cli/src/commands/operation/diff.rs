@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::slice;
@@ -29,6 +30,7 @@ use jj_lib::backend::ChangeId;
 use jj_lib::backend::CommitId;
 use jj_lib::commit::Commit;
 use jj_lib::evolution::accumulate_predecessors;
+use jj_lib::evolution::find_recording_operation;
 use jj_lib::graph::TopoGroupedGraph;
 use jj_lib::matchers::EverythingMatcher;
 use jj_lib::op_store::RefTarget;
@@ -810,17 +812,30 @@ async fn compute_operation_commits_diff(
         abandoned_commits.insert(commit_id);
     }
 
-    // For each new commit, copy/deduce predecessors based on change id.
-    // For existing changes, the value is the predecessor ids. For abandoned
-    // changes, it's `None`.
-    let mut changed_ids: Vec<(CommitId, Option<&[CommitId]>)> = vec![];
-    let newly_visible = newly_visible_expr
+    // For each new commit, copy predecessors from the predecessor records, or
+    // deduce them from change id. For existing changes, the value is the
+    // predecessor ids. For abandoned changes, it's `None`.
+    let newly_visible: Vec<(CommitId, ChangeId)> = newly_visible_expr
         .intersection(&to_op_diff_changes_expr)
-        .evaluate(repo)?;
-    let mut newly_visible_stream = newly_visible.commit_change_ids();
-    while let Some((commit_id, change_id)) = newly_visible_stream.try_next().await? {
+        .evaluate(repo)?
+        .commit_change_ids()
+        .try_collect()
+        .await?;
+    let replayed_predecessors = find_replayed_predecessors(
+        repo,
+        to_repo,
+        &newly_visible_expr,
+        &newly_hidden_expr,
+        &predecessor_commits,
+        &newly_visible,
+    )
+    .await?;
+    let mut changed_ids: Vec<(CommitId, Option<&[CommitId]>)> = vec![];
+    for (commit_id, change_id) in newly_visible {
         let predecessor_ids = if let Some(ids) = predecessor_commits.get(&commit_id) {
             ids // including visible predecessors
+        } else if let Some(ids) = replayed_predecessors.get(&commit_id) {
+            ids
         } else if let Some(id) = hidden_commits_by_change.get(&change_id) {
             slice::from_ref(id)
         } else {
@@ -863,6 +878,61 @@ async fn compute_operation_commits_diff(
         elided_newly_visible_estimate,
         elided_newly_hidden_estimate,
     })
+}
+
+/// Returns the predecessors that an earlier operation recorded, when the
+/// compared change repeats that operation's change exactly.
+///
+/// An operation that makes the commits of an earlier rewrite visible again (the
+/// rewrite run again after `jj undo`, `jj redo`, `jj op restore`) records no
+/// predecessors for them. The nearest operation that recorded one of them is
+/// used only if it made visible and hid exactly the commits that the compared
+/// change does; the revset filter of the display plays no part. In every other
+/// case nothing is returned, and the change id pairs the commits.
+async fn find_replayed_predecessors(
+    repo: &dyn Repo,
+    to_repo: &ReadonlyRepo,
+    newly_visible_expr: &Arc<ResolvedRevsetExpression>,
+    newly_hidden_expr: &Arc<ResolvedRevsetExpression>,
+    predecessor_commits: &BTreeMap<CommitId, Vec<CommitId>>,
+    newly_visible: &[(CommitId, ChangeId)],
+) -> Result<BTreeMap<CommitId, Vec<CommitId>>, CommandError> {
+    let unrecorded = newly_visible
+        .iter()
+        .map(|(id, _)| id)
+        .filter(|id| !predecessor_commits.contains_key(*id))
+        .cloned()
+        .collect_vec();
+    if unrecorded.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let Some(op) = find_recording_operation(to_repo.operation(), &unrecorded).await? else {
+        return Ok(BTreeMap::new());
+    };
+    let parents = op.parents().await?;
+    let [parent] = parents.as_slice() else {
+        return Ok(BTreeMap::new());
+    };
+    let loader = to_repo.loader();
+    let (op_repo, parent_repo) = futures::try_join!(loader.load_at(&op), loader.load_at(parent))?;
+    let op_heads = RevsetExpression::commits(op_repo.view().heads().iter().cloned().collect());
+    let parent_heads =
+        RevsetExpression::commits(parent_repo.view().heads().iter().cloned().collect());
+    let replays_op = commit_set(repo, newly_visible_expr).await?
+        == commit_set(repo, &parent_heads.range(&op_heads)).await?
+        && commit_set(repo, newly_hidden_expr).await?
+            == commit_set(repo, &op_heads.range(&parent_heads)).await?;
+    if !replays_op {
+        return Ok(BTreeMap::new());
+    }
+    Ok(accumulate_predecessors(slice::from_ref(&op), parents.as_slice()).await?)
+}
+
+async fn commit_set(
+    repo: &dyn Repo,
+    expr: &Arc<ResolvedRevsetExpression>,
+) -> Result<HashSet<CommitId>, CommandError> {
+    Ok(expr.clone().evaluate(repo)?.stream().try_collect().await?)
 }
 
 /// Displays the diffs of a modified change.
