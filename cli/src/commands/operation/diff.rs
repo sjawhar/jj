@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::slice;
@@ -29,6 +30,7 @@ use jj_lib::backend::ChangeId;
 use jj_lib::backend::CommitId;
 use jj_lib::commit::Commit;
 use jj_lib::evolution::accumulate_predecessors;
+use jj_lib::evolution::find_recorded_predecessors;
 use jj_lib::graph::TopoGroupedGraph;
 use jj_lib::matchers::EverythingMatcher;
 use jj_lib::op_store::RefTarget;
@@ -810,17 +812,29 @@ async fn compute_operation_commits_diff(
         abandoned_commits.insert(commit_id);
     }
 
-    // For each new commit, copy/deduce predecessors based on change id.
-    // For existing changes, the value is the predecessor ids. For abandoned
-    // changes, it's `None`.
-    let mut changed_ids: Vec<(CommitId, Option<&[CommitId]>)> = vec![];
-    let newly_visible = newly_visible_expr
+    // For each new commit, copy predecessors from the predecessor records, or
+    // deduce them from change id. For existing changes, the value is the
+    // predecessor ids. For abandoned changes, it's `None`.
+    let newly_visible: Vec<(CommitId, ChangeId)> = newly_visible_expr
         .intersection(&to_op_diff_changes_expr)
-        .evaluate(repo)?;
-    let mut newly_visible_stream = newly_visible.commit_change_ids();
-    while let Some((commit_id, change_id)) = newly_visible_stream.try_next().await? {
+        .evaluate(repo)?
+        .commit_change_ids()
+        .try_collect()
+        .await?;
+    let reactivated_predecessors = find_reactivated_predecessors(
+        repo,
+        to_repo,
+        &newly_hidden_expr,
+        &predecessor_commits,
+        &newly_visible,
+    )
+    .await?;
+    let mut changed_ids: Vec<(CommitId, Option<&[CommitId]>)> = vec![];
+    for (commit_id, change_id) in newly_visible {
         let predecessor_ids = if let Some(ids) = predecessor_commits.get(&commit_id) {
             ids // including visible predecessors
+        } else if let Some(ids) = reactivated_predecessors.get(&commit_id) {
+            ids
         } else if let Some(id) = hidden_commits_by_change.get(&change_id) {
             slice::from_ref(id)
         } else {
@@ -863,6 +877,77 @@ async fn compute_operation_commits_diff(
         elided_newly_visible_estimate,
         elided_newly_hidden_estimate,
     })
+}
+
+/// Finds the recorded predecessors of the newly visible commits that the
+/// compared operations don't record and whose change has a newly hidden
+/// commit, so that the change id alone would be used otherwise.
+///
+/// An operation that makes an existing commit visible again (a rewrite retried
+/// after undo, `jj op restore`, `jj redo`) records nothing for that commit, so
+/// its predecessors come from the operation that created it. A record counts
+/// only if the compared change hides every predecessor in it. The revset filter
+/// of the display doesn't apply, as it doesn't to recorded predecessors.
+async fn find_reactivated_predecessors(
+    repo: &dyn Repo,
+    to_repo: &ReadonlyRepo,
+    newly_hidden_expr: &Arc<ResolvedRevsetExpression>,
+    predecessor_commits: &BTreeMap<CommitId, Vec<CommitId>>,
+    newly_visible: &[(CommitId, ChangeId)],
+) -> Result<BTreeMap<CommitId, Vec<CommitId>>, CommandError> {
+    if newly_visible
+        .iter()
+        .all(|(id, _)| predecessor_commits.contains_key(id))
+    {
+        return Ok(BTreeMap::new());
+    }
+    let mut newly_hidden = HashSet::new();
+    let mut hidden_by_change: HashMap<ChangeId, Vec<CommitId>> = HashMap::new();
+    let hidden = newly_hidden_expr.clone().evaluate(repo)?;
+    let mut hidden_stream = hidden.commit_change_ids();
+    while let Some((commit_id, change_id)) = hidden_stream.try_next().await? {
+        newly_hidden.insert(commit_id.clone());
+        hidden_by_change
+            .entry(change_id)
+            .or_default()
+            .push(commit_id);
+    }
+    let candidates: HashMap<&CommitId, &ChangeId> = newly_visible
+        .iter()
+        .filter(|(id, change_id)| {
+            !predecessor_commits.contains_key(id) && hidden_by_change.contains_key(change_id)
+        })
+        .map(|(id, change_id)| (id, change_id))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let candidate_ids = candidates.keys().copied().cloned().collect_vec();
+    let mut recorded = find_recorded_predecessors(to_repo.operation(), &candidate_ids).await?;
+    recorded.retain(|_, ids| !ids.is_empty() && ids.iter().all(|id| newly_hidden.contains(id)));
+    // The records of a change are unambiguous only if every candidate of the
+    // change has one and together they name each newly hidden commit of it.
+    // Otherwise a hidden commit that no record names would be listed as
+    // abandoned, though the change id pairs it.
+    let unambiguous: HashSet<&ChangeId> = candidates
+        .values()
+        .copied()
+        .filter(|change_id| {
+            let commits = candidates.iter().filter(|(_, c)| *c == change_id);
+            let mut named = HashSet::new();
+            for (id, _) in commits {
+                let Some(ids) = recorded.get(*id) else {
+                    return false;
+                };
+                named.extend(ids);
+            }
+            hidden_by_change[*change_id]
+                .iter()
+                .all(|id| named.contains(id))
+        })
+        .collect();
+    recorded.retain(|id, _| unambiguous.contains(candidates[id]));
+    Ok(recorded)
 }
 
 /// Displays the diffs of a modified change.
