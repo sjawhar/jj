@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::slice;
@@ -29,6 +30,7 @@ use jj_lib::backend::ChangeId;
 use jj_lib::backend::CommitId;
 use jj_lib::commit::Commit;
 use jj_lib::evolution::accumulate_predecessors;
+use jj_lib::evolution::find_recorded_predecessors;
 use jj_lib::graph::TopoGroupedGraph;
 use jj_lib::matchers::EverythingMatcher;
 use jj_lib::op_store::RefTarget;
@@ -810,17 +812,30 @@ async fn compute_operation_commits_diff(
         abandoned_commits.insert(commit_id);
     }
 
-    // For each new commit, copy/deduce predecessors based on change id.
-    // For existing changes, the value is the predecessor ids. For abandoned
-    // changes, it's `None`.
-    let mut changed_ids: Vec<(CommitId, Option<&[CommitId]>)> = vec![];
-    let newly_visible = newly_visible_expr
+    // For each new commit, copy predecessors from the predecessor records, or
+    // deduce them from change id. For existing changes, the value is the
+    // predecessor ids. For abandoned changes, it's `None`.
+    let newly_visible: Vec<(CommitId, ChangeId)> = newly_visible_expr
         .intersection(&to_op_diff_changes_expr)
-        .evaluate(repo)?;
-    let mut newly_visible_stream = newly_visible.commit_change_ids();
-    while let Some((commit_id, change_id)) = newly_visible_stream.try_next().await? {
+        .evaluate(repo)?
+        .commit_change_ids()
+        .try_collect()
+        .await?;
+    let reactivated_predecessors = find_reactivated_predecessors(
+        repo,
+        to_repo,
+        &from_expr,
+        &predecessor_commits,
+        &hidden_commits_by_change,
+        &newly_visible,
+    )
+    .await?;
+    let mut changed_ids: Vec<(CommitId, Option<&[CommitId]>)> = vec![];
+    for (commit_id, change_id) in newly_visible {
         let predecessor_ids = if let Some(ids) = predecessor_commits.get(&commit_id) {
             ids // including visible predecessors
+        } else if let Some(ids) = reactivated_predecessors.get(&commit_id) {
+            ids
         } else if let Some(id) = hidden_commits_by_change.get(&change_id) {
             slice::from_ref(id)
         } else {
@@ -863,6 +878,45 @@ async fn compute_operation_commits_diff(
         elided_newly_visible_estimate,
         elided_newly_hidden_estimate,
     })
+}
+
+/// Finds the recorded predecessors of the newly visible commits that the
+/// compared operations don't record, where the change id alone would be used
+/// otherwise.
+///
+/// An operation that makes an existing commit visible again (a rewrite retried
+/// after undo, `jj op restore`, `jj redo`) records nothing for that commit, so
+/// its predecessors come from the operation that created it. A record counts
+/// only if every predecessor in it was visible before the compared change.
+async fn find_reactivated_predecessors(
+    repo: &dyn Repo,
+    to_repo: &ReadonlyRepo,
+    from_expr: &Arc<ResolvedRevsetExpression>,
+    predecessor_commits: &BTreeMap<CommitId, Vec<CommitId>>,
+    hidden_commits_by_change: &HashMap<ChangeId, CommitId>,
+    newly_visible: &[(CommitId, ChangeId)],
+) -> Result<BTreeMap<CommitId, Vec<CommitId>>, CommandError> {
+    let unrecorded = newly_visible
+        .iter()
+        .filter(|(id, change_id)| {
+            !predecessor_commits.contains_key(id)
+                && hidden_commits_by_change.contains_key(change_id)
+        })
+        .map(|(id, _)| id.clone())
+        .collect_vec();
+    if unrecorded.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut recorded = find_recorded_predecessors(to_repo.operation(), &unrecorded).await?;
+    let predecessor_ids = recorded.values().flatten().unique().cloned().collect_vec();
+    let visible_before: HashSet<CommitId> = RevsetExpression::commits(predecessor_ids)
+        .intersection(&from_expr.ancestors())
+        .evaluate(repo)?
+        .stream()
+        .try_collect()
+        .await?;
+    recorded.retain(|_, ids| !ids.is_empty() && ids.iter().all(|id| visible_before.contains(id)));
+    Ok(recorded)
 }
 
 /// Displays the diffs of a modified change.

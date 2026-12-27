@@ -15,6 +15,7 @@
 //! Utility for commit evolution history.
 
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::pin::pin;
 use std::slice;
@@ -233,6 +234,48 @@ pub async fn accumulate_predecessors(
     resolve_transitive_edges(&accumulated, new_commit_ids)
         .await
         .map_err(|id| WalkPredecessorsError::CycleDetected(id.clone()))
+}
+
+/// Finds the predecessor record of each of `commit_ids` in the nearest
+/// operation that recorded it, starting at `op`.
+///
+/// Each record is resolved transitively within the operation that holds it,
+/// as [`accumulate_predecessors()`] resolves a single operation. The walk
+/// follows single-parent operations only: it stops at a merge operation,
+/// because the nearest record would depend on which parent is read first, and
+/// at an operation that didn't store predecessors. Commits without a record on
+/// that history are left out.
+pub async fn find_recorded_predecessors(
+    op: &Operation,
+    commit_ids: &[CommitId],
+) -> Result<BTreeMap<CommitId, Vec<CommitId>>, WalkPredecessorsError> {
+    let mut remaining: HashSet<&CommitId> = commit_ids.iter().collect();
+    let mut found = BTreeMap::new();
+    let mut op = op.clone();
+    while !remaining.is_empty() {
+        let Some(map) = &op.store_operation().commit_predecessors else {
+            break;
+        };
+        let recorded = remaining
+            .iter()
+            .copied()
+            .filter(|id| map.contains_key(*id))
+            .collect_vec();
+        if !recorded.is_empty() {
+            let mut resolved = resolve_transitive_edges(map, recorded.iter().copied())
+                .await
+                .map_err(|id| WalkPredecessorsError::CycleDetected(id.clone()))?;
+            for id in recorded {
+                remaining.remove(id);
+                found.insert(id.clone(), resolved.remove(id).unwrap());
+            }
+        }
+        if remaining.is_empty() || op.parent_ids().len() != 1 {
+            break;
+        }
+        op = op.parents().await?.pop().unwrap();
+    }
+    Ok(found)
 }
 
 async fn try_collect_predecessors_into(

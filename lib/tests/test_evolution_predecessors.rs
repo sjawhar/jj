@@ -25,6 +25,7 @@ use jj_core::commit::Commit;
 use jj_lib::evolution::CommitEvolutionEntry;
 use jj_lib::evolution::WalkPredecessorsError;
 use jj_lib::evolution::accumulate_predecessors;
+use jj_lib::evolution::find_recorded_predecessors;
 use jj_lib::evolution::walk_predecessors;
 use jj_lib::repo::MutableRepo;
 use jj_lib::repo::ReadonlyRepo;
@@ -706,12 +707,17 @@ fn test_sibling_replays_do_not_create_an_operation_diff_cycle() -> TestResult {
     let left = replay("left replay")?;
     let right = replay("right replay")?;
     assert_ne!(left.operation().id(), right.operation().id());
-    assert_eq!(left.operation().parent_ids(), [undo.operation().id().clone()]);
+    assert_eq!(
+        left.operation().parent_ids(),
+        [undo.operation().id().clone()]
+    );
     assert_eq!(left.view().heads(), right.view().heads());
     assert!(left.view().heads().contains(b.id()));
-    let predecessor_diff =
-        accumulate_predecessors(slice::from_ref(left.operation()), slice::from_ref(right.operation()))
-            .block_on()?;
+    let predecessor_diff = accumulate_predecessors(
+        slice::from_ref(left.operation()),
+        slice::from_ref(right.operation()),
+    )
+    .block_on()?;
     assert!(predecessor_diff.is_empty());
     Ok(())
 }
@@ -813,5 +819,70 @@ fn test_replay_does_not_override_the_effective_predecessor_record() -> TestResul
         .write()
         .block_on();
     assert_matches!(result, Err(jj_core::backend::BackendError::Other(_)));
+    Ok(())
+}
+
+#[test]
+fn test_find_recorded_predecessors_reads_one_parent_history_only() -> TestResult {
+    let test_repo = TestRepo::init();
+    let mut tx = test_repo.repo.start_transaction();
+    let a = write_random_commit(tx.repo_mut());
+    let repo_a = tx.commit("create A").block_on()?;
+    let view_a = repo_a.operation().view().block_on()?.store_view().clone();
+
+    let mut tx = repo_a.start_transaction();
+    let b = tx
+        .repo_mut()
+        .rewrite_commit(&a)
+        .block_on()
+        .set_description("B")
+        .write_unwrap();
+    let c = tx
+        .repo_mut()
+        .rewrite_commit(&b)
+        .block_on()
+        .set_description("C")
+        .write_unwrap();
+    tx.repo_mut().rebase_descendants().block_on()?;
+    let repo_c = tx.commit("rewrite A to B, then B to C").block_on()?;
+    assert_eq!(
+        repo_c.operation().predecessors_for_commit(c.id()),
+        Some(slice::from_ref(b.id()))
+    );
+    let mut tx = repo_c.start_transaction();
+    tx.repo_mut().set_view(view_a);
+    let undo = tx.commit("restore A").block_on()?;
+    assert!(undo.operation().predecessors_for_commit(c.id()).is_none());
+
+    // The record is resolved within the operation that holds it.
+    let found = find_recorded_predecessors(undo.operation(), slice::from_ref(c.id())).block_on()?;
+    assert_eq!(found, btreemap! { c.id().clone() => vec![a.id().clone()] });
+
+    // A merge operation ends the walk: its parents could hold different records.
+    let tx1 = undo.start_transaction();
+    let tx2 = undo.start_transaction();
+    let mut txs = vec![tx1, tx2];
+    for tx in &mut txs {
+        write_random_commit(tx.repo_mut());
+    }
+    let merged = commit_transactions(txs);
+    assert_eq!(merged.operation().parent_ids().len(), 2);
+    let found =
+        find_recorded_predecessors(merged.operation(), slice::from_ref(c.id())).block_on()?;
+    assert!(found.is_empty());
+    for parent in merged.operation().parents().block_on()? {
+        let found = find_recorded_predecessors(&parent, slice::from_ref(c.id())).block_on()?;
+        assert_eq!(found, btreemap! { c.id().clone() => vec![a.id().clone()] });
+    }
+
+    // So does an operation that didn't store predecessors.
+    let loader = undo.loader();
+    let mut data = undo.operation().store_operation().clone();
+    data.parents = vec![undo.operation().id().clone()];
+    data.commit_predecessors = None;
+    let legacy_id = loader.op_store().write_operation(&data).block_on()?;
+    let legacy = loader.load_operation(&legacy_id).block_on()?;
+    let found = find_recorded_predecessors(&legacy, slice::from_ref(c.id())).block_on()?;
+    assert!(found.is_empty());
     Ok(())
 }
