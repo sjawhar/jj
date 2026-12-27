@@ -507,8 +507,17 @@ fn test_rewrite_to_identical_commit_after_undo(backend: TestRepoBackend) -> Test
         .write_unwrap();
     assert_eq!(rewritten2.id(), rewritten1.id());
     tx.repo_mut().rebase_descendants().block_on()?;
+    let duplicate = tx
+        .repo_mut()
+        .rewrite_commit(&commit1)
+        .block_on()
+        .set_description("rewritten")
+        .write()
+        .block_on();
+    assert_matches!(duplicate, Err(BackendError::Other(_)));
     let repo = tx.commit("test").block_on()?;
     assert!(repo.view().heads().contains(rewritten1.id()));
+    assert!(repo.operation().predecessors_for_commit(rewritten1.id()).is_none());
     Ok(())
 }
 

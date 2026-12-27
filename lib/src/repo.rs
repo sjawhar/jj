@@ -625,6 +625,8 @@ pub struct MutableRepo {
     /// This is similar to (the reverse of) `parent_mapping`, but
     /// `commit_predecessors` will never be cleared on `rebase_descendants()`.
     commit_predecessors: BTreeMap<CommitId, Vec<CommitId>>,
+    // Reused commits are not new entries in the operation log.
+    reused_commits: HashSet<CommitId>,
     // The commit identified by the key has been replaced by all the ones in the value.
     // * Bookmarks pointing to the old commit should be updated to the new commit, resulting in a
     //   conflict if there multiple new commits.
@@ -646,6 +648,7 @@ impl MutableRepo {
             index: mut_index,
             view: view.clone(),
             commit_predecessors: Default::default(),
+            reused_commits: Default::default(),
             parent_mapping: Default::default(),
         }
     }
@@ -668,6 +671,7 @@ impl MutableRepo {
     /// recorded.
     pub fn has_changes(&self) -> bool {
         !(self.commit_predecessors.is_empty()
+            && self.reused_commits.is_empty()
             && self.parent_mapping.is_empty()
             && self.view() == &self.base_repo.view)
     }
@@ -705,23 +709,20 @@ impl MutableRepo {
         self.commit_predecessors.insert(id, predecessors);
     }
 
-    /// Returns true if `new_id` is already recorded as a rewrite of exactly
-    /// `predecessors` in the operation history.
-    ///
-    /// Recording such a rewrite again adds no edge to the predecessors graph,
-    /// so it cannot create a cycle there. This is the case if a rewriting
-    /// operation is undone and then redone, which deterministically re-creates
-    /// the same commits.
-    ///
-    /// Returns false if `new_id` is already involved in a rewrite in this
-    /// transaction, because recording it again could create a cycle in
-    /// `commit_predecessors`/`parent_mapping`.
+    pub(crate) fn note_reused_commit(&mut self, id: CommitId) {
+        self.reused_commits.insert(id);
+    }
+
+    /// The effective predecessor record must match the replay, and the
+    /// destination must not already participate in this transaction.
     pub(crate) async fn is_recorded_rewrite(
         &self,
         new_id: &CommitId,
         predecessors: &[CommitId],
     ) -> OpStoreResult<bool> {
-        if self.commit_predecessors.contains_key(new_id) || self.parent_mapping.contains_key(new_id)
+        if self.commit_predecessors.contains_key(new_id)
+            || self.reused_commits.contains(new_id)
+            || self.parent_mapping.contains_key(new_id)
         {
             return Ok(false);
         }
@@ -734,8 +735,8 @@ impl MutableRepo {
                 // but let's ignore the rest.
                 break;
             }
-            if op.predecessors_for_commit(new_id) == Some(predecessors) {
-                return Ok(true);
+            if let Some(recorded) = op.predecessors_for_commit(new_id) {
+                return Ok(recorded == predecessors);
             }
         }
         Ok(false)

@@ -111,6 +111,7 @@ fn test_identical_commits_by_redoing_rewrite() {
 
     work_dir.run_jj(["new", "root()", "-m=test1"]).success();
     work_dir.run_jj(["describe", "-m=test2"]).success();
+    let original_evolution = work_dir.run_jj(["evolog"]).success();
     work_dir.run_jj(["undo"]).success();
     // The rewrite is re-created identically. That is fine because the operation
     // history already records it, so no edge is added to the predecessors
@@ -126,15 +127,10 @@ fn test_identical_commits_by_redoing_rewrite() {
     ◆  000000000000
     [EOF]
     ");
-    insta::assert_snapshot!(work_dir.run_jj(["evolog"]), @"
-    @  oxmtprsl test.user@example.com 2001-01-01 11:00:00 c5abd225
-    │  (empty) test2
-    │  -- operation f66efc12e442 describe commit 053222c21fa06b9492e22346f8f70e732231ad4f
-    ○  oxmtprsl/1 test.user@example.com 2001-01-01 11:00:00 053222c2 (hidden)
-       (empty) test1
-       -- operation 166b2bc3dc53 new empty commit
-    [EOF]
-    ");
+    assert_eq!(
+        work_dir.run_jj(["evolog"]).success().stdout.raw(),
+        original_evolution.stdout.raw()
+    );
 }
 
 /// Create commits "test1" and "test2" and rewrite "test1". Then rewrite "test2"
