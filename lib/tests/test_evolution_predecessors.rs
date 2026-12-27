@@ -657,3 +657,166 @@ fn test_accumulate_predecessors() -> TestResult {
     );
     Ok(())
 }
+
+fn replay_test_repo() -> TestResult<TestRepo> {
+    let mut config = testutils::base_user_config();
+    let mut layer = ConfigLayer::empty(ConfigSource::User);
+    layer.set_value("debug.commit-timestamp", "2001-02-03T04:05:06+07:00")?;
+    layer.set_value("experimental.record-predecessors-in-commit", false)?;
+    config.add_layer(layer);
+    let settings = testutils::user_settings_from_config(config);
+    Ok(TestRepo::init_with_settings(&settings))
+}
+
+#[test]
+fn test_sibling_replays_do_not_create_an_operation_diff_cycle() -> TestResult {
+    let test_repo = replay_test_repo()?;
+    let mut tx = test_repo.repo.start_transaction();
+    let a = write_random_commit(tx.repo_mut());
+    let repo_a = tx.commit("create A").block_on()?;
+    let view_a = repo_a.operation().view().block_on()?.store_view().clone();
+
+    let mut tx = repo_a.start_transaction();
+    let b = tx
+        .repo_mut()
+        .rewrite_commit(&a)
+        .block_on()
+        .set_description("B")
+        .write_unwrap();
+    tx.repo_mut().rebase_descendants().block_on()?;
+    let repo_b = tx.commit("rewrite to B").block_on()?;
+    let mut tx = repo_b.start_transaction();
+    tx.repo_mut().set_view(view_a);
+    let undo = tx.commit("undo").block_on()?;
+    assert!(undo.index().has_id(b.id()).block_on()?);
+    assert!(!undo.view().heads().contains(b.id()));
+
+    let replay = |description| -> TestResult<_> {
+        let mut tx = undo.start_transaction();
+        let commit = tx
+            .repo_mut()
+            .rewrite_commit(&a)
+            .block_on()
+            .set_description("B")
+            .write_unwrap();
+        assert_eq!(commit.id(), b.id());
+        tx.repo_mut().rebase_descendants().block_on()?;
+        Ok(tx.commit(description).block_on()?)
+    };
+    let left = replay("left replay")?;
+    let right = replay("right replay")?;
+    assert_ne!(left.operation().id(), right.operation().id());
+    assert_eq!(
+        left.operation().parent_ids(),
+        [undo.operation().id().clone()]
+    );
+    assert_eq!(left.view().heads(), right.view().heads());
+    assert!(left.view().heads().contains(b.id()));
+    let predecessor_diff = accumulate_predecessors(
+        slice::from_ref(left.operation()),
+        slice::from_ref(right.operation()),
+    )
+    .block_on()?;
+    assert!(predecessor_diff.is_empty());
+    Ok(())
+}
+
+#[test]
+fn test_walk_predecessors_after_replay_keeps_each_commit_once_in_order() -> TestResult {
+    let test_repo = replay_test_repo()?;
+    let mut tx = test_repo.repo.start_transaction();
+    let a = write_random_commit(tx.repo_mut());
+    let repo_a = tx.commit("create A").block_on()?;
+    let view_a = repo_a.operation().view().block_on()?.store_view().clone();
+    let mut tx = repo_a.start_transaction();
+    let b = tx
+        .repo_mut()
+        .rewrite_commit(&a)
+        .block_on()
+        .set_description("B")
+        .write_unwrap();
+    tx.repo_mut().rebase_descendants().block_on()?;
+    let repo_b = tx.commit("rewrite to B").block_on()?;
+    let mut tx = repo_b.start_transaction();
+    let c = tx
+        .repo_mut()
+        .rewrite_commit(&b)
+        .block_on()
+        .set_description("C")
+        .write_unwrap();
+    tx.repo_mut().rebase_descendants().block_on()?;
+    let repo_c = tx.commit("rewrite to C").block_on()?;
+    let mut tx = repo_c.start_transaction();
+    tx.repo_mut().set_view(view_a);
+    let undo = tx.commit("restore A").block_on()?;
+    let mut tx = undo.start_transaction();
+    let replay = tx
+        .repo_mut()
+        .rewrite_commit(&a)
+        .block_on()
+        .set_description("B")
+        .write_unwrap();
+    assert_eq!(replay.id(), b.id());
+    tx.repo_mut().rebase_descendants().block_on()?;
+    let repo = tx.commit("replay B").block_on()?;
+
+    let entries: Vec<_> = walk_predecessors(&repo, &[b.id().clone(), c.id().clone()])
+        .try_collect()
+        .block_on()?;
+    assert_eq!(
+        entries.iter().map(|entry| entry.commit.id()).collect_vec(),
+        [c.id(), b.id(), a.id()]
+    );
+    assert_eq!(entries[1].operation.as_ref(), Some(repo_b.operation()));
+    assert!(repo.operation().predecessors_for_commit(b.id()).is_none());
+    Ok(())
+}
+
+#[test]
+fn test_replay_does_not_override_the_effective_predecessor_record() -> TestResult {
+    let test_repo = replay_test_repo()?;
+    let mut tx = test_repo.repo.start_transaction();
+    let a = write_random_commit(tx.repo_mut());
+    let other = write_random_commit(tx.repo_mut());
+    let repo_a = tx.commit("create the competing sources").block_on()?;
+    let view_a = repo_a.operation().view().block_on()?.store_view().clone();
+    let mut tx = repo_a.start_transaction();
+    let b = tx
+        .repo_mut()
+        .rewrite_commit(&a)
+        .block_on()
+        .set_description("B")
+        .write_unwrap();
+    tx.repo_mut().rebase_descendants().block_on()?;
+    let repo_b = tx.commit("record the original rewrite").block_on()?;
+    assert_eq!(
+        repo_b.operation().predecessors_for_commit(b.id()),
+        Some(slice::from_ref(a.id()))
+    );
+
+    let loader = repo_b.loader();
+    let mut data = repo_b.operation().store_operation().clone();
+    data.parents = vec![repo_b.operation().id().clone()];
+    data.commit_predecessors = Some(btreemap! { b.id().clone() => vec![other.id().clone()] });
+    let op_id = loader.op_store().write_operation(&data).block_on()?;
+    let op = loader.load_operation(&op_id).block_on()?;
+    let divergent = loader.load_at(&op).block_on()?;
+    let mut tx = divergent.start_transaction();
+    tx.repo_mut().set_view(view_a);
+    let undo = tx.commit("restore the original sources").block_on()?;
+    assert!(undo.index().has_id(b.id()).block_on()?);
+    assert_eq!(
+        collect_predecessors(&undo, b.id())[0].predecessor_ids(),
+        slice::from_ref(other.id())
+    );
+    let mut tx = undo.start_transaction();
+    let result = tx
+        .repo_mut()
+        .rewrite_commit(&a)
+        .block_on()
+        .set_description("B")
+        .write()
+        .block_on();
+    assert_matches!(result, Err(jj_core::backend::BackendError::Other(_)));
+    Ok(())
+}
