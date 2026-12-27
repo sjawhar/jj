@@ -24,6 +24,17 @@ fn create_test_environment() -> TestEnvironment {
     test_env
 }
 
+/// Unlike `create_test_environment()`, each command draws its own change IDs
+/// and commit time, so the fixture's commits stay distinct. A rewrite run with
+/// `FIXED_COMMIT_TIME` writes the same commits each time it is repeated.
+fn create_replay_test_environment() -> TestEnvironment {
+    let test_env = TestEnvironment::default();
+    test_env.add_config("experimental.record-predecessors-in-commit = false");
+    test_env
+}
+
+const FIXED_COMMIT_TIME: &str = "--config=debug.commit-timestamp='2001-01-01T00:00:00+00:00'";
+
 #[test]
 fn test_identical_commits() {
     let test_env = create_test_environment();
@@ -246,6 +257,277 @@ fn test_identical_commits_swap_by_reordering() {
     [EOF]
     ");
     // TODO: Test that `jj op show` displays something reasonable
+}
+
+/// Give commit "parent" two divergent children that add different files,
+/// restore a file in "parent", undo, then repeat the restore. The repeated
+/// operation records no rewrites, yet its diff pairs each rebased child with
+/// its own original, like the first operation's diff.
+#[test]
+fn test_identical_commits_by_redoing_rewrite_of_divergent_children() {
+    let test_env = create_replay_test_environment();
+    test_env.run_jj_in(".", ["git", "init", "repo"]).success();
+    let work_dir = test_env.work_dir("repo");
+    let id = |revset: &str| commit_id(&work_dir, revset);
+
+    work_dir.run_jj(["new", "root()", "-m=parent"]).success();
+    work_dir.write_file("p", "p\n");
+    work_dir.run_jj(["new", "-m=left"]).success();
+    work_dir.write_file("left", "left\n");
+    work_dir.run_jj(["status"]).success();
+    work_dir
+        .run_jj(["describe", "-m=right", "--at-op=@-"])
+        .success();
+    work_dir
+        .run_jj(["edit", "description(substring:right)"])
+        .success();
+    work_dir.write_file("right", "right\n");
+    work_dir.run_jj(["status"]).success();
+    work_dir.run_jj(["new", "root()", "-m=other"]).success();
+    let parent = id("description(substring:parent)");
+    let left = id("description(substring:left)");
+    let right = id("description(substring:right)");
+    let change_ids = work_dir
+        .run_jj([
+            "log",
+            "--no-graph",
+            "-r",
+            &format!("{left}|{right}"),
+            "-T=change_id ++ '\n'",
+        ])
+        .success();
+    let change_ids: Vec<&str> = change_ids.stdout.raw().lines().collect();
+    assert_eq!(change_ids.len(), 2);
+    assert_eq!(change_ids[0], change_ids[1]);
+
+    let restore = [
+        "restore",
+        FIXED_COMMIT_TIME,
+        "--from=root()",
+        &format!("--into={parent}"),
+        "p",
+    ];
+    work_dir.run_jj(restore).success();
+    let first_op = work_dir
+        .run_jj(["op", "log", "--no-graph", "-n1", "-T=id"])
+        .success()
+        .stdout
+        .raw()
+        .to_owned();
+    let new_parent = id("description(substring:parent)");
+    let new_left = id("description(substring:left)");
+    let new_right = id("description(substring:right)");
+    assert!(new_parent != parent && new_left != left && new_right != right);
+    let first_diff = op_diff_changed_commits(&work_dir, "@");
+    assert_eq!(
+        originals_listed_after(&first_diff, &new_parent),
+        [parent.as_str()]
+    );
+    assert_eq!(
+        originals_listed_after(&first_diff, &new_left),
+        [left.as_str()]
+    );
+    assert_eq!(
+        originals_listed_after(&first_diff, &new_right),
+        [right.as_str()]
+    );
+    assert_eq!(
+        first_diff
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .count(),
+        3
+    );
+    // The only patch is the restored file: each child only moved.
+    assert!(first_diff.contains("diff --git a/p b/p"));
+    assert!(!first_diff.contains("b/left") && !first_diff.contains("b/right"));
+
+    work_dir.run_jj(["undo"]).success();
+    assert_eq!(id("description(substring:left)"), left);
+    work_dir.run_jj(restore).success();
+    assert_eq!(id("description(substring:parent)"), new_parent);
+    assert_eq!(id("description(substring:left)"), new_left);
+    assert_eq!(id("description(substring:right)"), new_right);
+    assert_eq!(op_diff_changed_commits(&work_dir, "@"), first_diff);
+
+    // Restoring the first operation's view, and redoing that restore after
+    // undoing it, pair the commits the same way.
+    work_dir.run_jj(["undo"]).success();
+    work_dir.run_jj(["op", "restore", &first_op]).success();
+    assert_eq!(id("description(substring:left)"), new_left);
+    assert_eq!(op_diff_changed_commits(&work_dir, "@"), first_diff);
+    work_dir.run_jj(["undo"]).success();
+    work_dir.run_jj(["redo"]).success();
+    assert_eq!(id("description(substring:left)"), new_left);
+    assert_eq!(op_diff_changed_commits(&work_dir, "@"), first_diff);
+}
+
+/// Squash a commit into its parent, undo, then repeat the squash. The repeated
+/// operation lists the folded source among the destination's originals, like
+/// the first operation.
+#[test]
+fn test_identical_commits_by_redoing_squash() {
+    let test_env = create_replay_test_environment();
+    test_env.run_jj_in(".", ["git", "init", "repo"]).success();
+    let work_dir = test_env.work_dir("repo");
+    let id = |revset: &str| commit_id(&work_dir, revset);
+
+    work_dir
+        .run_jj(["new", "root()", "-m=destination"])
+        .success();
+    work_dir.write_file("destination", "destination\n");
+    work_dir.run_jj(["new", "-m=source"]).success();
+    work_dir.write_file("source", "source\n");
+    work_dir.run_jj(["status"]).success();
+    let destination = id("@-");
+    let source = id("@");
+
+    let squash = ["squash", FIXED_COMMIT_TIME, "--keep-emptied", "-m=squashed"];
+    work_dir.run_jj(squash).success();
+    let new_destination = id("@-");
+    let new_source = id("@");
+    assert!(new_destination != destination && new_source != source);
+    let first_diff = op_diff_changed_commits(&work_dir, "@");
+    let mut originals = [destination.as_str(), source.as_str()];
+    originals.sort_unstable();
+    assert_eq!(
+        originals_listed_after(&first_diff, &new_destination),
+        originals
+    );
+    assert_eq!(
+        originals_listed_after(&first_diff, &new_source),
+        [source.as_str()]
+    );
+
+    work_dir.run_jj(["undo"]).success();
+    assert_eq!(id("@"), source);
+    work_dir.run_jj(squash).success();
+    assert_eq!(id("@-"), new_destination);
+    assert_eq!(id("@"), new_source);
+    assert_eq!(op_diff_changed_commits(&work_dir, "@"), first_diff);
+}
+
+/// A commit a plain `jj undo` makes visible again has an older creation record,
+/// which describes commits that the undo does not hide. The diff pairs it with
+/// the commit the undo really replaced.
+#[test]
+fn test_undo_of_a_rewrite_pairs_the_commit_it_replaced() {
+    let test_env = create_replay_test_environment();
+    test_env.run_jj_in(".", ["git", "init", "repo"]).success();
+    let work_dir = test_env.work_dir("repo");
+    let id = |revset: &str| commit_id(&work_dir, revset);
+
+    work_dir.run_jj(["new", "root()", "-m=original"]).success();
+    let original = id("@");
+    work_dir.run_jj(["duplicate", "@"]).success();
+    let copy_revset = format!("description(substring:original) ~ {original}");
+    let copy = id(&copy_revset);
+    work_dir
+        .run_jj(["describe", "-r", &copy, "-m=rewritten"])
+        .success();
+    let rewritten = id("description(substring:rewritten)");
+    assert!(copy != original && rewritten != copy);
+
+    work_dir.run_jj(["undo"]).success();
+    assert_eq!(id(&copy_revset), copy);
+    let undo_diff = op_diff_changed_commits(&work_dir, "@");
+    assert_eq!(
+        originals_listed_after(&undo_diff, &copy),
+        [rewritten.as_str()]
+    );
+    assert!(!undo_diff.contains(&original));
+}
+
+/// A filter on the displayed revisions selects which changes are shown. It does
+/// not change the predecessors of a change that is shown.
+#[test]
+fn test_redoing_squash_keeps_its_sources_under_a_revset_filter() {
+    let test_env = create_replay_test_environment();
+    test_env.run_jj_in(".", ["git", "init", "repo"]).success();
+    let work_dir = test_env.work_dir("repo");
+    let id = |revset: &str| commit_id(&work_dir, revset);
+
+    work_dir
+        .run_jj(["new", "root()", "-m=destination"])
+        .success();
+    work_dir.write_file("destination", "destination\n");
+    work_dir.run_jj(["new", "-m=source"]).success();
+    work_dir.write_file("source", "source\n");
+    work_dir.run_jj(["status"]).success();
+    let destination = id("@-");
+    let source = id("@");
+
+    let squash = ["squash", FIXED_COMMIT_TIME, "--keep-emptied", "-m=squashed"];
+    let filter = "--show-changes-in=description(substring:squashed)";
+    work_dir.run_jj(squash).success();
+    let new_destination = id("@-");
+    let first_diff = op_diff_changed_commits_in(&work_dir, "@", filter);
+    let mut originals = [destination.as_str(), source.as_str()];
+    originals.sort_unstable();
+    assert_eq!(
+        originals_listed_after(&first_diff, &new_destination),
+        originals
+    );
+
+    work_dir.run_jj(["undo"]).success();
+    work_dir.run_jj(squash).success();
+    assert_eq!(id("@-"), new_destination);
+    assert_eq!(
+        op_diff_changed_commits_in(&work_dir, "@", filter),
+        first_diff
+    );
+}
+
+fn commit_id(work_dir: &TestWorkDir, revset: &str) -> String {
+    work_dir
+        .run_jj(["log", "--no-graph", "-r", revset, "-T=commit_id"])
+        .success()
+        .stdout
+        .raw()
+        .to_owned()
+}
+
+/// Returns the "Changed commits" part of `jj op diff --op <op>`, with each
+/// commit shown by its full ID.
+fn op_diff_changed_commits(work_dir: &TestWorkDir, op: &str) -> String {
+    op_diff_changed_commits_in(work_dir, op, "--show-changes-in=all()")
+}
+
+fn op_diff_changed_commits_in(work_dir: &TestWorkDir, op: &str, filter: &str) -> String {
+    let output = work_dir
+        .run_jj([
+            "op",
+            "diff",
+            "--op",
+            op,
+            "--no-graph",
+            "--patch",
+            "--git",
+            filter,
+            "--config=templates.commit_summary='commit_id'",
+        ])
+        .success();
+    let stdout = output.stdout.raw();
+    let section = &stdout[stdout.find("Changed commits:\n").unwrap()..];
+    let end = section
+        .find("\nChanged working copy")
+        .unwrap_or(section.len());
+    section[..end].to_owned()
+}
+
+/// Returns the sorted commits that `jj op diff --no-graph` lists as removed
+/// right after the added commit `new_commit`.
+fn originals_listed_after(section: &str, new_commit: &str) -> Vec<String> {
+    let added = format!("+ {new_commit}");
+    let mut originals: Vec<String> = section
+        .lines()
+        .skip_while(|line| *line != added)
+        .skip(1)
+        .map_while(|line| line.strip_prefix("- "))
+        .map(str::to_owned)
+        .collect();
+    originals.sort_unstable();
+    originals
 }
 
 #[must_use]
