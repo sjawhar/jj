@@ -491,6 +491,21 @@
                 ]
             }
         },
+        "gc": {
+            "type": "object",
+            "description": "Garbage collection settings",
+            "properties": {
+                "auto-trim-op-views": {
+                    "type": "string",
+                    "description": "Minimum age (such as \"24h\") of the operation views that jj deletes automatically after a command finishes a transaction. Must be at least 1 hour, and at least gc.auto-trim-op-views-interval. Unset disables the automatic trim. See `jj util gc --views-only`."
+                },
+                "auto-trim-op-views-interval": {
+                    "type": "string",
+                    "default": "1h",
+                    "description": "Minimum time between two automatic trims of operation views in a repo"
+                }
+            }
+        },
         "git": {
             "type": "object",
             "description": "Settings for git behavior (when using git backend)",

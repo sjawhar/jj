@@ -1,0 +1,3 @@
+[gc]
+auto-trim-op-views = "24h"
+auto-trim-op-views-interval = "30m"

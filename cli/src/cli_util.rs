@@ -171,7 +171,6 @@ use crate::command_error::CommandError;
 use crate::command_error::handle_command_result;
 use crate::command_error::internal_error;
 use crate::command_error::internal_error_with_message;
-#[cfg(feature = "git")]
 use crate::command_error::print_error_sources;
 use crate::command_error::print_parse_diagnostics;
 use crate::command_error::user_error;
@@ -192,6 +191,7 @@ use crate::formatter::FormatterExt as _;
 use crate::merge_tools::DiffEditor;
 use crate::merge_tools::MergeEditor;
 use crate::merge_tools::MergeToolConfigError;
+use crate::op_view_trim::auto_trim_op_views;
 use crate::operation_templater::OperationTemplateLanguage;
 use crate::operation_templater::OperationTemplateLanguageExtension;
 use crate::revset_util;
@@ -2202,7 +2202,8 @@ impl WorkspaceCommandHelper {
             .await
     }
 
-    /// Finishes `tx`, printing events to `ui`. See
+    /// Finishes `tx`, printing events to `ui`, then trims the views of old
+    /// operations if `gc.auto-trim-op-views` asks for it. See
     /// [`WorkspaceOperationRunner::finish_transaction()`].
     async fn finish_transaction(
         &mut self,
@@ -2214,7 +2215,18 @@ impl WorkspaceCommandHelper {
             CliRunnerEventHandler::new(ui, &self.env, &self.commit_summary_template_text);
         self.runner
             .finish_transaction(&mut event_handler, tx, description)
-            .await
+            .await?;
+        // The command's own work is done, so a failed trim only warns.
+        if let Err(err) = auto_trim_op_views(&self.env.command, self.repo()).await {
+            writeln!(
+                ui.warning_default(),
+                "Failed to trim the views of old operations: {}",
+                err.error
+            )
+            .ok();
+            print_error_sources(ui, err.error.source()).ok();
+        }
+        Ok(())
     }
 
     /// Snapshots the working copy if allowed, and synchronizes Git refs if the
