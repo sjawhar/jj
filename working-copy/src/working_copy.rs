@@ -62,6 +62,17 @@ pub trait WorkingCopy: Any + Send {
     /// that all files should be checked out.
     fn sparse_patterns(&self) -> Result<&[RepoPathBuf], WorkingCopyStateError>;
 
+    /// Optionally prepares checkout while holding the working-copy mutation lock.
+    /// Called before a command publishes an operation that would update this working copy.
+    /// Return `None` to use ordinary checkout after publication. On success, the caller
+    /// either checks out `commit` using the returned lock or drops the lock without checkout.
+    async fn prepare_checkout(
+        &self,
+        _commit: &Commit,
+    ) -> Result<Option<Box<dyn LockedWorkingCopy>>, CheckoutError> {
+        Ok(None)
+    }
+
     /// Locks the working copy and returns an instance with methods for updating
     /// the working copy files and state.
     async fn start_mutation(&self) -> Result<Box<dyn LockedWorkingCopy>, WorkingCopyStateError>;

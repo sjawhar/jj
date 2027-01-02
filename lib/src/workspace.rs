@@ -513,6 +513,23 @@ impl Workspace {
         })
     }
 
+    /// Lets the working copy reject the destination before the operation is published.
+    pub async fn prepare_checkout(
+        &mut self,
+        old_tree: Option<&MergedTree>,
+        commit: &Commit,
+    ) -> Result<Option<LockedWorkspace<'_>>, CheckoutError> {
+        let Some(locked_wc) = self.working_copy.prepare_checkout(commit).await? else {
+            return Ok(None);
+        };
+        let mut locked_ws = LockedWorkspace {
+            base: self,
+            locked_wc,
+        };
+        locked_ws.check_checkout_source(old_tree)?;
+        Ok(Some(locked_ws))
+    }
+
     /// Checks out `commit` in the working copy and records `operation_id` as
     /// the working copy's operation.
     ///
@@ -525,25 +542,8 @@ impl Workspace {
         commit: &Commit,
     ) -> Result<CheckoutStats, CheckoutError> {
         let mut locked_ws = self.start_working_copy_mutation().await?;
-        // Check if the current working-copy commit has changed on disk compared to what
-        // the caller expected. It's safe to check out another commit
-        // regardless, but it's probably not what  the caller wanted, so we let
-        // them know.
-        if let Some(old_tree) = old_tree
-            && old_tree.tree_ids_and_labels()
-                != locked_ws.locked_wc().old_tree().tree_ids_and_labels()
-        {
-            return Err(CheckoutError::ConcurrentCheckout);
-        }
-        let stats = locked_ws.locked_wc().check_out(commit).await?;
-        locked_ws
-            .finish(operation_id)
-            .await
-            .map_err(|err| CheckoutError::Other {
-                message: "Failed to save the working copy state".to_string(),
-                err: err.into(),
-            })?;
-        Ok(stats)
+        locked_ws.check_checkout_source(old_tree)?;
+        locked_ws.check_out(operation_id, commit).await
     }
 }
 
@@ -557,6 +557,38 @@ impl LockedWorkspace<'_> {
     /// Returns the locked working copy.
     pub fn locked_wc(&mut self) -> &mut dyn LockedWorkingCopy {
         self.locked_wc.as_mut()
+    }
+
+    fn check_checkout_source(
+        &mut self,
+        old_tree: Option<&MergedTree>,
+    ) -> Result<(), CheckoutError> {
+        // Check if the current working-copy commit has changed on disk compared to what
+        // the caller expected. It's safe to check out another commit
+        // regardless, but it's probably not what  the caller wanted, so we let
+        // them know.
+        if let Some(old_tree) = old_tree
+            && old_tree.tree_ids_and_labels() != self.locked_wc().old_tree().tree_ids_and_labels()
+        {
+            return Err(CheckoutError::ConcurrentCheckout);
+        }
+        Ok(())
+    }
+
+    /// Checks out `commit` and saves the working-copy state at `operation_id`.
+    pub async fn check_out(
+        mut self,
+        operation_id: OperationId,
+        commit: &Commit,
+    ) -> Result<CheckoutStats, CheckoutError> {
+        let stats = self.locked_wc().check_out(commit).await?;
+        self.finish(operation_id)
+            .await
+            .map_err(|err| CheckoutError::Other {
+                message: "Failed to save the working copy state".to_string(),
+                err: err.into(),
+            })?;
+        Ok(stats)
     }
 
     /// Saves the working copy state with `operation_id` and releases the lock.

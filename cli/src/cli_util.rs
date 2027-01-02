@@ -2038,10 +2038,37 @@ impl WorkspaceOperationRunner {
                 .map_err(RunnerError::EventHandling)?;
         }
 
+        let prepared_commit = maybe_new_wc_commit
+            .as_ref()
+            .filter(|_| self.may_update_working_copy);
+        let mut prepared = None;
+        if let Some(commit) = prepared_commit {
+            let old_tree = maybe_old_wc_commit.as_ref().map(|commit| commit.tree());
+            prepared = self
+                .workspace
+                .prepare_checkout(old_tree.as_ref(), commit)
+                .await
+                .map_err(|source| RunnerError::CheckOut {
+                    commit_id: commit.id().clone(),
+                    source,
+                })?;
+        }
         let repo = self
             .options
             .maybe_commit_transaction(tx, description)
             .await?;
+        let prepared_stats = match (prepared, prepared_commit) {
+            (Some(locked_ws), Some(commit)) => Some(
+                locked_ws
+                    .check_out(repo.op_id().clone(), commit)
+                    .await
+                    .map_err(|source| RunnerError::CheckOut {
+                        commit_id: commit.id().clone(),
+                        source,
+                    })?,
+            ),
+            _ => None,
+        };
         self.user_repo = ReadonlyUserRepo::new(repo, self.env.new_id_prefix_context());
 
         // Update working copy before reporting repo changes, so that
@@ -2049,13 +2076,17 @@ impl WorkspaceOperationRunner {
         // don't leave the working copy in a stale state.
         if self.may_update_working_copy {
             if let Some(new_commit) = &maybe_new_wc_commit {
-                let stats = update_working_copy(
-                    self.user_repo.repo(),
-                    &mut self.workspace,
-                    maybe_old_wc_commit.as_ref(),
-                    new_commit,
-                )
-                .await?;
+                let stats = if let Some(stats) = prepared_stats {
+                    stats
+                } else {
+                    update_working_copy(
+                        self.user_repo.repo(),
+                        &mut self.workspace,
+                        maybe_old_wc_commit.as_ref(),
+                        new_commit,
+                    )
+                    .await?
+                };
                 event_handler
                     .event(RunnerEvent::WorkingCopyUpdated {
                         repo: self.user_repo.clone(),
