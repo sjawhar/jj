@@ -82,10 +82,11 @@ async fn cmd_git_colocation_status(
     _args: &GitColocationStatusArgs,
 ) -> Result<(), CommandError> {
     let workspace_command = command.workspace_helper(ui).await?;
+    let workspace = workspace_command.workspace();
 
     git::get_git_backend(workspace_command.repo().store())?;
 
-    let is_colocated = is_colocated_git_workspace(workspace_command.workspace())?;
+    let is_colocated = is_colocated_git_workspace(workspace)?;
     let workspace_name = workspace_command.workspace_name();
     let git_head = workspace_command.repo().view().git_head(workspace_name);
 
@@ -122,6 +123,11 @@ async fn cmd_git_colocation_status(
             ui.hint_default(),
             "To disable colocation, run: `jj git colocation disable`"
         )?;
+    } else if !workspace.working_copy().supports_git_colocation() {
+        writeln!(
+            ui.hint_default(),
+            "This working copy does not support Git colocation."
+        )?;
     } else if !is_child_workspace(&workspace_command)
         && !workspace_command
             .repo_path()
@@ -150,10 +156,16 @@ async fn cmd_git_colocation_enable(
     _args: &GitColocationEnableArgs,
 ) -> Result<(), CommandError> {
     let workspace_command = command.workspace_helper(ui).await?;
+    let workspace = workspace_command.workspace();
+    if !workspace.working_copy().supports_git_colocation() {
+        return Err(user_error(
+            "This working copy does not support Git colocation",
+        ));
+    }
     let git_backend = git::get_git_backend(workspace_command.repo().store())?;
 
     // Ensure that the workspace is not already colocated before proceeding
-    if is_colocated_git_workspace(workspace_command.workspace())? {
+    if is_colocated_git_workspace(workspace)? {
         writeln!(ui.status(), "Workspace is already colocated with Git.")?;
         return Ok(());
     }

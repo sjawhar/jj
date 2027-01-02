@@ -50,6 +50,12 @@ pub trait WorkingCopy: Any + Send {
     /// The working copy's workspace name (or identifier.)
     fn workspace_name(&self) -> &WorkspaceName;
 
+    /// Whether this working copy can share its workspace directory with Git.
+    /// If false, skip Git repository discovery in the workspace directory.
+    fn supports_git_colocation(&self) -> bool {
+        true
+    }
+
     /// The operation this working copy was most recently updated to.
     fn operation_id(&self) -> &OperationId;
 
